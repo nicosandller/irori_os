@@ -333,7 +333,7 @@ fn serve(config: PathBuf, flags: Flags) -> anyhow::Result<()> {
 
             // With where each request came from: wrong passwords are counted per machine,
             // and one guessing can't make another wait.
-            let app = server::router(server::AppState::new(
+            let state = server::AppState::new(
                 db,
                 core,
                 settings,
@@ -343,8 +343,10 @@ fn serve(config: PathBuf, flags: Flags) -> anyhow::Result<()> {
                 log,
                 restart.clone(),
                 restarting.clone(),
-            ))
-            .into_make_service_with_connect_info::<tls::ClientAddr>();
+            );
+            state.setup_code_at_start().await;
+            let app =
+                server::router(state).into_make_service_with_connect_info::<tls::ClientAddr>();
             let served = match tls_config {
                 Some(config) => {
                     axum::serve(tls::TlsListener::new(listener, config)?, app)

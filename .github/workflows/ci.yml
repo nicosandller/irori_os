@@ -196,7 +196,7 @@ jobs:
           config="$(mktemp -d)"
           $RUNNER "$BIN" serve --data "$data" --config "$config" --bind 127.0.0.1:8480 &
           pid=$!
-          dev/smoke-test.sh http://127.0.0.1:8480 30
+          IRORI_SETUP_CODE_FILE="$data/setup.code" dev/smoke-test.sh http://127.0.0.1:8480 30
           kill -TERM "$pid"
           wait "$pid"
           test -f "$data/irori.db"

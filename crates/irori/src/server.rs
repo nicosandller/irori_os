@@ -36,6 +36,10 @@ mod auth;
 mod backups;
 mod live;
 mod people;
+mod setup_code;
+
+/// The setup code's file in the data directory, which a backup leaves out.
+pub const SETUP_CODE_FILE: &str = setup_code::FILE;
 mod tokens;
 mod trail;
 
@@ -78,6 +82,8 @@ struct Inner {
     last_restart: Mutex<Option<Instant>>,
     /// Who is signed in, and who has been getting their password wrong.
     auth: auth::Auth,
+    /// What a home with no owner asks for before it answers (`server/setup_code.rs`).
+    setup_code: setup_code::SetupCode,
     /// Live sockets and extension sockets, so a sign-out or a revocation can close them.
     sockets: live::Sockets,
     /// The questions the assistant is in the middle of answering, by conversation.
@@ -105,6 +111,7 @@ impl AppState {
             started: Instant::now(),
             boot_id: boot_id(),
             auth: auth::Auth::open(&db),
+            setup_code: setup_code::SetupCode::new(db.path.parent().unwrap_or(&db.path)),
             sockets: live::Sockets::default(),
             db,
             build: BuildInfo::current(),
@@ -122,6 +129,15 @@ impl AppState {
             #[cfg(feature = "assist")]
             readiness: crate::assistant::Readiness::default(),
         }))
+    }
+}
+
+impl AppState {
+    /// Before anything is served: a home with no owner makes its setup code now and says it
+    /// where the person starting Irori will see it, and a home with one drops a stale code.
+    pub async fn setup_code_at_start(&self) {
+        let owned = self.0.config.people().await.owned();
+        self.0.setup_code.wanted(owned);
     }
 }
 
@@ -157,6 +173,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(auth::sign_out),
         )
         .route("/api/setup", post(auth::set_up))
+        .route("/api/setup/code", post(setup_code::enter))
         .route("/api/users", get(people::users).post(people::add_user))
         // Who did what: an owner reads it, and no token does (`server/activity.rs`).
         .route("/api/audit", get(activity::list))
@@ -3452,7 +3469,7 @@ mod ui {
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{HeaderValue, Request, StatusCode};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
@@ -3461,6 +3478,11 @@ mod tests {
     fn core() -> Core {
         Core::new(Arc::new(irori_core::SystemClock))
     }
+
+    /// The setup code each test server is given.
+    const TEST_CODE: &str = "ABCD-EFGH-JKMN";
+    /// A request with this header goes without the setup code.
+    const BARE: &str = "x-test-bare";
 
     /// A server on throwaway directories. Held for the length of a test, because the config
     /// directory has to outlive the requests that write to it.
@@ -3499,6 +3521,7 @@ mod tests {
                 .map(|id| format!("[devices.{id}]\nadded = true\n\n"))
                 .collect();
             std::fs::write(config_dir.join("devices.toml"), added)?;
+            std::fs::write(dir.path().join(setup_code::FILE), TEST_CODE)?;
             let config = Config::open_dir(config_dir, &core);
             let history = History::open(
                 &dir.path().join("irori.db"),
@@ -3531,7 +3554,24 @@ mod tests {
         }
 
         /// The app over a host the test holds on to.
+        ///
+        /// Every request carries the setup code (`server/setup_code.rs`), as the person who
+        /// started Irori would, so the tests about something else needn't. One with
+        /// `BARE: 1` goes without, for the tests about the code.
         fn app_with(&self, host: irori_core::ExtensionHost) -> anyhow::Result<Router> {
+            Ok(self.app_bare(host)?.layer(axum::middleware::map_request(
+                |mut request: Request<Body>| async move {
+                    if request.headers_mut().remove(BARE).is_none() {
+                        request
+                            .headers_mut()
+                            .insert(setup_code::HEADER, HeaderValue::from_static(TEST_CODE));
+                    }
+                    request
+                },
+            )))
+        }
+
+        fn app_bare(&self, host: irori_core::ExtensionHost) -> anyhow::Result<Router> {
             Ok(router(AppState::new(
                 crate::db::open(self.dir.path())?,
                 self.core.clone(),
@@ -7573,6 +7613,7 @@ mod tests {
                     serial_number: None,
                     suggested_area: None,
                     via_device_unique_id: None,
+                    connections: Vec::new(),
                 })
                 .await?;
                 for entity in 0..entities {
@@ -10586,6 +10627,233 @@ mod tests {
         Ok(())
     }
 
+    /// A request without the setup code the test server adds, with `headers` of its own.
+    async fn bare(
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+        headers: &[(&str, &str)],
+    ) -> anyhow::Result<(StatusCode, serde_json::Value, Option<String>)> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(BARE, "1")
+            .header(UI_HEADER, "1");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body)?))?,
+            None => request.body(Body::empty())?,
+        };
+        let response = app.clone().oneshot(request).await?;
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response.into_body().collect().await?.to_bytes();
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+            cookie,
+        ))
+    }
+
+    /// GHSA-cxw7-5vf7-28xh: a home with no owner was everybody's, so a web page that got the
+    /// browser to treat this server as its own site (DNS rebinding) could set it up, restore its
+    /// own backup or install an extension. Now nothing but its health, the session and the code's
+    /// own address answers without the setup code, read or change, header or no header.
+    #[tokio::test]
+    async fn a_home_with_no_owner_answers_nothing_without_its_setup_code() -> anyhow::Result<()> {
+        let server = Server::new(core())?;
+        let app = server.app()?;
+        let (status, _, _) = bare(&app, "GET", "/api/health", None, &[]).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, session, _) = bare(&app, "GET", "/api/session", None, &[]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(session["code"], true, "{session}");
+        let (status, _, _) = bare(&app, "GET", "/", None, &[]).await?;
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+
+        let owner = serde_json::json!({ "name": "Mallory", "password": "correct horse" });
+        let refused: Vec<(&str, &str, Option<serde_json::Value>)> = vec![
+            ("GET", "/api/home", None),
+            ("GET", "/api/states", None),
+            ("GET", "/api/backups", None),
+            ("GET", "/api/backups/key", None),
+            ("GET", "/api/backups/some.tar.gz", None),
+            ("GET", "/api/live", None),
+            ("POST", "/api/setup", Some(owner.clone())),
+            (
+                "POST",
+                "/api/setup/backup/restore",
+                Some(serde_json::json!({ "name": "x.tar.gz" })),
+            ),
+            ("POST", "/api/setup/backup/upload", None),
+            (
+                "POST",
+                "/api/extensions/install",
+                Some(serde_json::json!({ "url": "https://example.com/x.tar.gz" })),
+            ),
+            ("POST", "/api/assistant/install", None),
+            (
+                "POST",
+                "/api/areas",
+                Some(serde_json::json!({ "name": "Hall" })),
+            ),
+            (
+                "POST",
+                "/api/tokens",
+                Some(serde_json::json!({ "name": "x" })),
+            ),
+            ("POST", "/api/restart", None),
+        ];
+        for (method, path, body) in &refused {
+            for headers in [
+                &[][..],
+                &[(setup_code::HEADER, "ABCD-EFGH-JKMP")][..],
+                &[("cookie", "irori_setup=ABCDEFGHJKMP")][..],
+            ] {
+                let (status, why, _) = bare(&app, method, path, body.clone(), headers).await?;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {path} with {headers:?}: {why}"
+                );
+            }
+        }
+        assert!(
+            !server.config.people().await.locked(),
+            "nobody got to set the home up"
+        );
+
+        // The code, however it's typed, opens it.
+        let lower = [(setup_code::HEADER, "abcd efgh jkmn")];
+        let (status, _, _) = bare(&app, "GET", "/api/home", None, &lower).await?;
+        assert_eq!(status, StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_page_gives_the_setup_code_once_and_carries_it_in_a_cookie() -> anyhow::Result<()> {
+        let server = Server::new(core())?;
+        let app = server.app()?;
+        let wrong = serde_json::json!({ "code": "ABCD-EFGH-JKMP" });
+        let (status, _, cookie) = bare(&app, "POST", "/api/setup/code", Some(wrong), &[]).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(cookie.is_none());
+
+        let right = serde_json::json!({ "code": TEST_CODE });
+        let (status, _, cookie) = bare(&app, "POST", "/api/setup/code", Some(right), &[]).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let cookie = cookie.expect("a cookie");
+        assert!(cookie.starts_with("irori_setup=ABCDEFGHJKMN;"), "{cookie}");
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+        assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+        let sent = cookie.split(';').next().unwrap_or_default().to_owned();
+        let with = [("cookie", sent.as_str())];
+        let (_, session, _) = bare(&app, "GET", "/api/session", None, &with).await?;
+        assert_eq!(session["code"], false, "{session}");
+        let (status, _, _) = bare(&app, "GET", "/api/home", None, &with).await?;
+        assert_eq!(status, StatusCode::OK);
+
+        // The browser that has it sets the home up; the code is gone with that.
+        let owner = serde_json::json!({ "name": "Nico", "password": "correct horse" });
+        let (status, why, _) = bare(&app, "POST", "/api/setup", Some(owner), &with).await?;
+        assert_eq!(status, StatusCode::CREATED, "{why}");
+        assert!(!server.dir.path().join(setup_code::FILE).exists());
+        let again = serde_json::json!({ "code": TEST_CODE });
+        let (status, _, _) = bare(&app, "POST", "/api/setup/code", Some(again), &[]).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // And it opens nothing in a home that asks who is there.
+        let (status, _, _) = bare(&app, "GET", "/api/home", None, &with).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+
+    /// A token is a secret of its own: one made while the home was open still works without the
+    /// code, as a script that was given it would expect.
+    #[tokio::test]
+    async fn a_token_needs_no_setup_code() -> anyhow::Result<()> {
+        let server = Server::new(core())?;
+        let app = server.app()?;
+        let (status, created, _) = ask(
+            &app,
+            "POST",
+            "/api/tokens",
+            Some(serde_json::json!({ "name": "Script", "scopes": ["states:read"] })),
+            None,
+            true,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let secret = created["secret"].as_str().unwrap_or_default().to_owned();
+        let auth = format!("Bearer {secret}");
+        let (status, _, _) = bare(
+            &app,
+            "GET",
+            "/api/states",
+            None,
+            &[("authorization", &auth)],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        Ok(())
+    }
+
+    /// The owner's password taken out of the files makes a new code: recovering a home is for
+    /// whoever can read its files, not whoever can reach it, even while somebody else still has
+    /// a password and the home asks who is there.
+    #[tokio::test]
+    async fn a_forgotten_owner_is_set_up_again_only_with_a_new_setup_code() -> anyhow::Result<()> {
+        let server = Server::new(core())?;
+        let (app, owner) = locked_home(&server).await?;
+        ask(
+            &app,
+            "POST",
+            "/api/users",
+            Some(serde_json::json!({ "name": "Guest", "password": "let me in!" })),
+            Some(&owner),
+            true,
+        )
+        .await?;
+        forget_password_in_the_files(&server, "nico").await?;
+        let file = server.dir.path().join(setup_code::FILE);
+        std::fs::remove_file(&file)?;
+
+        let (_, session, _) = bare(&app, "GET", "/api/session", None, &[]).await?;
+        assert_eq!(session["code"], true, "{session}");
+        assert_eq!(session["locked"], true, "{session}");
+        let made = std::fs::read_to_string(&file)?;
+        assert_ne!(made.trim(), TEST_CODE);
+
+        let owner = serde_json::json!({ "name": "Mallory", "password": "correct horse" });
+        for headers in [&[][..], &[(setup_code::HEADER, TEST_CODE)][..]] {
+            let (status, _, _) =
+                bare(&app, "POST", "/api/setup", Some(owner.clone()), headers).await?;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
+        }
+        let (status, why, _) = bare(
+            &app,
+            "POST",
+            "/api/setup",
+            Some(owner),
+            &[(setup_code::HEADER, made.trim())],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{why}");
+        // The guest signs in as before, with no code: only setting up needs it.
+        let guest = serde_json::json!({ "user": "guest", "password": "let me in!" });
+        let (status, _, _) = bare(&app, "POST", "/api/session", Some(guest), &[]).await?;
+        assert_eq!(status, StatusCode::OK);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn the_owner_is_set_up_with_a_password_and_nothing_less() -> anyhow::Result<()> {
         let server = Server::new(core())?;
@@ -11731,6 +11999,9 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         std::fs::write(&path, kept)?;
         server.config.home().await;
+        // With no owner, the home makes a new setup code. It is read from this file when it is
+        // next asked for, so this is the code the test's requests carry.
+        std::fs::write(server.dir.path().join(setup_code::FILE), TEST_CODE)?;
         Ok(())
     }
 
@@ -12834,6 +13105,7 @@ mod tests {
         ("GET", "/api/backups/{name}", Run),
         ("POST", "/api/backups/{name}/verify", Run),
         ("POST", "/api/backups/{name}/restore", Run),
+        ("POST", "/api/setup/code", Open),
         ("POST", "/api/setup/backup/upload", Open),
         ("POST", "/api/setup/backup/restore", Open),
         ("POST", "/api/setup/backup/verify", Open),

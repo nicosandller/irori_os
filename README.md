@@ -111,11 +111,12 @@ cargo run -- run --log-level debug
 cargo run --no-default-features -- run          # barebones: no extensions, no UI
 ```
 
-The HTTP API, for looking at the home without the page. An unlocked home answers without a
-token. Once the home has a password, a program sends the token from Settings → Programs:
+The HTTP API, for looking at the home without the page. Until the owner is set up, a home
+answers whoever has the setup code it printed as it started (also in `data/setup.code`). Once
+the home has a password, a program sends the token from Settings → Programs:
 
 ```sh
-curl -s http://127.0.0.1:8480/api/home
+curl -s -H "x-irori-setup-code: $(cat data/setup.code)" http://127.0.0.1:8480/api/home
 curl -s -H "Authorization: Bearer irori_…" http://127.0.0.1:8480/api/states
 ```
 
@@ -228,8 +229,10 @@ scp target/aarch64-unknown-linux-musl/release/irori pi@raspberrypi.local:
 ssh pi@raspberrypi.local ./irori serve --bind 0.0.0.0:8480 --allow-unauthenticated-lan
 ```
 
-Until its owner is set up, a home is open, so Irori only listens on `127.0.0.1` unless you pass
-`--allow-unauthenticated-lan`. Open the page and the welcome asks who you are, with a password;
+Until its owner is set up, a home is open to whoever has its setup code, so Irori only listens on
+`127.0.0.1` unless you pass `--allow-unauthenticated-lan`. Open the page and the welcome asks
+first for that code, which Irori prints as it starts (and keeps in `setup.code` in its data
+directory; under systemd, `journalctl -u irori` shows it), then who you are, with a password;
 from then on Irori asks who is there before it shows anything. Add `--tls` to serve https, so
 that password travels encrypted: Irori makes its own certificate the first time (your browser
 will ask about it once), or uses `tls/cert.pem` and `tls/key.pem` from the data directory.

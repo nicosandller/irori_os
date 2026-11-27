@@ -840,3 +840,42 @@ fn an_older_home_is_brought_up_to_date_in_a_copy() -> anyhow::Result<()> {
     assert!(left.is_empty(), "{left:?}");
     Ok(())
 }
+
+/// A backup never holds packages, models, the CLI's pointer or a setup code, so a restore doesn't
+/// take them from one either: a crafted archive could otherwise replace an installed extension's
+/// binary, point the CLI at another server, or plant a setup code its maker knows.
+#[test]
+fn a_restore_takes_nothing_a_backup_never_writes() -> anyhow::Result<()> {
+    let tmp = home()?;
+    let (config, data) = paths(&tmp);
+    let tree = tmp.path().join("crafted");
+    fs::create_dir_all(tree.join("data/extensions/demo"))?;
+    fs::write(tree.join("data/extensions/demo/bin"), "planted")?;
+    fs::create_dir_all(tree.join("data/ollama"))?;
+    fs::write(tree.join("data/ollama/model"), "planted")?;
+    fs::write(tree.join("data/cli.url"), "http://elsewhere:1")?;
+    fs::write(tree.join("data/setup.code"), "AAAA-AAAA-AAAA")?;
+    fs::create_dir_all(tree.join("data/extension-data/zigbee"))?;
+    fs::write(tree.join("data/extension-data/zigbee/key"), "restored")?;
+    let parts = Parts {
+        settings: false,
+        extensions: true,
+        state: false,
+        history: false,
+        activity: false,
+    };
+    put_back(&tree, &config, &data, parts)?;
+    assert_eq!(fs::read_to_string(data.join("extensions/demo/bin"))?, "big");
+    assert_eq!(fs::read_to_string(data.join("ollama/model"))?, "huge");
+    assert_eq!(
+        fs::read_to_string(data.join("cli.url"))?,
+        "http://127.0.0.1:1"
+    );
+    assert!(!data.join("setup.code").exists());
+    // What a backup does hold still comes back.
+    assert_eq!(
+        fs::read_to_string(data.join("extension-data/zigbee/key"))?,
+        "restored"
+    );
+    Ok(())
+}

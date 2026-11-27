@@ -56,6 +56,7 @@ const SKIPPED_DATA: &[&str] = &[
     "ollama.pid",
     "extensions",
     "cli.url",
+    crate::server::SETUP_CODE_FILE,
     DEFAULT_DIR,
     PENDING,
     RESULT,
@@ -880,7 +881,14 @@ fn put_back(tree: &Path, config: &Path, data: &Path, parts: Parts) -> anyhow::Re
             for item in fs::read_dir(&staged)? {
                 let name = item?.file_name();
                 let text = name.to_string_lossy();
-                if text.starts_with("irori.db") || text == "tls" || text.starts_with('.') {
+                // What a backup never writes isn't taken from one either: a crafted archive
+                // doesn't get to replace installed packages, point the CLI elsewhere or plant a
+                // setup code it knows.
+                if text.starts_with("irori.db")
+                    || text == "tls"
+                    || text.starts_with('.')
+                    || SKIPPED_DATA.contains(&text.as_ref())
+                {
                     continue;
                 }
                 taken.push(name);

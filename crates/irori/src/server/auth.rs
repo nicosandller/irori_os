@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::trail::{self, Trail};
-use super::{AppState, UI_HEADER, refused};
+use super::{AppState, UI_HEADER, refused, setup_code};
 use crate::config::{EditError, People, Refused};
 use crate::db::Database;
 
@@ -164,7 +164,10 @@ fn cookie_needs(method: &Method, path: &str) -> Needs {
     if !path.starts_with("/api/") && path != "/api" {
         return Needs::Nothing;
     }
-    if matches!(path, "/api/health" | "/api/session" | "/api/setup") {
+    if matches!(
+        path,
+        "/api/health" | "/api/session" | "/api/setup" | "/api/setup/code"
+    ) {
         return Needs::Nothing;
     }
     // Restoring a backup instead of setting up. Open like setup is, and the handlers refuse
@@ -613,6 +616,11 @@ pub fn token_of(headers: &HeaderMap) -> Option<&str> {
 /// Whether this server is serving over https (`--tls`). Set once, as it starts.
 static OVER_TLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether cookies are for https only.
+pub fn cookies_over_tls() -> bool {
+    OVER_TLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Says whether cookies are for https only from here on.
 pub fn over_tls(tls: bool) {
     OVER_TLS.store(tls, std::sync::atomic::Ordering::Relaxed);
@@ -715,6 +723,9 @@ async fn admit(state: &AppState, mut request: Request, next: Next, trail: &Trail
         .get::<axum::extract::ConnectInfo<crate::tls::ClientAddr>>()
         .map(|info| info.0.0.ip());
     trail.from(from);
+    // Kept in step with whether there is an owner, whichever way a request goes.
+    let owned = people.owned();
+    state.0.setup_code.wanted(owned);
     let who = if path == "/api/extension" {
         match super::tokens::extension_actor(&state.0.auth, &people, request.headers()) {
             Ok(who) => Some(who),
@@ -733,6 +744,20 @@ async fn admit(state: &AppState, mut request: Request, next: Next, trail: &Trail
             Err(response) => return *response,
         }
     } else {
+        // A home with no owner answers only to whoever has its setup code: the person who
+        // started it (`server/setup_code.rs`). Somebody else's password doesn't change that for
+        // the addresses that make an owner. A token and an extension's socket are secrets of
+        // their own, and are let in above.
+        if !owned
+            && (!people.locked() || setup_code::setting_up(&path))
+            && !setup_code::open_without(request.method(), &path)
+            && !state
+                .0
+                .setup_code
+                .accepts(owned, setup_code::presented(request.headers()))
+        {
+            return turned_away(trail, StatusCode::UNAUTHORIZED, setup_code::NEEDED);
+        }
         let who = actor(&state.0.auth, &people, request.headers());
         let needed = needs(request.method(), &path);
         if let Some(who) = &who {
@@ -810,6 +835,9 @@ struct SessionView {
     /// Whether this request may change how the home is set up.
     owner: bool,
     setup: Setup,
+    /// Whether this browser has yet to give the setup code: the home has no owner, and nothing
+    /// but the welcome's first step is answered until it does.
+    code: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -820,13 +848,17 @@ struct Setup {
     place: bool,
 }
 
-async fn view(state: &AppState, who: &Actor) -> SessionView {
+async fn view(state: &AppState, who: &Actor, code: Option<&str>) -> SessionView {
     let people = state.0.config.people().await;
     let home = state.0.core.place();
+    let owned = people.owned();
+    let code = !owned && !state.0.setup_code.accepts(owned, code);
     SessionView {
+        code,
         locked: people.locked(),
         user: who.user.clone(),
-        owner: who.owner,
+        // Without the code, nobody runs an unowned home.
+        owner: who.owner && !code,
         setup: Setup {
             owner: people.owned(),
             place: home.time_zone.is_some(),
@@ -834,8 +866,12 @@ async fn view(state: &AppState, who: &Actor) -> SessionView {
     }
 }
 
-pub async fn session(State(state): State<AppState>, Extension(who): Extension<Actor>) -> Response {
-    Json(view(&state, &who).await).into_response()
+pub async fn session(
+    State(state): State<AppState>,
+    Extension(who): Extension<Actor>,
+    headers: HeaderMap,
+) -> Response {
+    Json(view(&state, &who, setup_code::presented(&headers)).await).into_response()
 }
 
 #[derive(Deserialize)]
@@ -963,7 +999,7 @@ pub async fn sign_in(
         token: None,
     };
     trail.actor(who.audit());
-    let mut response = Json(view(&state, &who).await).into_response();
+    let mut response = Json(view(&state, &who, None).await).into_response();
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie(&token, SESSION_LIFE));
@@ -1077,6 +1113,7 @@ pub async fn set_up(
         Err(error) => return edit_failed(error),
     };
     tracing::info!(user = %user.id, "the home has an owner, and asks who is there");
+    state.0.setup_code.wanted(true);
     // Every sign-in from before this is over. Setting the owner up is also how a forgotten
     // password is put right (its line taken out of the files, then this), and a browser that
     // was signed in under the old one, a lost phone say, must not still be. An open home's
@@ -1092,7 +1129,7 @@ pub async fn set_up(
         token: None,
     };
     trail.actor(who.audit());
-    let mut response = (StatusCode::CREATED, Json(view(&state, &who).await)).into_response();
+    let mut response = (StatusCode::CREATED, Json(view(&state, &who, None).await)).into_response();
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie(&token, SESSION_LIFE));
