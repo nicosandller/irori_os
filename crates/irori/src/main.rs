@@ -181,6 +181,8 @@ fn serve(config: PathBuf, flags: Flags) -> anyhow::Result<()> {
         check_bind(address, allow_unauthenticated_lan)?;
     }
 
+    // Before the database is made: a setup code found in a folder that had none wasn't made here.
+    let new_home = !data.join("irori.db").exists();
     let db = db::open(&data)?;
     let recorder_settings = store.irori().recorder.clone();
     let audit_keep = audit::Keep::from_settings(&store.irori().audit, &recorder_settings);
@@ -344,7 +346,7 @@ fn serve(config: PathBuf, flags: Flags) -> anyhow::Result<()> {
                 restart.clone(),
                 restarting.clone(),
             );
-            state.setup_code_at_start().await;
+            state.setup_code_at_start(new_home).await;
             let app =
                 server::router(state).into_make_service_with_connect_info::<tls::ClientAddr>();
             let served = match tls_config {

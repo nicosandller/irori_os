@@ -853,8 +853,9 @@ fn a_restore_takes_nothing_a_backup_never_writes() -> anyhow::Result<()> {
     fs::write(tree.join("data/extensions/demo/bin"), "planted")?;
     fs::create_dir_all(tree.join("data/ollama"))?;
     fs::write(tree.join("data/ollama/model"), "planted")?;
-    fs::write(tree.join("data/cli.url"), "http://elsewhere:1")?;
-    fs::write(tree.join("data/setup.code"), "AAAA-AAAA-AAAA")?;
+    // In capitals: on a disk that ignores case they would land on the real names.
+    fs::write(tree.join("data/CLI.URL"), "http://elsewhere:1")?;
+    fs::write(tree.join("data/Setup.Code"), "AAAA-AAAA-AAAA")?;
     fs::create_dir_all(tree.join("data/extension-data/zigbee"))?;
     fs::write(tree.join("data/extension-data/zigbee/key"), "restored")?;
     let parts = Parts {
@@ -871,7 +872,17 @@ fn a_restore_takes_nothing_a_backup_never_writes() -> anyhow::Result<()> {
         fs::read_to_string(data.join("cli.url"))?,
         "http://127.0.0.1:1"
     );
-    assert!(!data.join("setup.code").exists());
+    // By the names in the folder, not by asking for them: a disk that ignores case would say
+    // `CLI.URL` is there when it means `cli.url`.
+    let names = fs::read_dir(&data)?
+        .map(|item| Ok(item?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for planted in ["setup.code", "Setup.Code", "CLI.URL"] {
+        assert!(
+            !names.iter().any(|name| name == planted),
+            "{planted} in {names:?}"
+        );
+    }
     // What a backup does hold still comes back.
     assert_eq!(
         fs::read_to_string(data.join("extension-data/zigbee/key"))?,

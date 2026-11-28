@@ -884,10 +884,15 @@ fn put_back(tree: &Path, config: &Path, data: &Path, parts: Parts) -> anyhow::Re
                 // What a backup never writes isn't taken from one either: a crafted archive
                 // doesn't get to replace installed packages, point the CLI elsewhere or plant a
                 // setup code it knows.
-                if text.starts_with("irori.db")
-                    || text == "tls"
-                    || text.starts_with('.')
-                    || SKIPPED_DATA.contains(&text.as_ref())
+                // Whatever its case: on a disk that ignores case (a Mac's, by default),
+                // `Setup.Code` would land on `setup.code`.
+                let lower = text.to_lowercase();
+                if lower.starts_with("irori.db")
+                    || lower == "tls"
+                    || lower.starts_with('.')
+                    || SKIPPED_DATA
+                        .iter()
+                        .any(|skipped| skipped.eq_ignore_ascii_case(&lower))
                 {
                     continue;
                 }

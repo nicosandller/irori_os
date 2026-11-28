@@ -788,8 +788,11 @@ async fn admit(state: &AppState, mut request: Request, next: Next, trail: &Trail
             // A cookie is sent by the browser whoever wrote the page, so a change also has to
             // carry the header only Irori's own page sends (see `UI_HEADER`). A bearer token
             // is a secret the program was given, so it doesn't.
+            // The same goes for the setup code's cookie, while it is what lets a browser in:
+            // cookies ignore ports, so another page on this machine gets it sent too.
             let changes = !matches!(*request.method(), Method::GET | Method::HEAD);
-            if people.locked()
+            let by_cookie = !owned && !request.headers().contains_key(setup_code::HEADER);
+            if (people.locked() || by_cookie)
                 && changes
                 && !request
                     .headers()

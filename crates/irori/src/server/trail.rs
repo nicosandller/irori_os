@@ -237,6 +237,10 @@ pub async fn record(
     {
         return;
     }
+    // Codes sent while their sender waits out the wrong ones: only the wrong ones are kept.
+    if action == "setup_code_given" && status == StatusCode::TOO_MANY_REQUESTS {
+        return;
+    }
     let outcome = notes.outcome.unwrap_or_else(|| outcome_of(status));
     // A GET that is recorded only matters when it worked: a refused one gave nothing away.
     if *method == Method::GET && outcome != Outcome::Ok {

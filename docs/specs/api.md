@@ -59,6 +59,20 @@ socket. Without it the answer is `401` and says where the code is. It is sent ei
 | Irori's CLI | `x-irori-setup-code: <code>`. Without `--url` it reads `setup.code` next to the `cli.url` it uses; `--setup-code` (`IRORI_SETUP_CODE`) gives it for a server elsewhere. A file's code is never sent to a `--url` |
 | A program | `x-irori-setup-code: <code>` |
 
+A change sent with the cookie also needs `x-irori-ui: 1`, as a locked home asks of every
+change: cookies ignore ports, so the browser would send it to this server from another page on
+the same machine too. A program sending the header doesn't. Wrong codes are counted per machine
+like wrong passwords: after five, `POST /api/setup/code` answers `429` for half a minute, and the
+tries made while waiting aren't written in the activity log.
+
+A code Irori finds as it starts that it can't have made for this home is replaced with a new one:
+one in a data folder that had no database yet, or one other users could read.
+
+Over plain http on the network the code and its cookie travel unencrypted until the owner is set
+up. Set the owner up straight away, or serve with `--tls`. The welcome shows the address it was
+opened at and asks for the code only there: a look-alike page at another address can ask for it
+too, so the address is the thing to check.
+
 A bearer token and an extension's own token are secrets of their own and don't need it. When
 somebody has a password but no owner does (the owner's was taken out of the files), the home asks
 who is there as usual, and only the setup addresses (`/api/setup`, `/api/setup/backup/…`) need

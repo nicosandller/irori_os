@@ -299,6 +299,9 @@ fn SetupCode() -> impl IntoView {
     let code = RwSignal::new(String::new());
     let trouble = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    // A page at another address can show this same step and ask for the code; the address is
+    // what tells them apart.
+    let here = window().location().host().unwrap_or_default();
     let give = move |event: ev::SubmitEvent| {
         event.prevent_default();
         if busy.get_untracked() {
@@ -348,7 +351,9 @@ fn SetupCode() -> impl IntoView {
             </label>
             <p class="muted small">
                 "It keeps anyone else, and any web page you have open, from setting up your \
-                 home before you do."
+                 home before you do. You are at "
+                <strong>{here}</strong>
+                ": type the code only if that is the address you opened IroriOS at."
             </p>
             {move || trouble.get().map(|why| view! { <p class="why">{why}</p> })}
             <div class="welcome-actions">

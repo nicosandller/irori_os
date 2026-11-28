@@ -17,12 +17,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use serde::Deserialize;
 
+use super::auth::{Client, Trier};
+use super::trail::Trail;
 use super::{AppState, refused};
 use crate::config::People;
 
@@ -106,6 +108,25 @@ impl SetupCode {
         Some(code)
     }
 
+    /// As Irori starts: a code it finds but can't have made for this home is thrown away, so a
+    /// new one is made. That is one in a data folder that had no database yet (a folder that
+    /// came from somewhere, unpacked here), or one others could read.
+    pub fn at_start(&self, new_home: bool) {
+        let Ok(found) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if !new_home && private(&found) {
+            return;
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => tracing::warn!(
+                path = %self.path.display(),
+                "found a setup code this home didn't make: making a new one"
+            ),
+            Err(err) => tracing::error!(%err, "couldn't remove a setup code found at start"),
+        }
+    }
+
     /// Whether this home was last seen with an owner.
     fn thinks_owned(&self) -> bool {
         matches!(
@@ -131,7 +152,8 @@ impl SetupCode {
 fn announce(code: &str, path: &Path) {
     eprintln!(
         "\n  This home has no owner yet. To set it up, open the page and enter this code:\n\n      \
-         {}\n\n  (It is also in {}.)\n",
+         {}\n\n  Type it only into IroriOS's own page, at the address you opened. \
+         (It is also in {}.)\n",
         shown(code),
         path.display()
     );
@@ -206,6 +228,19 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A file of its own that only Irori's user can read: what `write_private` makes.
+fn private(found: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        found.is_file() && found.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        found.is_file()
+    }
+}
+
 fn write_private(path: &Path, code: &str) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
     let mut options = fs::OpenOptions::new();
@@ -260,7 +295,14 @@ pub struct Typed {
 }
 
 /// `POST /api/setup/code`: the page's way in. The right code gets a cookie that carries it.
-pub async fn enter(State(state): State<AppState>, Json(typed): Json<Typed>) -> Response {
+/// Wrong ones are counted per machine like wrong passwords, so nobody fills the activity log
+/// with guesses.
+pub async fn enter(
+    State(state): State<AppState>,
+    Extension(Client(from)): Extension<Client>,
+    Extension(trail): Extension<Trail>,
+    Json(typed): Json<Typed>,
+) -> Response {
     let owned = fresh(&state, state.0.config.people().await).await.owned();
     if owned {
         return refused(
@@ -268,12 +310,25 @@ pub async fn enter(State(state): State<AppState>, Json(typed): Json<Typed>) -> R
             "this home already has an owner; sign in instead".to_owned(),
         );
     }
+    let trier: Trier = (None, from);
+    if let Err(wait) = state.0.auth.try_now(&trier) {
+        // Not written down: a row per try while waiting is the flood the wait is for.
+        return refused(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "too many wrong codes; try again in {} seconds",
+                wait.as_secs().max(1)
+            ),
+        );
+    }
     if !state.0.setup_code.accepts(owned, Some(&typed.code)) {
+        trail.detail("wrong setup code");
         return refused(
             StatusCode::FORBIDDEN,
             "that isn't the setup code: look again where Irori was started".to_owned(),
         );
     }
+    state.0.auth.got_in(&trier);
     let mut response = StatusCode::NO_CONTENT.into_response();
     response
         .headers_mut()
@@ -345,6 +400,39 @@ mod tests {
         assert!(!file.exists());
         assert!(!codes.accepts(true, Some(&code)));
 
+        // A code found that this home didn't make is replaced as Irori starts.
+        drop(codes);
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join(FILE), "ABCD-EFGH-JKMN\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(shared.join(FILE), fs::Permissions::from_mode(0o644)).unwrap();
+            let codes = SetupCode::new(&shared);
+            codes.at_start(false);
+            assert_ne!(codes.wanted(false).as_deref(), Some("ABCDEFGHJKMN"));
+        }
+        let unpacked = dir.path().join("unpacked");
+        fs::create_dir_all(&unpacked).unwrap();
+        write_private(&unpacked.join(FILE), "ABCDEFGHJKMN").unwrap();
+        let codes = SetupCode::new(&unpacked);
+        codes.at_start(true);
+        assert_ne!(codes.wanted(false).as_deref(), Some("ABCDEFGHJKMN"));
+        // One it made itself is kept across a restart.
+        let kept = codes.wanted(false);
+        let again = SetupCode::new(&unpacked);
+        again.at_start(false);
+        assert_eq!(again.wanted(false), kept);
+    }
+
+    #[test]
+    fn a_removed_owner_gets_a_new_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let codes = SetupCode::new(dir.path());
+        let code = codes.wanted(false).unwrap();
+        assert!(codes.wanted(true).is_none());
+        let file = dir.path().join(FILE);
         // The owner's password taken out of the files: a new code, not the old one.
         let again = codes.wanted(false).unwrap();
         assert_ne!(again, code);

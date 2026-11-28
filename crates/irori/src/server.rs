@@ -135,7 +135,9 @@ impl AppState {
 impl AppState {
     /// Before anything is served: a home with no owner makes its setup code now and says it
     /// where the person starting Irori will see it, and a home with one drops a stale code.
-    pub async fn setup_code_at_start(&self) {
+    /// `new_home`: the data folder had no database before this start.
+    pub async fn setup_code_at_start(&self, new_home: bool) {
+        self.0.setup_code.at_start(new_home);
         let owned = self.0.config.people().await.owned();
         self.0.setup_code.wanted(owned);
     }
@@ -10635,12 +10637,18 @@ mod tests {
         body: Option<serde_json::Value>,
         headers: &[(&str, &str)],
     ) -> anyhow::Result<(StatusCode, serde_json::Value, Option<String>)> {
+        // `(UI_HEADER, "")` sends no page header: a request from some other page.
+        let no_ui = headers
+            .iter()
+            .any(|(name, value)| *name == UI_HEADER && value.is_empty());
         let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header(BARE, "1")
-            .header(UI_HEADER, "1");
-        for (name, value) in headers {
+            .header(BARE, "1");
+        if !no_ui {
+            request = request.header(UI_HEADER, "1");
+        }
+        for (name, value) in headers.iter().filter(|(name, _)| *name != UI_HEADER) {
             request = request.header(*name, *value);
         }
         let request = match body {
@@ -10762,6 +10770,27 @@ mod tests {
         let (status, _, _) = bare(&app, "GET", "/api/home", None, &with).await?;
         assert_eq!(status, StatusCode::OK);
 
+        // Cookies ignore ports, so another page on this machine gets it sent too: a change
+        // carried by the cookie needs the header only Irori's page sends.
+        let kitchen = serde_json::json!({ "name": "Kitchen" });
+        let elsewhere = [("cookie", sent.as_str()), (UI_HEADER, "")];
+        let (status, why, _) = bare(
+            &app,
+            "POST",
+            "/api/areas",
+            Some(kitchen.clone()),
+            &elsewhere,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+        let (status, why, _) = bare(&app, "POST", "/api/areas", Some(kitchen), &with).await?;
+        assert!(status.is_success(), "{status} {why}");
+        // A program that sends the code itself is not a page, and needs no page header.
+        let program = [(setup_code::HEADER, TEST_CODE), (UI_HEADER, "")];
+        let hall = serde_json::json!({ "name": "Hall" });
+        let (status, why, _) = bare(&app, "POST", "/api/areas", Some(hall), &program).await?;
+        assert!(status.is_success(), "{status} {why}");
+
         // The browser that has it sets the home up; the code is gone with that.
         let owner = serde_json::json!({ "name": "Nico", "password": "correct horse" });
         let (status, why, _) = bare(&app, "POST", "/api/setup", Some(owner), &with).await?;
@@ -10809,6 +10838,46 @@ mod tests {
     /// The owner's password taken out of the files makes a new code: recovering a home is for
     /// whoever can read its files, not whoever can reach it, even while somebody else still has
     /// a password and the home asks who is there.
+    #[tokio::test]
+    async fn wrong_setup_codes_wait_and_are_written_down_only_until_then() -> anyhow::Result<()> {
+        let server = Server::new(core())?;
+        let app = server.app()?;
+        let wrong = serde_json::json!({ "code": "ABCD-EFGH-JKMP" });
+        for _ in 0..5 {
+            let (status, _, _) =
+                bare(&app, "POST", "/api/setup/code", Some(wrong.clone()), &[]).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        // Even the right one waits now, and none of these is written down.
+        for code in ["ABCD-EFGH-JKMP", TEST_CODE, TEST_CODE] {
+            let body = serde_json::json!({ "code": code });
+            let (status, why, _) = bare(&app, "POST", "/api/setup/code", Some(body), &[]).await?;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{why}");
+            assert!(
+                why["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("wrong codes"),
+                "{why}"
+            );
+        }
+        let (app, owner) = locked_home(&server).await?;
+        let rows = log_of(&app, &owner, |rows| {
+            rows.iter().any(|row| row["action"] == "owner_set_up")
+        })
+        .await?;
+        let tries = rows
+            .iter()
+            .filter(|row| row["action"] == "setup_code_given")
+            .collect::<Vec<_>>();
+        assert_eq!(tries.len(), 5, "{tries:?}");
+        assert!(
+            tries.iter().all(|row| row["outcome"] == "denied"),
+            "{tries:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_request_from_before_setup_makes_no_new_code() -> anyhow::Result<()> {
         let server = Server::new(core())?;
