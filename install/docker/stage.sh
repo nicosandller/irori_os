@@ -10,6 +10,7 @@
 #   <out>/amd64/extensions/<id>/...                each official extension, unpacked
 #   <out>/arm64/...
 #   <out>/entrypoint.sh                           how the image starts Irori
+#   <out>/healthcheck.sh                          how the image asks whether Irori answers
 #
 # `<id>/` is laid out the way `packages.rs` installs from (`IRORI_OFFICIAL_PACKAGES`): manifest,
 # icon, page, and the program in `bin/`. The image holds exactly the files the release ships;
@@ -49,3 +50,4 @@ for row in "amd64 x64 x86_64-unknown-linux-musl" "arm64 arm64 aarch64-unknown-li
     echo "staged $platform: irori and $(wc -l <<<"$extensions" | tr -d ' ') extensions"
 done
 install -m755 "$root/install/docker/entrypoint.sh" "$out/entrypoint.sh"
+install -m755 "$root/install/docker/healthcheck.sh" "$out/healthcheck.sh"

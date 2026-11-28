@@ -13,8 +13,9 @@ It needs Irori 1.7.0 or later: the first release with the Home Assistant extensi
 address empty needs that extension's version 0.5.0 or later.
 
 **Home Assistant OS** (a Green, a Yellow, or Home Assistant's own image on a Pi or a VM) runs only
-what its app store installs, so Irori can't be installed beside it this way. Install the Irori
-app instead (`install/home-assistant/irori`, and its `DOCS.md`).
+what its app store installs, so Irori can't be installed beside it this way. An Irori app for
+its app store is on the way (`install/home-assistant/irori`); it can be installed once it's
+published.
 
 Rather run Irori in Docker too? See [In Docker](#in-docker) below.
 
@@ -144,7 +145,14 @@ docker compose up -d
 
 It listens on `127.0.0.1:8480` like the service above, so steps 3 and 4 are the same: a tunnel the
 first time, then the Home Assistant extension with the address left empty. To reach it without a
-tunnel, add the same three variables under `environment:` in the compose file.
+tunnel, add the same three variables under `environment:` in the compose file, and change
+`IRORI_BIND_FALLBACK` there to `0.0.0.0:8480`. The image's health check follows `IRORI_TLS`.
+
+To update, change the version in the compose file's `image:` line to a newer release, then:
+
+```sh
+docker compose pull && docker compose up -d
+```
 
 ## USB radios and Bluetooth stay Home Assistant's
 

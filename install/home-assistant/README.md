@@ -1,5 +1,11 @@
 # Irori as a Home Assistant app (staged)
 
+> **Don't publish this yet.** Installed as it is, the app listens on your network before anyone
+> has set up Irori's owner, and stays open to anyone who finds port 8480 until someone does.
+> It waits for a one-time setup code: Irori printing a code to its log (the app's Log tab) when
+> it listens on the network with no owner, and asking for that code before the first setup.
+> Don't copy this folder into the app repository until that ships.
+
 This folder is the Home Assistant app definition. It is kept here so it changes with the image,
 but Home Assistant installs it from a small repository of its own, the one people add to
 Home Assistant's app store. This repository isn't that one.

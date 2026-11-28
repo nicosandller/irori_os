@@ -9,7 +9,8 @@ in Irori unless you turn that off.
 1. Install the app and press **Start**. Irori keeps its whole home (settings, database,
    extensions) in this app's data folder, so it's in Home Assistant's backups. Irori is stopped
    while a backup is made, because its database must not change under it.
-2. Press **Open web UI**. Irori opens in its own browser tab on port 8480.
+2. Press **Open web UI**. Irori opens in its own browser tab on port 8480, over https with a
+   certificate it made for itself: your browser asks about it once.
 3. **Set up the owner first.** The welcome asks who you are, with a password. Until then Irori
    is open to anyone on your network who finds port 8480, so do this straight away.
 

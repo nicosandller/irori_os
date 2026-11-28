@@ -14,9 +14,23 @@ name: irori
 
 services:
   irori:
-    image: ghcr.io/nicosandller/irori:latest
+    # A version, so updating is your choice: change it to a newer release, then
+    # `docker compose pull && docker compose up -d`.
+    image: ghcr.io/nicosandller/irori:1.7.0
     network_mode: host
     restart: unless-stopped
+    # Something to reap processes an extension leaves behind (Zigbee2MQTT, say): Irori doesn't.
+    init: true
+    environment:
+      # Fail loudly if 8480 is taken, rather than stepping to 8481 where the health check
+      # doesn't look.
+      IRORI_BIND_FALLBACK: 127.0.0.1:8480
+    # Close to the systemd unit's hardening. The entrypoint needs these four, as root, to give
+    # Irori its folder and drop to the `irori` user; Irori itself runs with none.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
     volumes:
       # The whole home: config in /var/lib/irori/config, the database and extensions beside it.
       - irori:/var/lib/irori

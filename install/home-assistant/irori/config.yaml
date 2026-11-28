@@ -20,8 +20,11 @@ ports:
   8480/tcp: 8480
 ports_description:
   8480/tcp: Irori's page (fixed at 8480 with host networking)
-webui: http://[HOST]:[PORT:8480]/
-watchdog: http://[HOST]:[PORT:8480]/api/health
+# https with Irori's own certificate (IRORI_TLS below): the owner's password and session never
+# cross the network in the clear. The browser asks once about that certificate. The watchdog only
+# checks that Irori's port answers, so it doesn't have to trust the certificate.
+webui: https://[HOST]:[PORT:8480]/
+watchdog: tcp://[HOST]:[PORT:8480]
 # The database is SQLite: Irori is stopped while Home Assistant backs up /data.
 backup: cold
 environment:
@@ -29,6 +32,8 @@ environment:
   IRORI_CONFIG: /data/config
   IRORI_BIND: 0.0.0.0:8480
   IRORI_BIND_FALLBACK: 0.0.0.0:8480
+  IRORI_TLS: "true"
   # Needed to open Irori from a browser: the home is open on the network until the welcome sets
-  # the owner's password, so do that first.
+  # the owner's password. That is why this app isn't published yet (../README.md): it waits for
+  # a one-time setup code that only the app's Log tab shows.
   IRORI_ALLOW_UNAUTHENTICATED_LAN: "true"
