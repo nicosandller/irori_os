@@ -2159,23 +2159,28 @@ async fn save_extension_settings(
     saved.map_err(|e| Box::new(edit_failed(e)))
 }
 
-/// The `(secret, setting)` pairs this save could affect: a `writeOnly` field whose own schema names
-/// an ordinary setting with `x-irori-secret-for`, when that setting is being saved. Empty for
-/// every extension that doesn't declare one, which then saves exactly as it always has.
+/// The ties this save could affect: a `writeOnly` field whose own schema names an ordinary
+/// setting with `x-irori-secret-for`, when that setting is being saved, with the setting's
+/// default. Empty for every extension that doesn't declare one, which then saves exactly as it
+/// always has.
 fn tied_secrets(
     properties: &serde_json::Map<String, serde_json::Value>,
     schema: &serde_json::Value,
     saving: &serde_json::Map<String, serde_json::Value>,
-) -> Vec<(String, String)> {
+) -> Vec<crate::config::Tie> {
     properties
         .iter()
         .filter(|(_, field)| is_write_only(field, schema))
         .filter_map(|(secret, field)| {
             let setting = field.get("x-irori-secret-for")?.as_str()?;
-            let ordinary = properties
+            let tied = properties
                 .get(setting)
-                .is_some_and(|tied| !is_write_only(tied, schema));
-            (ordinary && saving.contains_key(setting)).then(|| (secret.clone(), setting.to_owned()))
+                .filter(|tied| !is_write_only(tied, schema))?;
+            saving.contains_key(setting).then(|| crate::config::Tie {
+                secret: secret.clone(),
+                setting: setting.to_owned(),
+                default: tied.get("default").cloned(),
+            })
         })
         .collect()
 }
@@ -5647,17 +5652,65 @@ mod tests {
         }
     }
 
+    /// [`Tied`] whose address has a default, as the Home Assistant bridge's empty address means
+    /// the Home Assistant on the same machine: a token saved without an address is meant for it.
+    struct TiedDefault;
+
+    #[derive(Debug, Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[expect(dead_code)]
+    struct TiedDefaultSettings {
+        #[serde(default)]
+        #[schemars(default = "no_address")]
+        url: String,
+        #[serde(default)]
+        #[schemars(extend("x-irori-secret-for" = "url"))]
+        token: Option<TestSecret>,
+    }
+
+    fn no_address() -> String {
+        String::new()
+    }
+
+    impl irori_protocol::Protocol for TiedDefault {
+        type Config = TiedDefaultSettings;
+        const MANIFEST: &'static str = r#"
+            [extension]
+            id = "tied-default"
+            name = "Tied, with a default"
+            version = "0.1.0"
+            irori = ">=0.0.0"
+
+            [[contributes.protocol]]
+            iot_class = "local_push"
+            entity_kinds = ["switch"]
+        "#;
+        async fn run(
+            _: TiedDefaultSettings,
+            mut ctx: irori_protocol::ProtocolContext,
+        ) -> Result<(), irori_protocol::ProtocolError> {
+            while ctx.next_action().await.is_some() {}
+            Ok(())
+        }
+    }
+
     async fn tied_server() -> anyhow::Result<(Server, irori_core::ExtensionHost)> {
         let core = core();
         let host = irori_core::ExtensionHost::start(
             &core,
-            vec![irori_protocol::builtin::<Tied>().map_err(anyhow::Error::msg)?],
+            vec![
+                irori_protocol::builtin::<Tied>().map_err(anyhow::Error::msg)?,
+                irori_protocol::builtin::<TiedDefault>().map_err(anyhow::Error::msg)?,
+            ],
             irori_core::Timing::default(),
         )
         .map_err(anyhow::Error::msg)?;
-        let tied = ExtensionId::try_from("tied")?;
+        let ids = [
+            ExtensionId::try_from("tied")?,
+            ExtensionId::try_from("tied-default")?,
+        ];
         for _ in 0..500 {
-            if core.extensions().contains_key(&tied) {
+            if ids.iter().all(|id| core.extensions().contains_key(id)) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -5666,8 +5719,12 @@ mod tests {
     }
 
     async fn save_tied(server: &Server, body: serde_json::Value) -> anyhow::Result<()> {
+        save_to(server, "tied", body).await
+    }
+
+    async fn save_to(server: &Server, id: &str, body: serde_json::Value) -> anyhow::Result<()> {
         let (status, answer) = server
-            .json("POST", "/api/extensions/tied/settings", body)
+            .json("POST", &format!("/api/extensions/{id}/settings"), body)
             .await?;
         assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
         Ok(())
@@ -5734,6 +5791,34 @@ mod tests {
         Ok(())
     }
 
+    /// An address with a default (#170): a token saved without one was meant for the default, so a
+    /// first address typed afterwards is a new one and takes the token away. Typing the default
+    /// itself keeps it.
+    #[tokio::test]
+    async fn a_token_saved_for_the_default_address_goes_with_a_typed_one() -> anyhow::Result<()> {
+        let (server, host) = tied_server().await?;
+        save_to(&server, "tied-default", serde_json::json!({"token": "here"})).await?;
+        save_to(&server, "tied-default", serde_json::json!({"url": ""})).await?;
+        assert!(tied_secrets_file(&server).contains("here"));
+        save_to(
+            &server,
+            "tied-default",
+            serde_json::json!({"url": "http://b.local"}),
+        )
+        .await?;
+        assert!(!tied_secrets_file(&server).contains("here"));
+        // A new address with its own token keeps that one.
+        save_to(
+            &server,
+            "tied-default",
+            serde_json::json!({"url": "http://c.local", "token": "there"}),
+        )
+        .await?;
+        assert!(tied_secrets_file(&server).contains("there"));
+        host.shutdown().await;
+        Ok(())
+    }
+
     /// Without `x-irori-secret-for`, a changed setting leaves every secret alone.
     #[tokio::test]
     async fn an_extension_that_ties_nothing_saves_as_before() -> anyhow::Result<()> {
@@ -5773,7 +5858,11 @@ mod tests {
         };
         assert_eq!(
             tied_secrets(properties, &schema, &saving("url")),
-            [("token".to_owned(), "url".to_owned())]
+            [crate::config::Tie {
+                secret: "token".to_owned(),
+                setting: "url".to_owned(),
+                default: None,
+            }]
         );
         assert!(tied_secrets(properties, &schema, &saving("name")).is_empty());
         assert!(tied_secrets(properties, &schema, &saving("token")).is_empty());
