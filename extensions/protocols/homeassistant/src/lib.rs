@@ -279,6 +279,9 @@ struct Bridge {
     stored_devices: Vec<UniqueId>,
     /// Home Assistant automations Irori switched off, to switch back on ([`twins`]).
     twins: Vec<Held>,
+    /// Why the stored list couldn't be read: nothing is switched off or forgotten meanwhile,
+    /// or the next write would lose what's on it.
+    twins_unreadable: Option<String>,
 }
 
 /// Why the extension can't be removed yet: these automations are still off in Home Assistant.
@@ -298,6 +301,8 @@ enum TwinStep {
     Checked {
         ask: IncomingAsk,
         entity_id: String,
+        /// When it was asked: one read too late isn't switched off.
+        asked: Instant,
         found: Result<Option<(bool, String)>, String>,
     },
     /// Home Assistant answered a switch.
@@ -308,6 +313,13 @@ enum TwinStep {
         result: Result<(), HaError>,
     },
 }
+
+/// How long reading Home Assistant's automations may take before switching one off. With
+/// [`client::CALL_TIMEOUT`] for the switch, the whole hand-over stays well inside the core's
+/// 20 s for an answer to an ask, so the asker never gives up on a switch that then happens.
+const TWIN_READ_TIMEOUT: Duration = Duration::from_secs(6);
+/// The most the read may have taken, counting the wait for the loop, for the switch to be sent.
+const TWIN_READ_BUDGET: Duration = Duration::from_secs(8);
 
 /// Why a twin isn't switched off while "Let Irori control devices" is off.
 const TWIN_READ_ONLY: &str = "read-only: \"Let Irori control devices\" is off in the Home Assistant extension's settings, so Irori doesn't switch Home Assistant's automation off; the flow stays off";
@@ -385,13 +397,28 @@ impl Bridge {
         self.stored_entities = entities;
         self.stored_devices = devices;
         match ctx.load(twins::STORED).await {
-            Ok(stored) => self.twins = twins::read(stored),
-            Err(why) => tracing::warn!(%why, "couldn't read what Irori switched off"),
+            Ok(stored) => match twins::read(stored) {
+                Ok(held) => {
+                    self.twins = held;
+                    self.twins_unreadable = None;
+                }
+                Err(why) => self.twins_unreadable = Some(why),
+            },
+            Err(why) => self.twins_unreadable = Some(why.to_string()),
+        }
+        if let Some(why) = &self.twins_unreadable {
+            tracing::warn!(%why, "couldn't read what Irori switched off");
         }
     }
 
     /// Keeps the list of what Irori switched off, as it is now.
     async fn keep_twins(&self, ctx: &ProtocolContext) -> Result<(), String> {
+        if let Some(why) = &self.twins_unreadable {
+            return Err(format!(
+                "the list of what Irori switched off in Home Assistant couldn't be read ({why}), \
+                 so it isn't changed"
+            ));
+        }
         ctx.store(twins::STORED, json!(self.twins))
             .await
             .map_err(|why| format!("couldn't keep the list of what Irori switched off: {why}"))
@@ -465,10 +492,23 @@ impl Bridge {
         }
     }
 
+    /// Why the extension can't go while the stored list can't be read: removing it would
+    /// delete the list, and whatever is on it would stay off in Home Assistant.
+    fn unreadable_list(&self) -> Option<String> {
+        self.twins_unreadable.as_ref().map(|why| {
+            format!(
+                "the list of Home Assistant automations Irori switched off couldn't be read \
+                 ({why}); removing this extension now would leave them off, so it stays"
+            )
+        })
+    }
+
     /// The extension is being removed while Home Assistant isn't connected: fine with nothing
     /// switched off; otherwise it stays, or those automations would stay off for good.
     fn removing_offline(&self, removing: IncomingRemoving) {
-        if self.twins.is_empty() {
+        if let Some(why) = self.unreadable_list() {
+            removing.reply(Err(why));
+        } else if self.twins.is_empty() {
             removing.reply(Ok(()));
         } else {
             removing.reply(Err(cant_remove(&self.twins, NOT_CONNECTED)));
@@ -1177,20 +1217,14 @@ impl Session<'_> {
                     ask.reply(Err(TWIN_READ_ONLY.to_owned()));
                     return;
                 }
-                if self
-                    .bridge
-                    .twin(&entity_id)
-                    .is_some_and(|held| !held.releasing)
-                {
-                    ask.reply(Ok(json!({ "switched_off": true })));
-                    return;
-                }
-                // Read first: one already off in Home Assistant is left alone.
+                // Read first, even for one already on the list: one already off in Home
+                // Assistant is left alone, and one switched back on there is switched off again.
                 let client = self.client.clone();
                 let steps = self.twin_tx.clone();
+                let asked = Instant::now();
                 tokio::spawn(async move {
                     let found = client
-                        .request(Outgoing::GetStates, client::READ_TIMEOUT)
+                        .request(Outgoing::GetStates, TWIN_READ_TIMEOUT)
                         .await
                         .map(|states| twins::state_of(&states, &entity_id))
                         .map_err(|why| why.to_string());
@@ -1198,6 +1232,7 @@ impl Session<'_> {
                         .send(TwinStep::Checked {
                             ask,
                             entity_id,
+                            asked,
                             found,
                         })
                         .await;
@@ -1255,8 +1290,14 @@ impl Session<'_> {
             TwinStep::Checked {
                 ask,
                 entity_id,
+                asked,
                 found,
             } => match found {
+                // The asker would give up before Home Assistant answered the switch, and keep
+                // the flow off: so it isn't switched off at all.
+                _ if asked.elapsed() > TWIN_READ_BUDGET => ask.reply(Err(
+                    "Home Assistant was slow to answer; nothing was switched off".to_owned(),
+                )),
                 Err(why) => ask.reply(Err(format!(
                     "couldn't read Home Assistant's automations: {why}; nothing was switched off"
                 ))),
@@ -1382,6 +1423,10 @@ impl Session<'_> {
     /// The extension is being removed: everything Irori switched off is switched back on
     /// first. If one can't be, the extension stays.
     async fn removing(&mut self, ctx: &ProtocolContext, removing: IncomingRemoving) {
+        if let Some(why) = self.bridge.unreadable_list() {
+            removing.reply(Err(why));
+            return;
+        }
         if self.bridge.twins.is_empty() {
             removing.reply(Ok(()));
             return;
@@ -1402,25 +1447,46 @@ impl Session<'_> {
             }
         });
         let results = futures_util::future::join_all(switches).await;
-        let mut why = None;
-        for (entity_id, result) in results {
-            match result {
-                Ok(()) => self.bridge.twins.retain(|held| held.entity_id != entity_id),
-                Err(not) => {
-                    why.get_or_insert(not);
-                    if let Some(held) = self.bridge.twin(&entity_id) {
-                        held.releasing = true;
-                    }
+        let why = results
+            .iter()
+            .find_map(|(_, sent)| sent.as_ref().err().cloned());
+        let Some(why) = why else {
+            // All back on: the extension can go.
+            self.bridge.twins.clear();
+            if let Err(also) = self.bridge.keep_twins(ctx).await {
+                tracing::warn!(%also, "couldn't keep the list");
+            }
+            removing.reply(Ok(()));
+            return;
+        };
+        // The extension stays, and so do the flows that are on: what was switched back on for
+        // a flow still on goes off again, so the two never both run. One whose flow was already
+        // off (being given back) can stay on, and leaves the list.
+        let mut off_again = Vec::new();
+        for (entity_id, sent) in results {
+            let Some(index) = self
+                .bridge
+                .twins
+                .iter()
+                .position(|held| held.entity_id == entity_id)
+            else {
+                continue;
+            };
+            match (sent.is_ok(), self.bridge.twins[index].releasing) {
+                (true, true) => {
+                    self.bridge.twins.remove(index);
                 }
+                (true, false) => off_again.push(entity_id),
+                (false, _) => {}
             }
         }
         if let Err(also) = self.bridge.keep_twins(ctx).await {
             tracing::warn!(%also, "couldn't keep the list");
         }
-        match why {
-            None => removing.reply(Ok(())),
-            Some(why) => removing.reply(Err(cant_remove(&self.bridge.twins, &why))),
+        for entity_id in off_again {
+            self.switch(None, entity_id, false);
         }
+        removing.reply(Err(cant_remove(&self.bridge.twins, &why)));
     }
 
     /// A camera's picture as it is now, from Home Assistant's camera proxy. Its token stays in

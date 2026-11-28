@@ -100,6 +100,12 @@ pub fn still_waiting(answer: &Value) -> Option<String> {
     answer["home_assistant_waiting"].as_str().map(str::to_owned)
 }
 
+/// Whether turning a flow off left its Home Assistant automation as it was, because Irori
+/// hadn't switched it off: the owner had, or took it off the list.
+pub fn left_alone(answer: &Value) -> bool {
+    answer["home_assistant_switched_on"] == Value::Bool(false) && still_waiting(answer).is_none()
+}
+
 /// What bringing one over did: the flow it made (or had made before), or why it can't come
 /// over, and then nothing was made.
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -71,6 +71,8 @@ pub enum Fetched {
         done: Value,
         answer: Result<Value, String>,
     },
+    /// What Irori switched off, read to put right ([`crate::twin::reconcile`]).
+    Twins { twins: Result<Value, String> },
 }
 
 /// One of Home Assistant's automations, as the Home Assistant extension lists it.

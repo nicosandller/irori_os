@@ -83,6 +83,25 @@ pub fn give_back(service: &Service, entity_id: String, request: Option<AppReques
     );
 }
 
+/// Reads what Irori switched off in Home Assistant, and asks back each one whose flow is off
+/// or gone: Irori stopped, or the asker gave up, between the automation going off and its flow
+/// going on. Done once the Home Assistant extension is first seen, and after a failed hand-over.
+pub fn reconcile(service: &Service) {
+    if !crate::rpc::bridged(&service.registry) {
+        return;
+    }
+    let client = service.client.clone();
+    let fetched = service.fetched_tx.clone();
+    tokio::spawn(async move {
+        let bridge = ExtensionId::try_from(BRIDGE).expect("a valid id");
+        let twins = client
+            .ask_extension(bridge, "twins.list", json!({}))
+            .await
+            .map_err(|why| why.to_string());
+        let _ = fetched.send(Fetched::Twins { twins });
+    });
+}
+
 /// Starts on the owner's question about a flow with a twin.
 pub fn start(service: &mut Service, request: AppRequest) {
     let Some((id, twin)) = twin(service, &request.params) else {
@@ -177,6 +196,8 @@ pub fn handed_over(
             request.answer(Err(format!(
                 "Home Assistant's automation wasn't switched off, so the flow stays off: {why}"
             )));
+            // In case it went off after all, after the answer was given up on.
+            reconcile(service);
             return;
         }
     };
@@ -216,6 +237,9 @@ pub fn gave_back(request: Option<AppRequest>, done: Value, answer: Result<Value,
     };
     match answer {
         Ok(answer) => {
+            if let Some(switched_on) = answer.get("switched_on") {
+                done["home_assistant_switched_on"] = switched_on.clone();
+            }
             if let Some(waiting) = answer.get("waiting") {
                 done["home_assistant_waiting"] = waiting.clone();
             }

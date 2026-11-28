@@ -70,14 +70,18 @@ pub fn listed(held: &[Held]) -> Value {
     json!({ "twins": held })
 }
 
-/// Reads the list back from what was stored.
-pub fn read(stored: Option<Value>) -> Vec<Held> {
-    stored
-        .and_then(|value| serde_json::from_value::<Vec<Held>>(value).ok())
-        .unwrap_or_default()
+/// Reads the list back from what was stored: an error when it's there but can't be read, so
+/// it isn't overwritten and lost.
+pub fn read(stored: Option<Value>) -> Result<Vec<Held>, String> {
+    let Some(stored) = stored else {
+        return Ok(Vec::new());
+    };
+    let held = serde_json::from_value::<Vec<Held>>(stored)
+        .map_err(|why| format!("the stored list isn't readable: {why}"))?;
+    Ok(held
         .into_iter()
         .filter(|held| is_automation(&held.entity_id))
-        .collect()
+        .collect())
 }
 
 /// The automation's state and name in `get_states`'s answer: `None` when Home Assistant has no
@@ -121,12 +125,13 @@ mod tests {
             },
         ];
         let kept = serde_json::to_value(&held).expect("json");
-        assert_eq!(read(Some(kept)), held);
-        assert_eq!(read(None), Vec::new());
-        assert_eq!(read(Some(json!("odd"))), Vec::new());
+        assert_eq!(read(Some(kept)), Ok(held));
+        assert_eq!(read(None), Ok(Vec::new()));
+        // Kept as it is, not overwritten with an empty list.
+        assert!(read(Some(json!("odd"))).is_err());
         // Only automations are ever switched back on from the list, whatever is in the store.
         let odd = json!([{ "entity_id": "light.hall", "name": "Hall" }]);
-        assert_eq!(read(Some(odd)), Vec::new());
+        assert_eq!(read(Some(odd)), Ok(Vec::new()));
     }
 
     #[test]

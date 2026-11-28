@@ -900,6 +900,12 @@ pub fn finish_fetched(service: &mut Service, fetched: home_assistant::Fetched) {
             done,
             answer,
         } => crate::twin::gave_back(request, done, answer),
+        Fetched::Twins { twins } => match twins {
+            Ok(twins) => {
+                switched_off(service, &twins);
+            }
+            Err(why) => tracing::warn!(%why, "couldn't read what Irori switched off"),
+        },
         Fetched::Setup {
             request,
             list,
@@ -986,6 +992,20 @@ pub fn restore_or_forget(service: &mut Service, request: AppRequest) {
                 Err(why) => request.answer(Err(why)),
             }
         });
+        return;
+    }
+    let underway = service.twins_underway.iter().any(|id| {
+        service
+            .store
+            .flow(id)
+            .and_then(|flow| flow.home_assistant.as_ref())
+            .is_some_and(|twin| twin.entity_id == entity_id)
+    });
+    if underway {
+        request.answer(Err(
+            "Home Assistant is still being asked about this automation; try again in a moment"
+                .to_owned(),
+        ));
         return;
     }
     let turned_off: Vec<Flow> = service

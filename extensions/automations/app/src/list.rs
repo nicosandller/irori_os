@@ -176,7 +176,11 @@ pub fn List() -> impl IntoView {
                                                             let answer = api::enable(&id, on).await;
                                                             if twinned {
                                                                 let note = answer.map(|done| api::still_waiting(&done).map_or_else(
-                                                                    || "Turned off. Home Assistant runs its automation again.".to_owned(),
+                                                                    || if api::left_alone(&done) {
+                                                                        "Turned off. Irori hadn't switched off its Home Assistant automation, so it's left as it is there.".to_owned()
+                                                                    } else {
+                                                                        "Turned off. Home Assistant runs its automation again.".to_owned()
+                                                                    },
                                                                     |why| format!("Turned off. Home Assistant's automation will be switched back on as soon as it can be: {why}"),
                                                                 ));
                                                                 let _ = said.try_update(|all| all.insert(id, note));
@@ -450,7 +454,7 @@ fn SwitchedOffList(
                         changed.run(());
                     });
                 };
-                let forget = act.clone();
+                let forget = act;
                 view! {
                     <div class="row">
                         <span class="name grow">{twin.name.clone()}" "<span class="meta mono">{twin.entity_id.clone()}</span></span>

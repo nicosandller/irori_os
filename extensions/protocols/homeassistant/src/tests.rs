@@ -1299,3 +1299,97 @@ async fn the_list_outlives_restarts_and_removal_gives_everything_back() {
     world.stop().await;
     assert_eq!(automation_state(&fake, "automation.porch"), "off");
 }
+
+/// A removal refused while connected leaves the twin with its flow on: it isn't switched on
+/// later, at the next connection, while its flow is still on in Irori.
+#[tokio::test]
+async fn a_refused_removal_keeps_the_twin_off_while_its_flow_is_on() {
+    let fake = FakeHa::start(twin_home()).await.expect("a fake");
+    let store = Store::default();
+    let world = world_keeping(settings(&fake), Arc::clone(&store)).await;
+    world.running().await;
+    world
+        .asked(
+            "automations",
+            "twin.hand_over",
+            json!({ "entity_id": "automation.hall" }),
+        )
+        .await
+        .expect("switched off");
+    fake.with_world(|world| world.refuse_calls = Some("Automation is locked".into()));
+    world.removing().await.expect_err("stays installed");
+    fake.with_world(|world| world.refuse_calls = None);
+    fake.drop_connections();
+    // Long enough to reconnect and retry anything waiting.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let state = automation_state(&fake, "automation.hall");
+    let listed = world
+        .asked("automations", "twins.list", json!({}))
+        .await
+        .expect("listed");
+    world.stop().await;
+    assert_eq!(state, "off", "its flow is still on");
+    assert_eq!(listed["twins"][0]["entity_id"], "automation.hall");
+    assert!(listed["twins"][0].get("releasing").is_none());
+}
+
+/// Handing over one already on the list reads Home Assistant again: switched back on there
+/// meanwhile, it's switched off again.
+#[tokio::test]
+async fn a_second_hand_over_reads_home_assistant_again() {
+    let fake = FakeHa::start(twin_home()).await.expect("a fake");
+    let store = Store::default();
+    let world = world_keeping(settings(&fake), Arc::clone(&store)).await;
+    world.running().await;
+    let hall = json!({ "entity_id": "automation.hall" });
+    world
+        .asked("automations", "twin.hand_over", hall.clone())
+        .await
+        .expect("switched off");
+    fake.with_world(|world| {
+        world
+            .states
+            .get_mut("automation.hall")
+            .expect("the automation")
+            .0 = "on".into()
+    });
+    let answer = world
+        .asked("automations", "twin.hand_over", hall)
+        .await
+        .expect("answered");
+    let state = automation_state(&fake, "automation.hall");
+    world.stop().await;
+    assert_eq!(answer["switched_off"], true);
+    assert_eq!(state, "off");
+}
+
+/// A list kept in the store that can't be read isn't overwritten, and the extension isn't
+/// removed while it can't be read.
+#[tokio::test]
+async fn an_unreadable_list_is_kept_and_holds_removal() {
+    let fake = FakeHa::start(twin_home()).await.expect("a fake");
+    let store = Store::default();
+    store
+        .lock()
+        .expect("the store")
+        .insert(crate::twins::STORED.to_owned(), json!("not a list"));
+    let world = world_keeping(settings(&fake), Arc::clone(&store)).await;
+    world.running().await;
+    let handed = world
+        .asked(
+            "automations",
+            "twin.hand_over",
+            json!({ "entity_id": "automation.hall" }),
+        )
+        .await;
+    let removed = world.removing().await;
+    let state = automation_state(&fake, "automation.hall");
+    world.stop().await;
+    assert!(handed.is_err(), "nothing is switched off: {handed:?}");
+    assert!(removed.is_err());
+    assert_eq!(state, "on");
+    assert_eq!(
+        store.lock().expect("the store").get(crate::twins::STORED),
+        Some(&json!("not a list"))
+    );
+}

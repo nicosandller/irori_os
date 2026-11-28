@@ -226,6 +226,22 @@ async fn started(dir: &std::path::Path, ha: &Shared) -> Page {
     let (service, calls) = Service::start(client, store).await.expect("starts");
     // The service's loop isn't `Send`: it runs on the test's own thread.
     tokio::task::spawn_local(serve(service, incoming, calls));
+    // Once it sees Home Assistant, it reads what Irori switched off there, to put it right.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ha
+        .lock()
+        .expect("ha")
+        .asked
+        .iter()
+        .any(|m| m == "twins.list")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never read the list"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ha.lock().expect("ha").asked.clear();
     Page {
         asks: asks_tx,
         answers,
@@ -339,6 +355,8 @@ async fn hands_over_and_back() {
         ha.lock().expect("ha").asked,
         vec![
             "twin.hand_over",
+            // Refused: what Irori switched off is read, in case it went off after all.
+            "twins.list",
             "twin.hand_over",
             "automations.list",
             "twins.list",
@@ -349,7 +367,8 @@ async fn hands_over_and_back() {
     );
 }
 
-/// A flow whose file went while its twin was off: opening the list asks for the twin back.
+/// A flow whose file went while its twin was off (or Irori stopped between the twin going off
+/// and its flow going on): the twin is asked back once Automations starts, without the page.
 #[tokio::test]
 async fn a_twin_whose_flow_is_gone_is_given_back() {
     tokio::task::LocalSet::new().run_until(orphan()).await;
@@ -364,12 +383,7 @@ async fn orphan() {
         ha.on.insert(TWIN.to_owned(), false);
         ha.held.push(TWIN.to_owned());
     }
-    let mut page = started(dir.path(), &ha).await;
-    let listed = page
-        .ask("home_assistant.automations", json!({}))
-        .await
-        .expect("a list");
-    assert_eq!(listed["switched_off"][0]["waiting"], true, "{listed}");
+    let _page = started(dir.path(), &ha).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !ha.lock().expect("ha").on[TWIN] {
         assert!(tokio::time::Instant::now() < deadline, "never given back");

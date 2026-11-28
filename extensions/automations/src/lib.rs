@@ -75,6 +75,9 @@ pub struct Service {
     fetched: Option<mpsc::UnboundedReceiver<home_assistant::Fetched>>,
     /// Flows whose Home Assistant twin is being switched off right now ([`twin`]).
     pub twins_underway: BTreeSet<RuleId>,
+    /// Whether what Irori switched off in Home Assistant was put right since starting
+    /// ([`twin::reconcile`]), once the Home Assistant extension is seen.
+    pub twins_reconciled: bool,
 }
 
 impl Service {
@@ -255,6 +258,7 @@ impl Service {
             calls,
             kept_running: BTreeSet::new(),
             twins_underway: BTreeSet::new(),
+            twins_reconciled: false,
             fetched_tx,
             fetched: Some(fetched),
         };
@@ -773,6 +777,10 @@ pub async fn serve(
                 reading.read(&mut service, &mut incoming).await;
             }
             _ = poll.tick() => {
+                if !service.twins_reconciled && rpc::bridged(&service.registry) {
+                    service.twins_reconciled = true;
+                    twin::reconcile(&service);
+                }
                 if service.store.poll() {
                     for problem in service.store.problems() {
                         tracing::warn!(file = %problem.file, "{}", problem.reason);

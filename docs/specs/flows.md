@@ -335,6 +335,14 @@ keeps the list of what it switched off in its store, so it survives restarts, an
 on what it still owes each time it connects. **If Irori is stopped while a flow is on, its
 automation stays off in Home Assistant until Irori is back.** A flow file edited by hand to turn
 such a flow on isn't handed over: it runs beside Home Assistant's until turned off and on again.
+Turning a flow on always reads the automation's state first, even one already on the list, and
+the Home Assistant extension finishes reading and switching well inside the core's 20 s for an
+answer (a read slower than 8 s switches nothing), so the page is never told "not switched off"
+about one that then goes off. When Automations first sees the Home Assistant extension, after a
+failed hand-over, and when the list is opened, any twin on the list whose flow is off or gone is
+asked back. A removal that can't switch every twin back on is refused, and the ones switched on
+for flows still on are switched off again. A stored list that can't be read is left as it is:
+nothing is switched off and the extension isn't removed until it can be.
 
 **Bringing a Home Assistant automation over** (issue #198). All or nothing: half an automation
 would run differently from the whole one Home Assistant keeps running. What translates:
