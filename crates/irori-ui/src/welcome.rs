@@ -315,6 +315,7 @@ pub fn Welcome() -> impl IntoView {
                                 crate::welcome_ha::said(&brought)
                             )}
                         </li>
+                        {brought.left_out.clone().map(|note| view! { <li>{note}</li> })}
                     </ul>
                 })}
                 <p class="muted small">"Both are in Settings, under Users and Location and time zone."</p>
