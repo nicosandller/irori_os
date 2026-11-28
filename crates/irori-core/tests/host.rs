@@ -2400,6 +2400,10 @@ impl irori_core::HistorySource for BeganAnHourAgo {
     fn forget(&self, _: &EntityId) {}
 }
 
+fn soon() -> tokio::time::Instant {
+    tokio::time::Instant::now() + irori_core::PAST_TIMEOUT
+}
+
 fn a_day_ago() -> irori_protocol::types::Timestamp {
     irori_protocol::types::Timestamp::from_jiff(
         jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24),
@@ -2417,7 +2421,7 @@ async fn a_bridge_lends_history_from_before_irori_once() {
     assert!(core.lends_history(&lamp));
 
     let lent = core
-        .past_changes(&lamp, a_day_ago())
+        .past_changes(&lamp, a_day_ago(), soon())
         .await
         .expect("the bridge's history");
     let ons: Vec<bool> = lent
@@ -2436,7 +2440,10 @@ async fn a_bridge_lends_history_from_before_irori_once() {
     assert_eq!(LENT.load(Ordering::SeqCst), 1);
 
     // Asked again: answered from memory, and where Irori's record begins isn't looked up again.
-    let again = core.past_changes(&lamp, a_day_ago()).await.expect("kept");
+    let again = core
+        .past_changes(&lamp, a_day_ago(), soon())
+        .await
+        .expect("kept");
     let when = |states: &[irori_protocol::types::EntityState]| {
         states
             .iter()
@@ -2458,8 +2465,96 @@ async fn a_protocol_that_keeps_no_history_is_never_asked() {
     eventually("the lamp is in the home", || core.state(&lamp).is_some()).await;
 
     assert!(!core.lends_history(&lamp));
-    assert!(core.past_changes(&lamp, a_day_ago()).await.is_none());
+    assert!(
+        core.past_changes(&lamp, a_day_ago(), soon())
+            .await
+            .is_none()
+    );
     assert!(core.past_hours(&lamp, a_day_ago()).await.is_none());
     // Not even Irori's own history was asked where it begins: a native home does no extra work.
     assert_eq!(history.0.load(Ordering::SeqCst), 0);
+}
+
+/// How many times the silent lender was asked.
+static ASKED_SILENTLY: AtomicUsize = AtomicUsize::new(0);
+
+/// Three lights whose protocol says it keeps their history, and never answers when asked: a
+/// bridged system that hangs.
+struct SilentLender;
+impl Protocol for SilentLender {
+    type Config = NoSettings;
+    const MANIFEST: &'static str = r#"
+        [extension]
+        id = "silent"
+        name = "Silent"
+        version = "0.1.0"
+        irori = ">=0.0.0"
+
+        [[contributes.protocol]]
+        iot_class = "local_push"
+        entity_kinds = ["light"]
+        history = true
+    "#;
+    async fn run(_: NoSettings, mut ctx: ProtocolContext) -> Result<(), ProtocolError> {
+        for n in ["one", "two", "three"] {
+            ctx.describe_entity(EntityDescription {
+                unique_id: uid(n),
+                name: Some(Name::try_from(n)?),
+                device_unique_id: None,
+                suggested_object_id: None,
+                capabilities: Capabilities::Light(LightCapabilities {
+                    brightness: true,
+                    color_temp_kelvin: None,
+                    rgb: false,
+                }),
+                entity_category: None,
+            })
+            .await?;
+        }
+        // Held, not answered and not dropped.
+        let mut held = Vec::new();
+        while let Some(incoming) = ctx.next().await {
+            if let irori_protocol::Incoming::History(asked) = incoming {
+                ASKED_SILENTLY.fetch_add(1, Ordering::SeqCst);
+                held.push(asked);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bridge_that_hangs_costs_one_wait_and_one_question() {
+    let core = Core::new(Arc::new(SystemClock));
+    core.use_history(Arc::new(BeganAnHourAgo::default()));
+    let _host = start(&core, builtin::<SilentLender>().expect("valid"));
+    let lights = || -> Vec<EntityId> {
+        core.entities()
+            .into_iter()
+            .filter(|entity| entity.protocol.as_str() == "silent")
+            .map(|entity| entity.id)
+            .collect()
+    };
+    eventually("the lights are in the home", || lights().len() == 3).await;
+    let lights = lights();
+    assert!(lights.iter().all(|light| core.lends_history(light)));
+
+    // Irori's own were cut to the newest: nothing is borrowed, and nothing asked.
+    let joined = core
+        .with_past_changes(&lights[0], a_day_ago(), Vec::new(), true, soon())
+        .await;
+    assert!(joined.borrowed.is_none() && joined.cut);
+    assert_eq!(ASKED_SILENTLY.load(Ordering::SeqCst), 0);
+
+    // One question about all three, as an engine's: one wait, and nothing asked once it's over.
+    let began = tokio::time::Instant::now();
+    let deadline = soon();
+    for light in &lights {
+        let joined = core
+            .with_past_changes(light, a_day_ago(), Vec::new(), false, deadline)
+            .await;
+        assert!(joined.borrowed.is_none());
+    }
+    assert_eq!(began.elapsed(), irori_core::PAST_TIMEOUT);
+    assert_eq!(ASKED_SILENTLY.load(Ordering::SeqCst), 1);
 }

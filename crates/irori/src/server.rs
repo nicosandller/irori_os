@@ -505,23 +505,25 @@ async fn entity_history(
             format!("there's no entity `{entity_id}`"),
         );
     }
-    let irori_recorder::Changes {
-        mut states,
-        truncated,
-    } = state.0.history.last_day(&entity_id);
+    let irori_recorder::Changes { states, truncated } = state.0.history.last_day(&entity_id);
     // Before Irori recorded a bridged entity, from the system it bridges. Nothing is asked for
-    // an entity whose protocol can't lend history.
-    let mut borrowed = None;
-    if state.0.core.lends_history(&entity_id)
-        && let Some(past) = state
+    // an entity whose protocol can't lend history, nor when Irori's own were cut.
+    let (states, truncated, borrowed) = if state.0.core.lends_history(&entity_id) {
+        let joined = state
             .0
             .core
-            .past_changes(&entity_id, crate::history::day_ago())
-            .await
-    {
-        states = irori_core::join_past(past.states, states);
-        borrowed = Some(past.borrowed);
-    }
+            .with_past_changes(
+                &entity_id,
+                crate::history::day_ago(),
+                states,
+                truncated,
+                tokio::time::Instant::now() + irori_core::PAST_TIMEOUT,
+            )
+            .await;
+        (joined.states, joined.cut, joined.borrowed)
+    } else {
+        (states, truncated, None)
+    };
     // The calls the changes answered, found in the activity log. At most as many as there are
     // changes in a day worth drawing.
     let calls: Vec<ContextId> = states

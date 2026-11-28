@@ -94,12 +94,14 @@ pub enum Outgoing {
     CameraStream {
         entity_id: String,
     },
-    /// One entity's recorded changes from `start_time` to `end_time` (RFC 3339), compressed,
-    /// with attributes on the first row only.
+    /// One entity's recorded changes from `start_time` to `end_time` (RFC 3339), compressed.
+    /// With `minimal`, attributes come on the first row only: for a kind whose value is all in
+    /// its state.
     HistoryDuringPeriod {
         entity_id: String,
         start_time: String,
         end_time: String,
+        minimal: bool,
     },
     /// One entity's hourly statistics from `start_time` to `end_time`: `types` of them.
     StatisticsDuringPeriod {
@@ -151,11 +153,12 @@ impl Outgoing {
                 entity_id,
                 start_time,
                 end_time,
+                minimal,
             } => {
                 body["entity_ids"] = json!([entity_id]);
                 body["start_time"] = json!(start_time);
                 body["end_time"] = json!(end_time);
-                body["minimal_response"] = json!(true);
+                body["minimal_response"] = json!(minimal);
                 body["include_start_time_state"] = json!(true);
                 body["significant_changes_only"] = json!(true);
             }
@@ -608,6 +611,7 @@ mod tests {
                 entity_id: "sensor.power".into(),
                 start_time: "2026-11-20T00:00:00Z".into(),
                 end_time: "2026-11-21T00:00:00Z".into(),
+                minimal: true,
             },
             Outgoing::StatisticsDuringPeriod {
                 statistic_id: "sensor.power".into(),

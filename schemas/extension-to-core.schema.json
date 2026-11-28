@@ -3110,7 +3110,7 @@
           "$ref": "#/$defs/Availability"
         },
         "state": {
-          "description": "The value, as the entity's kind has it; `null` when the system didn't know it.",
+          "description": "The value, as the entity's kind has it; `null` when the system didn't know it. While\n`unavailable`, the last value the system had.",
           "anyOf": [
             {
               "$ref": "#/$defs/State"

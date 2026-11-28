@@ -180,8 +180,9 @@ extension then says so on its page and asks for another token there.
 - Keeping a copy of Home Assistant's history in Irori, so it outlives Home Assistant's own
   retention or a disconnect: it's read each time for now. The assistant and a helper's preview
   read Irori's own history only; charts and backtests have Home Assistant's too.
-- An attribute's own history: a light's past brightness is the first row's for the whole
-  stretch, since Home Assistant sends attributes once in a minimal answer. On and off are right.
+- An attribute's own history between changes of state: a light dimmed without turning on or
+  off isn't in what's lent, since only Home Assistant's significant changes are asked for. Each
+  change that is has the brightness, position or temperature it had then.
 - A welcome step for trying Irori this way (#166),
   showing which side runs what (#169), handing a device over from Home Assistant to a native
   extension (#168), and packaging for Home Assistant OS (#170, #171).

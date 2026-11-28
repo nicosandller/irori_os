@@ -22,7 +22,8 @@ pub struct PastChange {
     /// `unavailable` when the system had lost the device then.
     #[serde(default = "available", skip_serializing_if = "is_available")]
     pub availability: Availability,
-    /// The value, as the entity's kind has it; `null` when the system didn't know it.
+    /// The value, as the entity's kind has it; `null` when the system didn't know it. While
+    /// `unavailable`, the last value the system had.
     #[serde(deserialize_with = "Option::deserialize")]
     pub state: Option<State>,
 }

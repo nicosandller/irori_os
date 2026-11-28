@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use irori_protocol::history::MAX_PAST_CHANGES;
 use irori_protocol::{Past, PastHour};
 use irori_types::{EntityId, EntityState, Timestamp};
 use serde::Serialize;
@@ -47,6 +48,16 @@ pub struct BorrowedChanges {
     pub borrowed: Borrowed,
 }
 
+/// An entity's changes as a page or an engine gets them: what was borrowed, then Irori's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Joined {
+    pub states: Vec<EntityState>,
+    /// Where the borrowed ones came from, when there are any.
+    pub borrowed: Option<Borrowed>,
+    /// Older changes were left out: there were more than [`MAX_PAST_CHANGES`].
+    pub cut: bool,
+}
+
 /// Hourly summaries from before Irori summarized an entity, oldest first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BorrowedHours {
@@ -54,31 +65,40 @@ pub struct BorrowedHours {
     pub borrowed: Borrowed,
 }
 
-/// Irori's own changes after the borrowed ones. Irori's first change of a bridged entity is the
-/// bridge telling it what the entity is when it connects, not a change: when it says the same
-/// as the last borrowed one, it's left out, so a chart doesn't show a step and a backtest
-/// doesn't see the entity "turn on" again at the seam. Before that, Irori may have kept the
-/// entity as it was added, with no value yet: that isn't a change either, and is left out too.
-pub fn join(borrowed: Vec<EntityState>, own: Vec<EntityState>) -> Vec<EntityState> {
+/// Irori's own changes after the borrowed ones, the newest [`MAX_PAST_CHANGES`] of them all,
+/// and whether older ones were left out to keep to that.
+///
+/// Irori's first change of a bridged entity is the bridge telling it what the entity is when it
+/// connects, not a change: when it says the same as the last borrowed one, it's left out, so a
+/// chart doesn't show a step and a backtest doesn't see the entity "turn on" again at the seam.
+/// Before that, Irori may have kept the entity as it was added, with no value yet: Irori wrote
+/// that itself (its origin is the system), it isn't a change either, and is left out too. A
+/// device that really said it didn't know is kept.
+///
+/// Only join onto Irori's own changes when they weren't cut: otherwise there's a stretch between
+/// where the borrowed ones end and Irori's own read begins that neither covers.
+pub fn join(borrowed: Vec<EntityState>, own: Vec<EntityState>) -> (Vec<EntityState>, bool) {
     let mut joined = borrowed;
     let mut own = own.into_iter().peekable();
-    if joined.is_empty() {
-        joined.extend(own);
-        return joined;
-    }
-    while own.peek().is_some_and(|first| {
-        first.state.is_none() && first.availability == irori_types::Availability::Available
-    }) {
-        own.next();
-    }
-    if let (Some(last), Some(first)) = (joined.last(), own.peek())
-        && last.state == first.state
-        && last.availability == first.availability
-    {
-        own.next();
+    if !joined.is_empty() {
+        while own.peek().is_some_and(|first| {
+            first.state.is_none()
+                && first.availability == irori_types::Availability::Available
+                && first.context.origin == irori_types::Origin::System
+        }) {
+            own.next();
+        }
+        if let (Some(last), Some(first)) = (joined.last(), own.peek())
+            && last.state == first.state
+            && last.availability == first.availability
+        {
+            own.next();
+        }
     }
     joined.extend(own);
-    joined
+    let extra = joined.len().saturating_sub(MAX_PAST_CHANGES);
+    joined.drain(..extra);
+    (joined, extra > 0)
 }
 
 #[derive(Debug)]
@@ -121,11 +141,19 @@ impl PastCache {
 
     /// Once there is a first row it stays the first, until retention deletes it, and then the
     /// one kept is only earlier than the truth: less is borrowed, never the same twice.
+    /// An answer kept from before there was one asked up to "now", and Irori's own record began
+    /// since: it's let go, so what the bridged system kept between its end and Irori's first row
+    /// is asked for.
     pub(crate) fn note_began(&self, entity_id: &EntityId, hourly: bool, at: Timestamp) {
+        let key = (entity_id.clone(), hourly);
         self.began
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert((entity_id.clone(), hourly), at);
+            .insert(key.clone(), at);
+        let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        if answers.get(&key).is_some_and(|kept| kept.open) {
+            answers.remove(&key);
+        }
     }
 
     /// The answer kept for this stretch, cut to it.
@@ -248,7 +276,8 @@ mod tests {
             switch(true, "2026-11-20T12:00:00Z"),
             switch(false, "2026-11-20T13:00:00Z"),
         ];
-        let joined = join(borrowed, own);
+        let (joined, cut) = join(borrowed, own);
+        assert!(!cut);
         let ons: Vec<bool> = joined
             .iter()
             .map(|state| matches!(state.state, Some(State::Switch(SwitchState { on: true }))))
@@ -259,11 +288,58 @@ mod tests {
 
     #[test]
     fn a_real_change_at_the_seam_is_kept() {
-        let joined = join(
+        let (joined, _) = join(
             vec![switch(false, "2026-11-20T08:00:00Z")],
             vec![switch(true, "2026-11-20T12:00:00Z")],
         );
         assert_eq!(joined.len(), 2);
+    }
+
+    #[test]
+    fn a_device_that_said_it_didnt_know_is_kept_at_the_seam() {
+        let mut unknown = switch(true, "2026-11-20T12:00:00Z");
+        unknown.state = None;
+        unknown.context.origin = Origin::Device {
+            protocol: irori_types::ProtocolId::try_from("homeassistant").expect("an id"),
+        };
+        let (joined, _) = join(
+            vec![switch(true, "2026-11-20T08:00:00Z")],
+            vec![unknown, switch(true, "2026-11-20T12:05:00Z")],
+        );
+        let states: Vec<bool> = joined.iter().map(|state| state.state.is_some()).collect();
+        assert_eq!(states, [true, false, true]);
+    }
+
+    #[test]
+    fn the_joined_changes_are_the_newest_of_them() {
+        let borrowed: Vec<EntityState> = (0..MAX_PAST_CHANGES)
+            .map(|i| switch(i % 2 == 0, "2026-11-20T08:00:00Z"))
+            .collect();
+        let (joined, cut) = join(
+            borrowed,
+            vec![
+                switch(false, "2026-11-20T12:00:00Z"),
+                switch(true, "2026-11-20T13:00:00Z"),
+            ],
+        );
+        assert!(cut);
+        assert_eq!(joined.len(), MAX_PAST_CHANGES);
+        assert_eq!(
+            joined.last().map(|state| state.last_updated.to_string()),
+            Some("2026-11-20T13:00:00Z".into())
+        );
+    }
+
+    #[test]
+    fn an_answer_asked_up_to_now_is_let_go_once_irori_records() {
+        let cache = PastCache::default();
+        let id = EntityId::try_from("switch.kettle").expect("an id");
+        let at = |text: &str| text.parse::<Timestamp>().expect("a timestamp");
+        let (since, until) = (at("2026-11-19T00:00:00Z"), at("2026-11-20T12:00:00Z"));
+        cache.put(&id, false, since, until, true, Past::default());
+        assert!(cache.get(&id, false, since, until).is_some());
+        cache.note_began(&id, false, at("2026-11-20T12:30:00Z"));
+        assert!(cache.get(&id, false, since, until).is_none());
     }
 
     #[test]

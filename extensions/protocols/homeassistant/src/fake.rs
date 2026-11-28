@@ -592,7 +592,9 @@ fn answer_to(shared: &Shared, connection: u64, asked: &Value) -> Vec<Value> {
                 let mut at = start;
                 while at < end {
                     let s = past_value(state, at);
-                    let row = if rows.is_empty() {
+                    // A minimal answer has attributes on its first row only.
+                    let minimal = asked["minimal_response"].as_bool().unwrap_or(false);
+                    let row = if rows.is_empty() || !minimal {
                         json!({ "s": s, "a": attributes, "lu": at })
                     } else {
                         json!({ "s": s, "lu": at })

@@ -74,8 +74,8 @@ pub const UNPAIR_TIMEOUT: Duration = Duration::from_secs(25);
 pub const PICTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use past::{
-    Borrowed, BorrowedChanges, BorrowedHours, PAST_CHANGES_DAYS, PAST_ENTITIES_PER_ASK,
-    PAST_HOURS_DAYS, PAST_TIMEOUT, join as join_past,
+    Borrowed, BorrowedChanges, BorrowedHours, Joined, PAST_CHANGES_DAYS, PAST_ENTITIES_PER_ASK,
+    PAST_HOURS_DAYS, PAST_TIMEOUT,
 };
 
 /// How long an extension's page waits for its engine to answer. Longer than a service call: a
@@ -1517,19 +1517,23 @@ impl Core {
     /// An entity's changes from `since` up to where Irori's own record of it begins, read from
     /// the system its protocol bridges (`docs/specs/protocols.md` §5.5). `None` when its
     /// protocol can't lend history, Irori's record already covers `since`, the system kept
-    /// nothing, or it didn't answer within [`past::PAST_TIMEOUT`]. Never more than
-    /// [`past::PAST_CHANGES_DAYS`] back, nor more than [`irori_protocol::history::MAX_PAST_CHANGES`]
-    /// changes, the newest kept. Each is checked against the entity, as a report would be.
+    /// nothing, or it didn't answer by `deadline`: past it, nothing more is asked, though an
+    /// answer kept from before is still used. Never more than [`past::PAST_CHANGES_DAYS`] back,
+    /// nor more than [`irori_protocol::history::MAX_PAST_CHANGES`] changes, the newest kept.
+    /// Each is checked against the entity, as a report would be.
     pub async fn past_changes(
         &self,
         entity_id: &EntityId,
         since: Timestamp,
+        deadline: tokio::time::Instant,
     ) -> Option<past::BorrowedChanges> {
         let (extension, from, unique_id) = self.lender(entity_id)?;
         let (since, until, open) =
             self.past_stretch(entity_id, since, false, past::PAST_CHANGES_DAYS)?;
-        let answer = self
-            .ask_past(&extension, entity_id, unique_id, since, until, open, false)
+        let (answer, fresh) = self
+            .ask_past(
+                &extension, entity_id, unique_id, since, until, false, deadline,
+            )
             .await?;
         let entity = self.entity(entity_id)?;
         let protocol = entity.protocol.clone();
@@ -1549,6 +1553,20 @@ impl Core {
             .len()
             .saturating_sub(irori_protocol::history::MAX_PAST_CHANGES);
         changes.drain(..extra);
+        // What's kept is what the core checked and cut, not what the extension sent.
+        if fresh {
+            self.0.past.put(
+                entity_id,
+                false,
+                since,
+                until,
+                open,
+                irori_protocol::Past {
+                    changes: changes.clone(),
+                    hours: Vec::new(),
+                },
+            );
+        }
         let mut states: Vec<EntityState> = Vec::with_capacity(changes.len());
         for change in changes {
             let last_changed = match states.last() {
@@ -1583,6 +1601,41 @@ impl Core {
         })
     }
 
+    /// Irori's own changes of an entity, `own` as its history source read them since `since`,
+    /// with what the system its protocol bridges kept from before Irori recorded it, by
+    /// [`Self::past_changes`]. Nothing is borrowed when `own_cut`, Irori's own were cut to the
+    /// newest of them: the borrowed would end where Irori's record begins, and there would be
+    /// a stretch between that and the oldest of `own` that neither covers.
+    pub async fn with_past_changes(
+        &self,
+        entity_id: &EntityId,
+        since: Timestamp,
+        own: Vec<EntityState>,
+        own_cut: bool,
+        deadline: tokio::time::Instant,
+    ) -> past::Joined {
+        let past = if own_cut {
+            None
+        } else {
+            self.past_changes(entity_id, since, deadline).await
+        };
+        match past {
+            Some(past) => {
+                let (states, cut) = past::join(past.states, own);
+                past::Joined {
+                    states,
+                    borrowed: Some(past.borrowed),
+                    cut,
+                }
+            }
+            None => past::Joined {
+                states: own,
+                borrowed: None,
+                cut: own_cut,
+            },
+        }
+    }
+
     /// An entity's hourly summaries from `since` up to Irori's own first one, read from the
     /// system its protocol bridges. As [`Self::past_changes`], at most
     /// [`past::PAST_HOURS_DAYS`] back.
@@ -1594,8 +1647,11 @@ impl Core {
         let (extension, from, unique_id) = self.lender(entity_id)?;
         let (since, until, open) =
             self.past_stretch(entity_id, since, true, past::PAST_HOURS_DAYS)?;
-        let answer = self
-            .ask_past(&extension, entity_id, unique_id, since, until, open, true)
+        let deadline = tokio::time::Instant::now() + past::PAST_TIMEOUT;
+        let (answer, fresh) = self
+            .ask_past(
+                &extension, entity_id, unique_id, since, until, true, deadline,
+            )
             .await?;
         let mut hours: Vec<irori_protocol::PastHour> = answer
             .hours
@@ -1613,6 +1669,19 @@ impl Core {
             .len()
             .saturating_sub(irori_protocol::history::MAX_PAST_HOURS);
         hours.drain(..extra);
+        if fresh {
+            self.0.past.put(
+                entity_id,
+                true,
+                since,
+                until,
+                open,
+                irori_protocol::Past {
+                    changes: Vec::new(),
+                    hours: hours.clone(),
+                },
+            );
+        }
         (!hours.is_empty()).then_some(past::BorrowedHours {
             hours,
             borrowed: past::Borrowed { from, until },
@@ -1641,6 +1710,8 @@ impl Core {
         (since < until).then_some((since, until, began.is_none()))
     }
 
+    /// The answer for this stretch, and whether it's fresh from the extension rather than kept.
+    /// Nothing is asked once `deadline` has passed.
     #[allow(clippy::too_many_arguments)]
     async fn ask_past(
         &self,
@@ -1649,13 +1720,15 @@ impl Core {
         unique_id: UniqueId,
         since: Timestamp,
         until: Timestamp,
-        open: bool,
         hourly: bool,
-    ) -> Option<irori_protocol::Past> {
+        deadline: tokio::time::Instant,
+    ) -> Option<(irori_protocol::Past, bool)> {
         if let Some(kept) = self.0.past.get(entity_id, hourly, since, until) {
-            return Some(kept);
+            return Some((kept, false));
         }
-        let deadline = tokio::time::Instant::now() + past::PAST_TIMEOUT;
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
         // Taken in turn across the home: a page of many sensors, or a backtest of many
         // entities, doesn't become as many questions at once to the bridged system.
         let _turn = tokio::time::timeout_at(deadline, self.0.past.at_once.acquire())
@@ -1664,7 +1737,10 @@ impl Core {
             .ok()?;
         // Someone else may have asked while this waited its turn.
         if let Some(kept) = self.0.past.get(entity_id, hourly, since, until) {
-            return Some(kept);
+            return Some((kept, false));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
         }
         let sender = read(&self.0.action_links).get(extension).cloned()?;
         let (incoming, result) = irori_protocol::host::incoming_history(irori_protocol::PastAsk {
@@ -1678,12 +1754,7 @@ impl Core {
             _ => return None,
         };
         match answer {
-            Ok(Ok(Ok(past))) => {
-                self.0
-                    .past
-                    .put(entity_id, hourly, since, until, open, past.clone());
-                Some(past)
-            }
+            Ok(Ok(Ok(past))) => Some((past, true)),
             Ok(Ok(Err(why))) => {
                 tracing::debug!(%extension, %entity_id, why, "no history from before Irori");
                 None

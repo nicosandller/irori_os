@@ -280,16 +280,25 @@ that doesn't, so a home without one does no extra work.
   entity begins (its first change, or for hours its first hourly summary), or now when it has
   none. The two never cover the same moment, so nothing is counted twice. At the seam, Irori's
   first change is dropped from what's shown when it says the same as the last lent one: it's
-  the protocol saying what the entity is as it connected, not a change.
+  the protocol saying what the entity is as it connected, not a change. So is the row Irori
+  wrote itself as the entity was added, with no value yet; a device that said it didn't know
+  is kept.
+- **Only onto all of Irori's own.** When Irori's own changes were cut to the newest 2,000,
+  nothing is lent: it would end where Irori's record begins, and the stretch between that and
+  the oldest change shown would be covered by neither. A page says it was cut instead.
 - **Never stored.** What's lent is joined with Irori's own history in the answer and kept in
   memory for up to 10 minutes. It's never written to `irori.db`. Pages say where it came from:
   `/api/history/{id}` and its `summary` carry `borrowed: { from, until }` ([api.md](api.md)).
 - **Bounded.** At most 7 days of changes and 366 days of hours; at most 2,000 changes (the
-  newest) and 8,784 hours in an answer; two questions at a time across the home; 8 seconds to
-  answer, after which Irori's own history is shown alone. An engine's one question fills in at
-  most 24 entities this way, all within the same 8 seconds. The core checks each change against the entity, as it would a
-  report, and drops what's outside the stretch.
-- **Changes** are `{ at, availability?, state }`, `state` the entity kind's value or `null`.
+  newest) and 8,784 hours in an answer, and 2,000 changes for an entity once joined with Irori's
+  own; two questions at a time across the home; 8 seconds to answer, after which Irori's own
+  history is shown alone. An engine's one question fills in at most 24 entities this way, all
+  within the same 8 seconds: once they're up, nothing more is asked. The core checks each change
+  against the entity, as it would a report, drops what's outside the stretch, and keeps only
+  what it checked.
+- **Changes** are `{ at, availability?, state }`, `state` the entity kind's value or `null`
+  when the system didn't know it. While the system had lost the device (`unavailable`), `state`
+  is the last value it had, as in Irori's own record.
   **Hours** are `{ start, value, min?, max? }`: the hour's average for a measurement, or how much
   a counter changed.
 

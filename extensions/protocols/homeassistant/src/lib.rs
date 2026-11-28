@@ -1109,6 +1109,7 @@ impl Session<'_> {
                 entity_id: entity_id.clone(),
                 start_time: since.to_string(),
                 end_time: until.to_string(),
+                minimal: !past::reads_attributes(&caps),
             }
         };
         let client = self.client.clone();

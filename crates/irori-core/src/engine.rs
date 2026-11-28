@@ -225,17 +225,14 @@ impl EngineLink {
                     let deadline = tokio::time::Instant::now() + crate::PAST_TIMEOUT;
                     for (entity, lends) in entities.iter().zip(lending) {
                         let own = core.history(entity, since);
-                        let states = if lends && asked < crate::PAST_ENTITIES_PER_ASK {
+                        // Irori's own were cut to the newest: nothing is borrowed, so there's no
+                        // stretch between the two that neither covers, nor a question wasted.
+                        let own_cut = own.len() >= irori_protocol::history::MAX_PAST_CHANGES;
+                        let states = if lends && !own_cut && asked < crate::PAST_ENTITIES_PER_ASK {
                             asked += 1;
-                            let past =
-                                tokio::time::timeout_at(deadline, core.past_changes(entity, since))
-                                    .await
-                                    .ok()
-                                    .flatten();
-                            match past {
-                                Some(past) => crate::join_past(past.states, own),
-                                None => own,
-                            }
+                            core.with_past_changes(entity, since, own, false, deadline)
+                                .await
+                                .states
                         } else {
                             own
                         };

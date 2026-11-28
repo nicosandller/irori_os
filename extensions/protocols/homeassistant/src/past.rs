@@ -22,10 +22,33 @@ pub fn hourly_value(caps: &Capabilities) -> Option<&'static str> {
     }
 }
 
+/// Whether a kind's value is read from Home Assistant's attributes as well as its state: a
+/// light's brightness, a cover's position. Its history is then asked for with every row's
+/// attributes, not only the first's, so a row's brightness is the one it had then.
+pub fn reads_attributes(caps: &Capabilities) -> bool {
+    !matches!(
+        caps,
+        Capabilities::Switch(_)
+            | Capabilities::BinarySensor(_)
+            | Capabilities::Siren(_)
+            | Capabilities::Sensor(_)
+            | Capabilities::Number(_)
+            | Capabilities::Select(_)
+            | Capabilities::Lock(_)
+            | Capabilities::AlarmControlPanel(_)
+            | Capabilities::LawnMower(_)
+            | Capabilities::Text(_)
+            | Capabilities::Date(_)
+            | Capabilities::Time(_)
+    )
+}
+
 /// The changes in a `history/history_during_period` answer for `entity_id`, as Irori's values
 /// of the entity. Rows come compressed: `s` the state, `lu` when (seconds since the epoch), and
-/// `a` the attributes, which a minimal answer only sends on the first row; later rows keep the
-/// last ones seen. The first row is the state as `since` began, dated `since`. The newest
+/// `a` the attributes. A minimal answer, asked for a kind that doesn't read its attributes
+/// ([`reads_attributes`]), only sends them on the first row; later rows keep the last ones seen.
+/// The first row is the state as `since` began, dated `since`. While Home Assistant had lost the
+/// device, the last value it had is kept, as Irori's own record does. The newest
 /// [`MAX_PAST_CHANGES`] are kept.
 pub fn changes(
     answer: &Value,
@@ -61,7 +84,10 @@ pub fn changes(
             continue;
         }
         let (availability, state) = match model::reading(caps, s, &attributes) {
-            Reading::Unavailable => (Availability::Unavailable, None),
+            Reading::Unavailable => (
+                Availability::Unavailable,
+                changes.last().and_then(|last| last.state.clone()),
+            ),
             Reading::Nothing => continue,
             Reading::Value(state) => (Availability::Available, state),
         };
@@ -161,13 +187,13 @@ mod tests {
     }
 
     #[test]
-    fn a_minimal_answer_keeps_the_first_rows_attributes() {
+    fn each_row_is_read_with_its_own_attributes() {
         let answer = json!({ "light.desk": [
             // The state as the stretch began, from before it.
             { "s": "on", "a": { "brightness": 255, "color_mode": "brightness" }, "lu": seconds("2026-11-19T20:00:00Z") },
-            { "s": "off", "lu": seconds("2026-11-20T01:00:00Z") },
-            { "s": "unavailable", "lu": seconds("2026-11-20T02:00:00Z") },
-            { "s": "on", "lu": seconds("2026-11-20T03:00:00.5Z") },
+            { "s": "off", "a": {}, "lu": seconds("2026-11-20T01:00:00Z") },
+            { "s": "unavailable", "a": {}, "lu": seconds("2026-11-20T02:00:00Z") },
+            { "s": "on", "a": { "brightness": 128, "color_mode": "brightness" }, "lu": seconds("2026-11-20T03:00:00.5Z") },
             // After Irori took over: left out.
             { "s": "off", "lu": seconds("2026-11-20T12:00:00Z") },
         ]});
@@ -201,10 +227,11 @@ mod tests {
                     Availability::Available,
                     Some(false)
                 ),
+                // Lost, and still off as far as anyone knew.
                 (
                     "2026-11-20T02:00:00Z".into(),
                     Availability::Unavailable,
-                    None
+                    Some(false)
                 ),
                 (
                     "2026-11-20T03:00:00.5Z".into(),
@@ -213,11 +240,34 @@ mod tests {
                 ),
             ]
         );
-        // The brightness came from the first row's attributes.
+        // Each row's brightness is its own.
         assert!(matches!(
-            &changes[3].state,
+            &changes[0].state,
             Some(State::Light(light)) if light.brightness == Some(255)
         ));
+        assert!(matches!(
+            &changes[3].state,
+            Some(State::Light(light)) if light.brightness == Some(128)
+        ));
+        assert!(reads_attributes(&light()));
+    }
+
+    #[test]
+    fn a_minimal_answer_keeps_the_first_rows_attributes() {
+        let switch = Capabilities::Switch(irori_types::SwitchCapabilities { device_class: None });
+        assert!(!reads_attributes(&switch));
+        let answer = json!({ "switch.kettle": [
+            { "s": "on", "a": { "friendly_name": "Kettle" }, "lu": seconds("2026-11-20T00:00:00Z") },
+            { "s": "off", "lu": seconds("2026-11-20T01:00:00Z") },
+        ]});
+        let changes = changes(
+            &answer,
+            "switch.kettle",
+            &switch,
+            at("2026-11-20T00:00:00Z"),
+            at("2026-11-20T12:00:00Z"),
+        );
+        assert_eq!(changes.len(), 2);
     }
 
     #[test]

@@ -1023,6 +1023,19 @@ async fn history_from_before_irori_is_read_only_when_asked() {
         assert_eq!(ids.len(), 1);
         assert!(read["end_time"].is_string());
     }
+    // A sensor's value is all in its state; a light's brightness is in its attributes, so every
+    // row's are asked for.
+    let minimal = |entity: &str| {
+        reads
+            .iter()
+            .find(|read| read["entity_ids"][0] == entity)
+            .map(|read| read["minimal_response"].clone())
+    };
+    assert_eq!(
+        minimal("sensor.kitchen_temperature"),
+        Some(serde_json::json!(true))
+    );
+    assert_eq!(minimal("light.kitchen"), Some(serde_json::json!(false)));
     for message in &asked {
         let kind = message["type"].as_str().unwrap_or("");
         assert!(ALLOWED.contains(&kind), "{kind}");
