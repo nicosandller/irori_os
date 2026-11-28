@@ -509,23 +509,24 @@ async fn entity_history(
         mut states,
         truncated,
     } = state.0.history.last_day(&entity_id);
-    // What a device handed over to this one recorded first, until this one's own begin.
-    for earlier in state.0.core.took_over_from(&entity_id) {
-        let first = states.first().map(|change| change.last_updated);
-        let mut before: Vec<_> = state
-            .0
-            .history
-            .last_day(&earlier)
-            .states
-            .into_iter()
-            .filter(|change| first.is_none_or(|first| change.last_updated < first))
-            .map(|mut change| {
-                change.entity_id = entity_id.clone();
-                change
-            })
-            .collect();
-        before.append(&mut states);
-        states = before;
+    // While another device stood for this one (before a handover, or between two), what it
+    // recorded is this one's history, and what this one recorded meanwhile isn't.
+    for (earlier, handover) in state.0.core.took_over_from(&entity_id) {
+        states.retain(|change| !handover.spans(change.last_updated));
+        states.extend(
+            state
+                .0
+                .history
+                .last_day(&earlier)
+                .states
+                .into_iter()
+                .filter(|change| handover.spans(change.last_updated))
+                .map(|mut change| {
+                    change.entity_id = entity_id.clone();
+                    change
+                }),
+        );
+        states.sort_by_key(|change| change.last_updated);
     }
     // The calls the changes answered, found in the activity log. At most as many as there are
     // changes in a day worth drawing.
@@ -645,18 +646,18 @@ async fn entity_summary(
         Err(error) => return refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
     };
     let mut points = state.0.history.summaries(&entity_id, since);
-    // What a device handed over to this one recorded first, until this one's own begin.
-    for earlier in state.0.core.took_over_from(&entity_id) {
-        let first = points.first().map(|point| point.start);
-        let mut before: Vec<_> = state
-            .0
-            .history
-            .summaries(&earlier, since)
-            .into_iter()
-            .filter(|point| first.is_none_or(|first| point.start < first))
-            .collect();
-        before.append(&mut points);
-        points = before;
+    // As for the history itself: the other device's, while it stood for this one.
+    for (earlier, handover) in state.0.core.took_over_from(&entity_id) {
+        points.retain(|point| !handover.spans(point.start));
+        points.extend(
+            state
+                .0
+                .history
+                .summaries(&earlier, since)
+                .into_iter()
+                .filter(|point| handover.spans(point.start)),
+        );
+        points.sort_by_key(|point| point.start);
     }
     let points = points
         .into_iter()
@@ -7181,6 +7182,14 @@ mod tests {
     /// and nothing that names an entity with no counterpart is ever left pointing at nothing.
     #[tokio::test]
     async fn a_bridged_device_is_handed_over_to_its_own_extension_and_back() -> anyhow::Result<()> {
+        use std::sync::Mutex;
+        /// The one automation the test's Automations keeps, and how it misbehaves.
+        struct Kettle {
+            flow: serde_json::Value,
+            refuse_saving: bool,
+            fault_with: Option<String>,
+        }
+
         let core = core();
         let host = irori_core::ExtensionHost::start(
             &core,
@@ -7230,6 +7239,55 @@ mod tests {
         let switch = entity(bridged, "switch").expect("the bridged switch");
         let connected = entity(bridged, "connected").expect("the bridged connected sensor");
         let relay = entity(native, "relay").expect("the plug's own relay");
+
+        // Automations, answered here: one automation that turns the bridged switch on. Saving
+        // can be made to fail, and checking to find fault with the plug's own relay.
+        let kettle = Arc::new(Mutex::new(Kettle {
+            flow: serde_json::json!({
+                "id": "kettle",
+                "name": "Kettle",
+                "nodes": { "on": { "call": { "entity": switch, "command": "turn_on" } } },
+            }),
+            refuse_saving: false,
+            fault_with: None,
+        }));
+        let mut asked = core.answer_app_requests_here(&"automations".parse()?);
+        let answering = kettle.clone();
+        tokio::spawn(async move {
+            while let Some(call) = asked.recv().await {
+                let mut kettle = answering.lock().expect("the automation");
+                let answer = match call.method.as_str() {
+                    "flows.list" => Ok(serde_json::json!({
+                        "flows": [{ "id": "kettle", "name": "Kettle" }],
+                    })),
+                    "flows.get" => Ok(serde_json::json!({ "flow": kettle.flow, "problems": [] })),
+                    "flows.validate" => Ok(match &kettle.fault_with {
+                        Some(entity)
+                            if call.params["flow"].to_string().contains(entity.as_str()) =>
+                        {
+                            serde_json::json!([{ "severity": "error", "message": "a number isn't text" }])
+                        }
+                        _ => serde_json::json!([]),
+                    }),
+                    "flows.save" if kettle.refuse_saving => Err("the disk is full".to_owned()),
+                    "flows.save" => {
+                        kettle.flow = call.params["flow"].clone();
+                        Ok(serde_json::json!({ "version": "2", "problems": [] }))
+                    }
+                    other => Err(format!("not asked of this test: {other}")),
+                };
+                let _ = call.reply.send(answer);
+            }
+        });
+        let flow_names = |entity: &str| {
+            kettle
+                .lock()
+                .expect("the automation")
+                .flow
+                .to_string()
+                .contains(entity)
+        };
+
         assert_eq!(
             server.read("/api/devices").await?.as_array().map(|all| all
                 .iter()
@@ -7274,6 +7332,18 @@ mod tests {
         assert_eq!(plan["entities"].as_array().map(Vec::len), Some(2), "{plan}");
         assert_eq!(plan["left_behind"][0]["id"], connected.as_str(), "{plan}");
         assert_eq!(plan["helpers"][0]["id"], "groups.kitchen", "{plan}");
+        assert_eq!(plan["automations"][0]["id"], "kettle", "{plan}");
+
+        // An automation that wouldn't work with the relay stops it, before anything is changed.
+        kettle.lock().expect("the automation").fault_with = Some(relay.clone());
+        let plan = server.read(&path).await?;
+        assert!(
+            plan["blocked"]
+                .as_str()
+                .is_some_and(|why| why.contains("Kettle") && why.contains("a number isn't text")),
+            "{plan}"
+        );
+        kettle.lock().expect("the automation").fault_with = None;
 
         // Shown one device, asked about another: nothing is done.
         let (status, _) = server
@@ -7294,7 +7364,9 @@ mod tests {
                 (hour_ago, hour_ago, hour_ago);
             Ok(state)
         };
-        server.history.record(switch.parse()?, earlier(&switch)?);
+        let before = earlier(&switch)?;
+        let hour_ago = serde_json::to_value(before.last_updated)?;
+        server.history.record(switch.parse()?, before);
         let now = core
             .state(&relay.parse()?)
             .ok_or_else(|| anyhow::anyhow!("no state for the relay"))?;
@@ -7322,18 +7394,38 @@ mod tests {
             "the bridged one isn't offered"
         );
         assert!(core.keeps_history(&switch.parse()?), "its history is kept");
-        let history = server.read(&format!("/api/history/{relay}")).await?;
-        let states = history["states"].as_array().expect("a list of states");
-        assert_eq!(
-            states.len(),
-            2,
-            "the switch's change, then the relay's: {history}"
-        );
         assert!(
+            flow_names(&relay) && !flow_names(&switch),
+            "the automation follows it"
+        );
+
+        // The relay's history is the switch's until the handover, then its own: not what it
+        // recorded while both were in the home.
+        let later = core
+            .state(&relay.parse()?)
+            .map(|mut state| {
+                state.last_updated = core.now();
+                state
+            })
+            .ok_or_else(|| anyhow::anyhow!("no state for the relay"))?;
+        let after = later.last_updated;
+        server.history.record(relay.parse()?, later);
+        let history = server.read(&format!("/api/history/{relay}")).await?;
+        let times = |history: &serde_json::Value, entity: &str| -> Vec<serde_json::Value> {
+            let states = history["states"].as_array().cloned().unwrap_or_default();
+            assert!(
+                states.iter().all(|change| change["entity_id"] == entity),
+                "told as {entity}'s: {history}"
+            );
             states
-                .iter()
-                .all(|change| change["entity_id"] == relay.as_str()),
-            "told as the relay's: {history}"
+                .into_iter()
+                .map(|change| change["last_updated"].clone())
+                .collect()
+        };
+        assert_eq!(
+            times(&history, &relay),
+            [hour_ago.clone(), serde_json::to_value(after)?],
+            "{history}"
         );
         let group = std::fs::read_to_string(&helpers)?;
         assert!(
@@ -7347,15 +7439,54 @@ mod tests {
         );
         assert!(written.contains(&format!("to = \"{native}\"")), "{written}");
 
-        // And back.
+        // And back. Automations failing part way leaves both in the home, the automation as it
+        // was, and the handing back to be finished from the same page.
         let path = format!("/api/devices/{native}/handover");
         let plan = server.read(&path).await?;
         assert_eq!(plan["back"], true, "{plan}");
         assert_eq!(plan["to"]["id"], bridged, "{plan}");
+        kettle.lock().expect("the automation").refuse_saving = true;
+        let (status, body) = server
+            .json("POST", &path, serde_json::json!({"to": bridged}))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(
+            body["error"].as_str().is_some_and(
+                |why| why.contains("Nothing was changed") && why.contains("back in the home")
+            ),
+            "{body}"
+        );
+        let in_home = server.read("/api/devices").await?;
+        for id in [bridged, native] {
+            assert!(
+                in_home
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|d| d["id"] == id)),
+                "{id} is in the home: {in_home}"
+            );
+        }
+        assert!(
+            flow_names(&relay),
+            "the automation names a device in the home"
+        );
+        let plan = server.read(&path).await?;
+        assert_eq!(plan["back"], true, "still offered, to finish: {plan}");
+        kettle.lock().expect("the automation").refuse_saving = false;
         let (status, body) = server
             .json("POST", &path, serde_json::json!({"to": bridged}))
             .await?;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            flow_names(&switch) && !flow_names(&relay),
+            "the automation follows it back"
+        );
+        // The switch's history is its own, with what the relay recorded while it stood for it.
+        let history = server.read(&format!("/api/history/{switch}")).await?;
+        assert_eq!(
+            times(&history, &switch),
+            [hour_ago, serde_json::to_value(after)?],
+            "{history}"
+        );
         let devices = server.read("/api/devices").await?;
         let back = devices
             .as_array()

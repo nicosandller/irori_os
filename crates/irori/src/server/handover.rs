@@ -59,6 +59,8 @@ pub(super) struct Pair {
     from: EntityId,
     to: EntityId,
     name: Name,
+    /// What the one that stands for it is called.
+    to_name: Name,
 }
 
 /// An entity of the device that steps aside with nothing to stand for it.
@@ -117,6 +119,11 @@ pub(super) async fn plan(State(state): State<AppState>, Path(id): Path<DeviceId>
     }
 }
 
+/// One handover at a time: two at once could each read an automation before the other saved
+/// it, and put back an entity the other had just moved away from.
+static HANDING_OVER: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// `POST /api/devices/{id}/handover`: hands this device over, as the plan says.
 pub(super) async fn hand_over(
     State(state): State<AppState>,
@@ -125,6 +132,7 @@ pub(super) async fn hand_over(
     Json(request): Json<HandOver>,
 ) -> Response {
     trail.target(id.as_str());
+    let _one_at_a_time = HANDING_OVER.lock().await;
     let plan = match plan_for(&state, &id).await {
         Ok(plan) => plan,
         Err((status, why)) => return refused(status, why),
@@ -147,20 +155,71 @@ pub(super) async fn hand_over(
         .map(|pair| (pair.from.clone(), pair.to.clone()))
         .collect();
     let core = &state.0.core;
+    let (from, to) = (plan.from.id.clone(), plan.to.id.clone());
+    let (name, area) = (plan.name.clone(), plan.area.clone());
+    let description = core
+        .devices()
+        .into_iter()
+        .find(|device| device.id == from)
+        .and_then(|device| device.description);
+    let given = Given {
+        name: &name,
+        description: description.as_ref(),
+        area: area.as_ref(),
+    };
 
-    // The automations first, then helpers, then the home: each step leaves every reference
-    // pointing at a device that is there (or, handing back, there a moment later), and one that
-    // fails can be tried again, since what was already rewritten names nothing to rewrite.
+    // Every step leaves each reference naming a device in the home. Handing over, the device
+    // taking over is in the home already. Handing back it has stepped aside, so it comes back
+    // first, beside the one handing back, before anything is changed to name it. A step that
+    // fails can be tried again: what was already changed has nothing left to change.
+    if plan.back {
+        let added = state
+            .0
+            .config
+            .edit(core, |settings| {
+                given.onto(settings, &from, &to);
+                Ok(())
+            })
+            .await;
+        if let Err(e) = added {
+            return edit_failed(e);
+        }
+    }
+    let mut changed: Vec<&str> = Vec::new();
     for uses in &plan.automations {
-        if let Err(why) = rewrite_flow(core, &uses.id, &pairs).await {
-            return refused(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "Automations didn't take the change to “{}”: {why}. Nothing else was \
-                     changed; try again.",
-                    uses.name
-                ),
-            );
+        match rewrite_flow(core, &uses.id, &pairs).await {
+            Ok(true) => changed.push(&uses.name),
+            Ok(false) => {}
+            Err(why) => {
+                let done = if changed.is_empty() {
+                    "Nothing was changed".to_owned()
+                } else {
+                    format!(
+                        "Already changed to follow it: {}",
+                        changed
+                            .iter()
+                            .map(|name| format!("“{name}”"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                let half = if plan.back {
+                    format!(
+                        ", and {} is back in the home beside {}",
+                        plan.to.name, plan.from.name
+                    )
+                } else {
+                    String::new()
+                };
+                return refused(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Automations didn't take the change to “{}”: {why}. {done}{half}. Try \
+                         again to finish.",
+                        uses.name
+                    ),
+                );
+            }
         }
     }
     if !plan.helpers.is_empty() {
@@ -179,18 +238,12 @@ pub(super) async fn hand_over(
         }
     }
 
-    let (from, to) = (plan.from.id.clone(), plan.to.id.clone());
-    let (name, area) = (plan.name.clone(), plan.area.clone());
-    let description = core
-        .devices()
-        .into_iter()
-        .find(|device| device.id == from)
-        .and_then(|device| device.description);
     // The entities' own rows, by what their protocols call them, while both are known.
     let names: Vec<(irori_types::SettingsKey, irori_types::SettingsKey)> = pairs
         .iter()
         .filter_map(|(was, now)| Some((core.entity_key(was)?, core.entity_key(now)?)))
         .collect();
+    let at = core.now();
     let edited = state
         .0
         .config
@@ -202,31 +255,24 @@ pub(super) async fn hand_over(
             {
                 return Err(Refused(format!("`{to}` was handed over to another device")));
             }
-            settings.handovers.remove(&to);
-            let was = settings.devices.get(&from).cloned().unwrap_or_default();
-            let device = settings.devices.entry(to.clone()).or_default();
-            device.added = true;
-            device.name = Some(name.clone());
-            if description.is_some() {
-                device.description = description.clone();
-            }
-            device.area = match (&area, &was.area) {
-                (Some(area), _) => Placement::In(area.clone()),
-                (None, Placement::Nowhere) => Placement::Nowhere,
-                (None, _) => device.area.clone(),
-            };
+            // When the device taking over stepped aside, if it ever did: what the other
+            // recorded since then is borrowed, and what it had recorded before stays its own.
+            let since = settings.handovers.remove(&to).map(|handover| handover.at);
+            given.onto(settings, &from, &to);
             for (was, now) in &names {
                 if let Some(name) = settings.entities.get(was).and_then(|row| row.name.clone()) {
                     settings.entities.entry(now.clone()).or_default().name = Some(name);
                 }
             }
-            repoint_plan(&mut settings.floorplan, &from, &to);
+            repoint_plan(&mut settings.floorplan, &from, &to, &pairs);
             settings.devices.remove(&from);
             settings.handovers.insert(
                 from.clone(),
                 Handover {
                     to: to.clone(),
                     entities: pairs.clone(),
+                    at,
+                    since,
                 },
             );
             Ok(())
@@ -241,6 +287,31 @@ pub(super) async fn hand_over(
     }
 }
 
+/// What the device taking over is given of the one stepping aside.
+struct Given<'a> {
+    name: &'a Name,
+    description: Option<&'a irori_types::Description>,
+    area: Option<&'a AreaId>,
+}
+
+impl Given<'_> {
+    /// Adds `to` to the home with the name, description and room `from` has.
+    fn onto(&self, settings: &mut irori_types::Settings, from: &DeviceId, to: &DeviceId) {
+        let was = settings.devices.get(from).cloned().unwrap_or_default();
+        let device = settings.devices.entry(to.clone()).or_default();
+        device.added = true;
+        device.name = Some(self.name.clone());
+        if let Some(description) = self.description {
+            device.description = Some(description.clone());
+        }
+        device.area = match (self.area, &was.area) {
+            (Some(area), _) => Placement::In(area.clone()),
+            (None, Placement::Nowhere) => Placement::Nowhere,
+            (None, _) => device.area.clone(),
+        };
+    }
+}
+
 /// Works out what handing `id` over would do.
 async fn plan_for(state: &AppState, id: &DeviceId) -> Result<Plan, Refusal> {
     let core = &state.0.core;
@@ -250,16 +321,12 @@ async fn plan_for(state: &AppState, id: &DeviceId) -> Result<Plan, Refusal> {
         return Err((StatusCode::NOT_FOUND, format!("there's no device `{id}`")));
     };
     let handovers = core.handovers();
-    // Handing back: a device that stepped aside for this one.
-    // Only while its extension still has it: handing back to a device that isn't there would
-    // leave the home with neither.
+    // Handing back: a device that stepped aside for this one. Only while its extension still
+    // has it: handing back to a device that isn't there would leave the home with neither. It
+    // may be back in the home already, from a handing back that stopped part way.
     let back = handovers
         .iter()
-        .find(|(before, handover)| {
-            handover.to == *id
-                && !devices.iter().any(|d| &d.id == *before)
-                && core.device_key(before).is_some()
-        })
+        .find(|(before, handover)| handover.to == *id && core.device_key(before).is_some())
         .map(|(before, handover)| (before.clone(), handover.clone()));
     let (to_id, pairs) = match (&back, &from.duplicate_of) {
         (Some((before, handover)), _) => {
@@ -297,6 +364,10 @@ async fn plan_for(state: &AppState, id: &DeviceId) -> Result<Plan, Refusal> {
     }
     let to = side_of(core, &to_id, &devices, back.as_ref().map(|_| &from));
     let mine = entities_of(core, id);
+    let theirs: BTreeMap<EntityId, Entity> = entities_of(core, &to_id)
+        .into_iter()
+        .map(|entity| (entity.id.clone(), entity))
+        .collect();
     let names: BTreeMap<EntityId, Name> = mine
         .iter()
         .map(|entity| (entity.id.clone(), entity.name.clone()))
@@ -311,27 +382,43 @@ async fn plan_for(state: &AppState, id: &DeviceId) -> Result<Plan, Refusal> {
         .collect();
     let entities: Vec<Pair> = pairs
         .iter()
-        .map(|(was, now)| Pair {
-            from: was.clone(),
-            to: now.clone(),
-            name: names.get(was).cloned().unwrap_or_else(|| from.name.clone()),
+        .map(|(was, now)| {
+            let name = names.get(was).cloned().unwrap_or_else(|| from.name.clone());
+            Pair {
+                from: was.clone(),
+                to: now.clone(),
+                // Handing back, the other's entities aren't in the home yet: they had the
+                // names they stand for.
+                to_name: theirs
+                    .get(now)
+                    .map_or_else(|| name.clone(), |entity| entity.name.clone()),
+                name,
+            }
         })
         .collect();
     let named: BTreeSet<EntityId> = mine.iter().map(|entity| entity.id.clone()).collect();
 
-    let mut blocked = None;
-    let automations = match automations_using(core, &named).await {
-        Ok(automations) => automations,
+    let mut blocked = unreachable(core, &to, &to_id, &pairs, back.is_some());
+    let found = match automations_using(core, &named).await {
+        Ok(found) => found,
         Err(why) => {
-            blocked = Some(why);
+            blocked = blocked.or(Some(why));
             Vec::new()
         }
     };
+    // Handing over, each automation is checked as it would be saved; handing back, it is put
+    // back as it was before it was handed over.
+    if blocked.is_none() && back.is_none() {
+        blocked = wont_check(core, &found, &pairs, &to.through).await;
+    }
+    let automations: Vec<Uses> = found.into_iter().map(|found| found.uses).collect();
     let helpers = helpers_using(state, &named).await;
+    let doors = doors_using(&core.floorplan(), &named);
     let (names, pairs_ref) = (&names, &pairs);
     let stranded: Vec<String> = automations
         .iter()
         .chain(&helpers)
+        .chain(&doors)
         .flat_map(|uses| {
             uses.entities
                 .iter()
@@ -390,6 +477,57 @@ fn side_of(core: &Core, id: &DeviceId, devices: &[Device], giving: Option<&Devic
     }
 }
 
+/// Why the device being handed over to can't be reached now, if it can't: its extension isn't
+/// running, or, handing over, an entity that would stand for one of this one's says it's
+/// unavailable or has said nothing. Handing over then would leave the device driven by neither.
+fn unreachable(
+    core: &Core,
+    to: &Side,
+    to_id: &DeviceId,
+    pairs: &BTreeMap<EntityId, EntityId>,
+    back: bool,
+) -> Option<String> {
+    let running = core.device_key(to_id).is_some_and(|(protocol, _)| {
+        core.extensions()
+            .into_iter()
+            .find(|(id, _)| id.as_str() == protocol.as_str())
+            .is_some_and(|(_, overview)| {
+                matches!(overview.status, irori_core::ExtensionStatus::Running)
+            })
+    });
+    if !running {
+        return Some(format!(
+            "{} isn't running, so it can't reach {}. Turn it on, then try again.",
+            to.through, to.name
+        ));
+    }
+    if back {
+        // Its entities are out of the home until it's back: its extension running and still
+        // finding the device is what can be known.
+        return None;
+    }
+    let silent: Vec<String> = pairs
+        .values()
+        .filter(|entity| {
+            core.state(entity)
+                .is_none_or(|state| state.availability != irori_types::Availability::Available)
+        })
+        .map(|entity| {
+            core.entity(entity)
+                .map_or_else(|| entity.to_string(), |entity| entity.name.to_string())
+        })
+        .collect();
+    (!silent.is_empty()).then(|| {
+        format!(
+            "{} hasn't heard from {} yet: {} {} unavailable. Hand it over once it has.",
+            to.through,
+            to.name,
+            silent.join(", "),
+            if silent.len() == 1 { "is" } else { "are" }
+        )
+    })
+}
+
 fn through(core: &Core, device: &Device) -> String {
     extension_name(core, device.protocol.as_str())
 }
@@ -411,37 +549,61 @@ fn entities_of(core: &Core, device: &DeviceId) -> Vec<Entity> {
 }
 
 /// What an entity is, for telling which of the other device's stands for it: its kind, what
-/// sort of thing it measures or is, and whether it's a setting or diagnostic.
-fn what_it_is(
-    entity: &Entity,
-) -> (
-    EntityKind,
-    Option<String>,
-    Option<irori_types::EntityCategory>,
-) {
-    let class = serde_json::to_value(&entity.capabilities)
-        .ok()
-        .and_then(|capabilities| capabilities.get("device_class").cloned())
-        .and_then(|class| class.as_str().map(str::to_owned));
-    (entity.id.kind(), class, entity.entity_category)
+/// sort of thing it measures or is, what its readings are (numbers or text, and in what unit),
+/// and whether it's a setting or diagnostic.
+fn what_it_is(entity: &Entity) -> (What, Option<irori_types::EntityCategory>) {
+    let capabilities = serde_json::to_value(&entity.capabilities).unwrap_or(Value::Null);
+    let text = |field: &str| {
+        capabilities
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    (
+        What {
+            kind: entity.id.kind(),
+            class: text("device_class"),
+            value_type: text("value_type"),
+            unit: text("unit"),
+        },
+        entity.entity_category,
+    )
+}
+
+/// What an entity is, whatever its standing on its device.
+struct What {
+    kind: EntityKind,
+    class: Option<String>,
+    value_type: Option<String>,
+    unit: Option<String>,
+}
+
+impl What {
+    /// The same for two entities that are the same thing.
+    fn key(&self) -> String {
+        format!(
+            "{:?}|{:?}|{:?}|{:?}",
+            self.kind, self.class, self.value_type, self.unit
+        )
+    }
 }
 
 /// Pairs each entity of the device stepping aside with the one of the other device that stands
-/// for it, one to one: the same kind, the same class (a temperature with a temperature), the
-/// same standing (a diagnostic with a diagnostic), else the same kind and class whatever their
+/// for it, one to one. Both must be the same kind, of the same class (a temperature with a
+/// temperature, or neither with a class), with readings of the same type in the same unit: an
+/// automation that compares one with a number must find a number in that unit in the other.
+/// First those of the same standing (a diagnostic with a diagnostic), then whatever their
 /// standing. Where that leaves several alike on either side, the same name decides; where it
 /// still doesn't, they're left unpaired rather than guessed.
 pub(super) fn pair_up(from: &[Entity], to: &[Entity]) -> BTreeMap<EntityId, EntityId> {
     let mut pairs = BTreeMap::new();
     let mut taken: BTreeSet<EntityId> = BTreeSet::new();
-    // Finest first: the whole description, then the kind and class. Never the kind alone: a
-    // temperature left over on one side and a humidity on the other aren't one thing.
     let ways: [fn(&Entity) -> String; 2] = [
-        |entity| format!("{:?}", what_it_is(entity)),
         |entity| {
-            let (kind, class, _) = what_it_is(entity);
-            format!("{kind:?}{class:?}")
+            let (what, standing) = what_it_is(entity);
+            format!("{}|{standing:?}", what.key())
         },
+        |entity| what_it_is(entity).0.key(),
     ];
     for way in ways {
         let mut theirs: BTreeMap<String, Vec<&Entity>> = BTreeMap::new();
@@ -487,15 +649,32 @@ fn same_name(one: &Name, other: &Name) -> bool {
     one.as_str().trim().to_lowercase() == other.as_str().trim().to_lowercase()
 }
 
+/// An automation that names the device's entities, as it is now.
+struct Found {
+    uses: Uses,
+    flow: Value,
+    /// What its engine already finds wrong with it, so a rewrite is only blamed for what's new.
+    problems: BTreeSet<String>,
+}
+
+/// The errors in a list of an automation's problems, by what they say.
+fn errors(problems: &Value) -> BTreeSet<String> {
+    problems
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|problem| problem["severity"] == "error")
+        .filter_map(|problem| problem["message"].as_str().map(str::to_owned))
+        .collect()
+}
+
 /// Every automation that names any of `entities`, with which. Empty when there's no
 /// Automations extension; an error, in words, when there is one that can't be asked.
 async fn automations_using(
     core: &Core,
     entities: &BTreeSet<EntityId>,
-) -> Result<Vec<Uses>, String> {
-    if !core.extensions().contains_key(&automations()) {
-        return Ok(Vec::new());
-    }
+) -> Result<Vec<Found>, String> {
+    let installed = core.extensions().contains_key(&automations());
     let cannot = |error: AppRequestError| match error {
         AppRequestError::NotRunning(_) => "Automations isn't running, so the automations that \
                                            might use this device can't be checked. Turn it on, \
@@ -503,7 +682,7 @@ async fn automations_using(
             .to_owned(),
         other => format!("the automations that might use this device can't be checked: {other}"),
     };
-    let listed = core
+    let listed = match core
         .app_request(
             &automations(),
             "flows.list".to_owned(),
@@ -511,7 +690,12 @@ async fn automations_using(
             Caller::owner(),
         )
         .await
-        .map_err(cannot)?;
+    {
+        Ok(listed) => listed,
+        // Not installed, so there are no automations to follow the device.
+        Err(AppRequestError::NotRunning(_)) if !installed => return Ok(Vec::new()),
+        Err(error) => return Err(cannot(error)),
+    };
     let mut using = Vec::new();
     for summary in listed["flows"].as_array().into_iter().flatten() {
         let Some(id) = summary["id"].as_str() else {
@@ -528,14 +712,79 @@ async fn automations_using(
             .map_err(cannot)?;
         let named = named_in(&detail["flow"], entities);
         if !named.is_empty() {
-            using.push(Uses {
-                id: id.to_owned(),
-                name: summary["name"].as_str().unwrap_or(id).to_owned(),
-                entities: named.into_iter().collect(),
+            using.push(Found {
+                uses: Uses {
+                    id: id.to_owned(),
+                    name: summary["name"].as_str().unwrap_or(id).to_owned(),
+                    entities: named.into_iter().collect(),
+                },
+                problems: errors(&detail["problems"]),
+                flow: detail["flow"].clone(),
             });
         }
     }
     Ok(using)
+}
+
+/// Why an automation wouldn't work once changed to follow the device, if one wouldn't: its
+/// engine finds a fault in it that it didn't have before, such as a number compared with text.
+async fn wont_check(
+    core: &Core,
+    found: &[Found],
+    pairs: &BTreeMap<EntityId, EntityId>,
+    to: &str,
+) -> Option<String> {
+    for found in found {
+        let mut flow = found.flow.clone();
+        if !rewrite(&mut flow, pairs) {
+            continue;
+        }
+        let checked = core
+            .app_request(
+                &automations(),
+                "flows.validate".to_owned(),
+                json!({ "flow": flow }),
+                Caller::owner(),
+            )
+            .await;
+        let new: Vec<String> = match checked {
+            Ok(problems) => errors(&problems)
+                .into_iter()
+                .filter(|problem| !found.problems.contains(problem))
+                .collect(),
+            Err(error) => vec![error.to_string()],
+        };
+        if !new.is_empty() {
+            return Some(format!(
+                "“{}” wouldn't work with {to}'s entities: {}. Change it first.",
+                found.uses.name,
+                new.join("; ")
+            ));
+        }
+    }
+    None
+}
+
+/// The doors and windows on the floorplan that say they're open by any of `entities`.
+fn doors_using(plan: &irori_types::Floorplan, entities: &BTreeSet<EntityId>) -> Vec<Uses> {
+    let mut named: BTreeSet<EntityId> = BTreeSet::new();
+    for level in plan.floors.values() {
+        for wall in &level.walls {
+            for opening in &wall.openings {
+                if let Some(sensor) = opening.sensor.as_ref().filter(|s| entities.contains(*s)) {
+                    named.insert(sensor.clone());
+                }
+            }
+        }
+    }
+    if named.is_empty() {
+        return Vec::new();
+    }
+    vec![Uses {
+        id: "floorplan".to_owned(),
+        name: "the floorplan's doors and windows".to_owned(),
+        entities: named.into_iter().collect(),
+    }]
 }
 
 /// Every helper that names any of `entities`.
@@ -561,11 +810,12 @@ async fn helpers_using(state: &AppState, entities: &BTreeSet<EntityId>) -> Vec<U
 }
 
 /// Saves an automation with its entities renamed, through the extension that keeps it.
+/// Whether it named any of them.
 async fn rewrite_flow(
     core: &Core,
     id: &str,
     pairs: &BTreeMap<EntityId, EntityId>,
-) -> Result<(), AppRequestError> {
+) -> Result<bool, AppRequestError> {
     let detail = core
         .app_request(
             &automations(),
@@ -576,7 +826,7 @@ async fn rewrite_flow(
         .await?;
     let mut flow = detail["flow"].clone();
     if !rewrite(&mut flow, pairs) {
-        return Ok(());
+        return Ok(false);
     }
     core.app_request(
         &automations(),
@@ -585,13 +835,19 @@ async fn rewrite_flow(
         Caller::owner(),
     )
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Moves the device's markers on the floorplan to the device taking over. Where the one stepping
 /// aside had a marker of its own, that is where the device is from now on, and any the other had
-/// become second markers of it.
-fn repoint_plan(plan: &mut irori_types::Floorplan, from: &DeviceId, to: &DeviceId) {
+/// become second markers of it. A door or window that one of its entities says is open is told
+/// by the entity standing for it.
+fn repoint_plan(
+    plan: &mut irori_types::Floorplan,
+    from: &DeviceId,
+    to: &DeviceId,
+    pairs: &BTreeMap<EntityId, EntityId>,
+) {
     fn original(marker: &irori_types::PlacedDevice, device: &DeviceId) -> bool {
         marker.entity.is_none() && marker.device.as_ref() == Some(device) && !marker.copy
     }
@@ -609,6 +865,11 @@ fn repoint_plan(plan: &mut irori_types::Floorplan, from: &DeviceId, to: &DeviceI
         for marker in &mut level.devices {
             if marker.entity.is_none() && marker.device.as_ref() == Some(from) {
                 marker.device = Some(to.clone());
+            }
+        }
+        for opening in level.walls.iter_mut().flat_map(|wall| &mut wall.openings) {
+            if let Some(now) = opening.sensor.as_ref().and_then(|sensor| pairs.get(sensor)) {
+                opening.sensor = Some(now.clone());
             }
         }
     }
@@ -736,14 +997,39 @@ mod tests {
         };
         let own = |x: i32, copy: bool| (Some(to.to_string()), x, copy);
 
-        // Both drawn: the bridged one's spot is where it is, the plug's own becomes a copy.
+        let pairs: BTreeMap<EntityId, EntityId> = [(
+            "binary_sensor.hub_door".parse().expect("valid"),
+            "binary_sensor.here_door".parse().expect("valid"),
+        )]
+        .into();
+        let door = |sensor: &str| irori_types::Wall {
+            openings: vec![irori_types::Opening {
+                sensor: Some(sensor.parse().expect("valid")),
+                ..irori_types::Opening::new(irori_types::OpeningKind::Door, 50, 80)
+            }],
+            ..irori_types::Wall::new(Point::new(0, 0), Point::new(300, 0))
+        };
+        let sensors = |plan: &Floorplan| -> Vec<String> {
+            plan.floors
+                .values()
+                .flat_map(|level| &level.walls)
+                .flat_map(|wall| &wall.openings)
+                .filter_map(|opening| opening.sensor.as_ref().map(ToString::to_string))
+                .collect()
+        };
+
+        // Both drawn: the bridged one's spot is where it is, the plug's own becomes a copy. The
+        // door its sensor said was open is told by the one standing for it; another isn't.
         let mut plan = plan_of(vec![
             at(&from, 10, false),
             at(&from, 20, true),
             at(&to, 30, false),
             helper.clone(),
         ]);
-        repoint_plan(&mut plan, &from, &to);
+        for level in plan.floors.values_mut() {
+            level.walls = vec![door("binary_sensor.hub_door"), door("binary_sensor.other")];
+        }
+        repoint_plan(&mut plan, &from, &to, &pairs);
         assert_eq!(
             markers(&plan),
             [
@@ -753,22 +1039,78 @@ mod tests {
                 (None, 40, false)
             ]
         );
+        assert_eq!(
+            sensors(&plan),
+            ["binary_sensor.here_door", "binary_sensor.other"]
+        );
 
         // Only a copy of the bridged one: the plug's own spot still decides.
         let mut plan = plan_of(vec![at(&from, 20, true), at(&to, 30, false)]);
-        repoint_plan(&mut plan, &from, &to);
+        repoint_plan(&mut plan, &from, &to, &pairs);
         assert_eq!(markers(&plan), [own(20, true), own(30, false)]);
 
         // Only copies, of the bridged one: one of them becomes where it is.
         let mut plan = plan_of(vec![at(&from, 20, true)]);
-        repoint_plan(&mut plan, &from, &to);
+        repoint_plan(&mut plan, &from, &to, &pairs);
         assert_eq!(markers(&plan), [own(20, false)]);
 
         // A plan without either is left as it was.
         let mut plan = plan_of(vec![helper]);
         let before = plan.clone();
-        repoint_plan(&mut plan, &from, &to);
+        repoint_plan(&mut plan, &from, &to, &pairs);
         assert_eq!(plan, before);
+    }
+
+    fn entity(id: &str, name: &str, capabilities: Value) -> Entity {
+        serde_json::from_value(json!({
+            "id": id,
+            "protocol": "test",
+            "unique_id": id,
+            "name": name,
+            "capabilities": capabilities,
+        }))
+        .expect("an entity")
+    }
+
+    /// Two entities stand for each other only when an automation reading one would read the
+    /// same thing in the other: a reading of the same type, in the same unit, of the same
+    /// class. Kind alone is never enough.
+    #[test]
+    fn entities_are_paired_only_when_they_read_alike() {
+        let link = json!({ "kind": "sensor", "value_type": "number", "unit": "lqi" });
+        let power = |unit: &str| json!({ "kind": "sensor", "value_type": "number", "unit": unit, "device_class": "power" });
+        let ha = [
+            entity("sensor.ha_link", "Link quality", link.clone()),
+            entity("sensor.ha_power", "Power", power("W")),
+            entity("switch.ha_plug", "Plug", json!({ "kind": "switch" })),
+        ];
+        let z2m = [
+            entity(
+                "sensor.z2m_action",
+                "Action",
+                json!({ "kind": "sensor", "value_type": "text" }),
+            ),
+            entity("sensor.z2m_power", "Power", power("kW")),
+            entity("switch.z2m_plug", "Switch", json!({ "kind": "switch" })),
+        ];
+        let ids = |pairs: BTreeMap<EntityId, EntityId>| -> Vec<(String, String)> {
+            pairs
+                .into_iter()
+                .map(|(one, other)| (one.to_string(), other.to_string()))
+                .collect()
+        };
+        // A number of link quality isn't a text "action", and watts aren't kilowatts.
+        assert_eq!(
+            ids(pair_up(&ha, &z2m)),
+            [("switch.ha_plug".to_owned(), "switch.z2m_plug".to_owned())]
+        );
+
+        // The same reading in the same unit, with no class on either: one each, so paired.
+        let other = [entity("sensor.z2m_link", "Linkquality", link)];
+        assert_eq!(
+            ids(pair_up(&ha[..1], &other)),
+            [("sensor.ha_link".to_owned(), "sensor.z2m_link".to_owned())]
+        );
     }
 
     #[test]

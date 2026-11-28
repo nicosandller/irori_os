@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     Area, AreaId, Description, DeviceId, EntityId, ExtensionId, Floor, FloorId, Floorplan, IdError,
-    Name, ProtocolId, UniqueId,
+    Name, ProtocolId, Timestamp, UniqueId,
 };
 
 /// Everything the config directory says.
@@ -103,6 +103,20 @@ pub struct Handover {
     /// Each of its entities that has one there, and which entity of `to` that is. What
     /// references to the first were rewritten to; handing back rewrites them the other way.
     pub entities: BTreeMap<EntityId, EntityId>,
+    /// When it was handed over. What the device that stepped aside recorded before this, and
+    /// after `since`, is shown as the history of the entities that stand for its own.
+    pub at: Timestamp,
+    /// For a device handed back: when it had stepped aside before, so what it recorded until
+    /// then is shown as its own and only what came between is borrowed. Absent the first time.
+    pub since: Option<Timestamp>,
+}
+
+impl Handover {
+    /// Whether something that happened at `when` belongs to the device that stepped aside,
+    /// rather than the one that took over: from `since` (or always) until `at`.
+    pub fn spans(&self, when: Timestamp) -> bool {
+        self.since.is_none_or(|since| when >= since) && when < self.at
+    }
 }
 
 /// What a person has said about one device.

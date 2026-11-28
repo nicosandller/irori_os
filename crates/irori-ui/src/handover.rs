@@ -141,17 +141,14 @@ fn HandOver(plan: HandoverPlan, #[prop(into)] on_close: Callback<()>) -> impl In
                                   shown before what {to_through} records")}</li>
                 </ul>
                 {(!plan.entities.is_empty()).then(|| view! {
-                    <p class="muted small">
-                        {format!(
-                            "{} of its entities are matched with {to_through}'s: {}.",
-                            plan.entities.len(),
-                            plan.entities
-                                .iter()
-                                .map(|pair| pair.name.to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )}
-                    </p>
+                    <p class="muted small">{format!("Its entities and {to_through}'s that stand for them:")}</p>
+                    <ul class="handover-pairs muted small">
+                        {plan
+                            .entities
+                            .iter()
+                            .map(|pair| view! { <li>{format!("{} → {}", pair.name, pair.to_name)}</li> })
+                            .collect::<Vec<_>>()}
+                    </ul>
                 })}
                 {(!automations.is_empty()).then(|| view! {
                     <p>{format!("These automations are changed to follow it: {automations}.")}</p>
@@ -171,8 +168,9 @@ fn HandOver(plan: HandoverPlan, #[prop(into)] on_close: Callback<()>) -> impl In
                     </p>
                 })}
                 <p class="muted small">
-                    {format!("Nothing is changed in {bridge}. You can hand it back from this \
-                              device's page.")}
+                    {format!("Nothing is changed in {bridge}: its own automations on this \
+                              device keep running there, so turn them off in {bridge} if only \
+                              Irori's should. You can hand it back from this device's page.")}
                 </p>
                 {blocked.clone().map(|why| view! { <p class="why" role="alert">{why}</p> })}
                 {move || trouble.get().map(|why| view! { <p class="why" role="alert">{why}</p> })}

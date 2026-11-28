@@ -727,6 +727,8 @@ pub struct HandoverPair {
     pub from: EntityId,
     pub to: EntityId,
     pub name: Name,
+    /// What the one standing for it is called.
+    pub to_name: Name,
 }
 
 /// An entity with nothing to stand for it.

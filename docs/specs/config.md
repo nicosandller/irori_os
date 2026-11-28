@@ -781,38 +781,69 @@ directly ([protocols.md](protocols.md) §6.1, [api.md](api.md) §3).
 ```toml
 [handovers.homeassistant_5f1c0e]
 to = "esphome_aa_bb_cc_dd_ee_ff"
+at = "2026-11-20T09:30:00Z"
 
 [handovers.homeassistant_5f1c0e.entities]
 "switch.homeassistant_5f1c0e_plug" = "switch.esphome_aa_bb_cc_dd_ee_ff_relay"
 "sensor.homeassistant_5f1c0e_power" = "sensor.esphome_aa_bb_cc_dd_ee_ff_power"
 ```
 
-Each key is the device that stepped aside; `to` is the one that took over, and `entities` which
-of its entities stands for which of the other's. The file is written only once a device has been
-handed over, so a home that never did has none, as before. It is its own file rather than a field
-in `devices.toml` so that an earlier Irori, after a rollback, still reads `devices.toml`.
+Each key is the device that stepped aside. `to` is the one that took over, `entities` which of its
+entities stands for which of the other's, and `at` when. A device handed back also has `since`:
+when it had itself stepped aside before. The file is written only once a device has been handed
+over, so a home that never did has none, as before. It is its own file rather than a field in
+`devices.toml` so that an earlier Irori, after a rollback, still reads `devices.toml`.
 
 While a device is listed here:
 
 - It is out of the home (it has no row in `devices.toml`) and is not offered under
   **+ Add device**.
-- Its history is kept rather than deleted, as removing it would ([§3.2](#32-devicestoml)). The
-  history of an entity listed under `entities` is shown before that of the entity standing for
-  it, up to where the latter's own begins.
+- Its history is kept rather than deleted, as removing it would ([§3.2](#32-devicestoml)). From
+  `since` (or the start) until `at`, the history of an entity listed under `entities` is shown as
+  that of the entity standing for it, in place of what that one recorded meanwhile. So a device
+  handed over and back shows what each connection recorded while it had the device.
 - Its row in `entities.toml` stays, so handing it back finds its entities' names.
 
-Handing over writes, in one edit: the device that takes over gets the other's name, description
-and room (the other's win over any it had; a room the other was deliberately in none of stays
-none), and its entities get the other's entity names; the other's spot on the floorplan becomes
-its spot (a marker it had of its own becomes a second marker); the other's row in `devices.toml`
-goes; and the handover is written here. Before that, the automations and helpers that name the
-other's entities are rewritten to name the ones standing for them.
+Handing over is refused, with the reason, while the device taking over can't be reached (its
+extension isn't running, or one of the entities that would stand for the other's is unavailable),
+while an automation, a helper or a door or window on the floorplan names an entity with nothing to
+stand for it, and while an automation would no longer check once rewritten (a number compared with
+text, say). Entities stand for each other only when they are the same kind and class and their
+readings are of the same type in the same unit ([api.md](api.md) §3).
 
-Handing back is the same the other way round, with the pairs written here: the device that took
+Handing over first rewrites the automations and helpers that name the other's entities to name the
+ones standing for them. Then, in one edit:
+
+- The device that takes over gets the other's name, description and room. The other's win over any
+  it had, and a room the other was deliberately in none of stays none.
+- Its entities get the names a person gave the other's.
+- The other's spot on the floorplan becomes its spot: a marker it had of its own becomes a second
+  marker. A door or window the other's entity said was open is told by the one standing for it.
+- The other's row in `devices.toml` goes.
+- The handover is written here.
+
+Handing back is the same the other way round, with the pairs written here. The device that took
 over steps aside and is listed here in turn, and the first one's entry goes. It is done from the
-device's page, and only while the device that stepped aside is still found by its extension;
-editing this file by hand changes only what is listed, never the automations. Removing either
-device, or uninstalling either one's extension, drops its handover from this file.
+device's page, and only while the device that stepped aside is still found by its extension. That
+device is added back to the home first, beside the one handing it back, and only then are the
+automations rewritten to name it. So if a step fails part way, every automation still names a
+device in the home, and the device's page offers to finish.
+
+What handing back restores, and what it doesn't:
+
+- It restores the name, room, description and floorplan spot the device has now. Changes made
+  while it was handed over go back with it.
+- The device that took over keeps no settings of its own from before. It had the other's name and
+  room while it stood for it, and once it steps aside it is out of the home, listed here, until it
+  is handed over to again.
+- Nothing is changed in Home Assistant, whichever way: its own automations on the device keep
+  running there.
+
+Editing this file by hand changes only what is listed, never the automations. Removing either
+device, or uninstalling either one's extension, drops its handover from this file. The other
+device is then a found device again, offered under **+ Add device** with no name or room of its
+own. Automations that named the removed device's entities go on naming them, as with any removed
+device ([§4](#4-what-a-decision-is-attached-to)).
 
 ## 4. What a decision is attached to
 

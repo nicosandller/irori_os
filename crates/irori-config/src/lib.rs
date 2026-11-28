@@ -779,6 +779,8 @@ mod tests {
                 irori_types::Handover {
                     to: device("demo_lamp"),
                     entities: BTreeMap::new(),
+                    at: "2026-11-20T09:30:00Z".parse().expect("valid"),
+                    since: None,
                 },
             )]
             .into(),
@@ -824,6 +826,8 @@ mod tests {
             irori_types::Handover {
                 to: device("demo_lamp"),
                 entities: BTreeMap::new(),
+                at: "2026-11-20T09:30:00Z".parse().expect("valid"),
+                since: None,
             },
         );
         assert!(

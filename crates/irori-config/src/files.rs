@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use irori_types::{
     Area, AreaId, Description, DeviceId, DeviceSettings, EntityId, EntitySettings, ExtensionId,
     ExtensionSettings, Floor, FloorId, Floorplan, Handover, HomeSettings, Name, Placement, Role,
-    Settings, SettingsKey, User, UserId,
+    Settings, SettingsKey, Timestamp, User, UserId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +181,9 @@ struct RawHandover {
     to: DeviceId,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     entities: BTreeMap<EntityId, EntityId>,
+    at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<Timestamp>,
 }
 
 pub fn read_handovers(text: &str) -> Result<BTreeMap<DeviceId, Handover>, String> {
@@ -196,6 +199,8 @@ pub fn read_handovers(text: &str) -> Result<BTreeMap<DeviceId, Handover>, String
                 Handover {
                     to: raw.to,
                     entities: raw.entities,
+                    at: raw.at,
+                    since: raw.since,
                 },
             ))
         })
@@ -776,6 +781,8 @@ pub fn write(file: File, settings: &Settings) -> String {
                         RawHandover {
                             to: handover.to.clone(),
                             entities: handover.entities.clone(),
+                            at: handover.at,
+                            since: handover.since,
                         },
                     )
                 })
@@ -1195,6 +1202,8 @@ mod tests {
                             .expect("valid"),
                     )]
                     .into(),
+                    at: "2026-11-20T09:30:00Z".parse().expect("valid"),
+                    since: Some("2026-11-02T18:00:00Z".parse().expect("valid")),
                 },
             )]
             .into(),

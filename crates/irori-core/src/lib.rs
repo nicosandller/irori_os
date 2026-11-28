@@ -716,16 +716,21 @@ impl Core {
         read(&self.0.home).settings().handovers.clone()
     }
 
-    /// The entities this one took over from, newest handover first: whose history comes before
-    /// its own. Empty in a home that never handed a device over.
-    pub fn took_over_from(&self, entity: &EntityId) -> Vec<EntityId> {
+    /// The entities this one took over from, each with the handover that says when: what they
+    /// recorded in that span is shown as this one's history (`Handover::spans`). Empty in a
+    /// home that never handed a device over.
+    pub fn took_over_from(&self, entity: &EntityId) -> Vec<(EntityId, irori_types::Handover)> {
         let home = read(&self.0.home);
         home.settings()
             .handovers
             .values()
-            .flat_map(|handover| handover.entities.iter())
-            .filter(|(_, now)| *now == entity)
-            .map(|(before, _)| before.clone())
+            .flat_map(|handover| {
+                handover
+                    .entities
+                    .iter()
+                    .filter(|(_, now)| *now == entity)
+                    .map(|(before, _)| (before.clone(), handover.clone()))
+            })
             .collect()
     }
 
@@ -1205,6 +1210,16 @@ impl Core {
             }
             Err(error) => tracing::warn!(%error, "couldn't read which updates were skipped"),
         }
+    }
+
+    /// Hands what is asked of `extension`'s engine to the caller instead of a process, until the
+    /// receiver is dropped. For tests of what asks an engine (the server's handover asks
+    /// Automations), which have no engine binary to start.
+    #[doc(hidden)]
+    pub fn answer_app_requests_here(&self, extension: &ExtensionId) -> mpsc::Receiver<AppCall> {
+        let (calls, asked) = mpsc::channel(16);
+        write(&self.0.app_links).insert(extension.clone(), calls);
+        asked
     }
 
     /// Asks an extension's engine something on behalf of its page, and waits for the answer (at
