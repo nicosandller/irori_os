@@ -126,7 +126,7 @@ async fn fetch(
     }
     if length.is_some_and(|length| length > limit) {
         return Err(format!(
-            "the picture is bigger than {} MB",
+            "Home Assistant's answer is bigger than {} MB",
             limit / 1_000_000
         ));
     }
@@ -136,7 +136,7 @@ async fn fetch(
     while length.is_none_or(|length| body.len() < length) {
         if body.len() > most {
             return Err(format!(
-                "the picture is bigger than {} MB",
+                "Home Assistant's answer is bigger than {} MB",
                 limit / 1_000_000
             ));
         }
@@ -158,7 +158,7 @@ async fn fetch(
     }
     if body.len() > limit {
         return Err(format!(
-            "the picture is bigger than {} MB",
+            "Home Assistant's answer is bigger than {} MB",
             limit / 1_000_000
         ));
     }

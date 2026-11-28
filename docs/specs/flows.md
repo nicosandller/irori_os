@@ -330,7 +330,9 @@ would run differently from the whole one Home Assistant keeps running. What tran
   home/not_home become `true`/`false`), `numeric_state` (`above`, `below`, `for`), `time` (`at` a
   time of day, `weekday`), `sun` (sunrise, sunset, `offset`), `time_pattern` on whole minutes (as a
   cron), Home Assistant starting (`startup`), and device triggers that say an entity turned on or
-  off (a binary sensor's `motion`/`no_motion` and the like).
+  off. A binary sensor's types are read from Home Assistant's own pairs, not guessed from their
+  names: a lock sensor is on when *unlocked*, so `locked` is its turned-off type. A type not in
+  them is refused.
 - **Conditions**, gates one after another: `state`, `numeric_state` (as `num()` expressions),
   `time`, `sun`, `and`/`or`/`not`, and device conditions `is_on`/`is_off`. A `sun` condition with
   both `after` and `before` becomes both, as in Home Assistant (`after: sunset, before: sunrise`
@@ -340,14 +342,18 @@ would run differently from the whole one Home Assistant keeps running. What tran
   are; `continue_on_error` wires a call's `error` port on too; device actions `turn_on`,
   `turn_off` and `toggle`; `scene`; `delay`; a `condition` step; `stop`. A setting the import
   doesn't know beside an action (a device action's brightness, say) refuses the automation rather
-  than being left out; the older `data_template` is read as `data`.
+  than being left out; `data` and the older `data_template` are merged as Home Assistant does,
+  and one setting given in both is refused.
 - **Its mode**: `single`, `restart`, and `queued`/`parallel` up to 32.
-- Both questions to Home Assistant together have 25 seconds, less than the page waits, so a flow
-  is never made after the page was told it wasn't.
+- Both questions to Home Assistant together have 25 seconds, and nothing is saved later than 28
+  seconds after the page asked: the page waits 30, so a flow isn't made after the page was told it
+  wasn't.
+- `not_home` is refused: it means outside every one of Home Assistant's zones, and Irori only
+  knows home or away, so it would match more. `home` comes over.
 - Entities are found through what the Home Assistant extension brought over. One it didn't bring,
   or one whose device isn't added yet, is said as such.
 
-Not yet: templates, `choose`/`if`, `repeat`, `wait_for_trigger`, `wait_template`, `parallel`,
+Not yet: automations made from a blueprint, templates, `choose`/`if`, `repeat`, `wait_for_trigger`, `wait_template`, `parallel`,
 `variables`, events, calls on a whole area or device, triggers and conditions on attributes, and a
 state condition's `for`. Parts switched off in Home Assistant are left out, as they do nothing
 there either.

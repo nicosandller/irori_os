@@ -47,6 +47,9 @@ pub enum Fetched {
         list: Value,
         automation: Listed,
         setup: Result<Value, String>,
+        /// When the page's request came in: past [`SAVE_WITHIN`], the page has given up, so
+        /// nothing is made.
+        asked: tokio::time::Instant,
     },
 }
 
@@ -84,9 +87,10 @@ pub fn start(
     }
     let client = client.clone();
     let fetched = fetched.clone();
+    let asked = tokio::time::Instant::now();
     tokio::spawn(async move {
         let bridge = ExtensionId::try_from(BRIDGE).expect("a valid id");
-        let deadline = tokio::time::Instant::now() + WITHIN;
+        let deadline = asked + WITHIN;
         let late = || "Home Assistant didn't answer in time; nothing was brought over".to_owned();
         let list = tokio::time::timeout_at(
             deadline,
@@ -132,6 +136,7 @@ pub fn start(
             list,
             automation,
             setup,
+            asked,
         });
     });
 }
@@ -175,6 +180,10 @@ fn unknown_key<'v>(item: &'v Value, known: &[&str]) -> Option<&'v str> {
 /// How long both questions to Home Assistant may take together: less than the page waits for an
 /// answer, so a flow is never made after the page was told it wasn't.
 pub const WITHIN: Duration = Duration::from_secs(25);
+
+/// How long after the page asked a flow may still be made: the service's loop may be busy with
+/// other questions before it gets to it, and the page waits 30 seconds.
+pub const SAVE_WITHIN: Duration = Duration::from_secs(28);
 
 /// Why one without an id can't come over.
 const NO_ID: &str = "it's written in Home Assistant's YAML without an `id`, so Home Assistant \
@@ -306,6 +315,12 @@ pub fn translate(
     let Some(twin_id) = automation.id.clone() else {
         return Err(vec![NO_ID.to_owned()]);
     };
+    // Made from a blueprint: its triggers and actions are in the blueprint, not here.
+    if setup.get("use_blueprint").is_some() {
+        return Err(vec![
+            "it's made from a blueprint, which this import can't bring over yet".to_owned(),
+        ]);
+    }
     let mut build = Build {
         home,
         nodes: Map::new(),
@@ -361,7 +376,9 @@ pub fn translate(
 
     let mode = build.mode(setup);
     if !build.missing.is_empty() {
-        build.missing.dedup();
+        // Each reason once, in the order they came.
+        let mut seen = std::collections::BTreeSet::new();
+        build.missing.retain(|why| seen.insert(why.clone()));
         return Err(build.missing);
     }
     let name = setup["alias"]
@@ -591,11 +608,21 @@ impl Build<'_, '_> {
 
     /// One of Home Assistant's states as the value `entity` has in Irori.
     fn value(&mut self, entity: &Entity, ha_state: &str) -> Option<Value> {
+        // `not_home` is outside every one of Home Assistant's zones; Irori's away is anywhere but
+        // home, zones included, so it would match more than Home Assistant does.
+        if ha_state == "not_home" {
+            self.miss(format!(
+                "it looks for `{}` to be `not_home`: Irori only knows home or away, not Home \
+                 Assistant's zones",
+                entity.id
+            ));
+            return None;
+        }
         let shape = entity.capabilities.primary_shape();
         let found = match (shape, ha_state) {
             (_, "unavailable" | "unknown") => None,
-            (Some(ValueShape::Bool), "on" | "home" | "true") => Some(json!(true)),
-            (Some(ValueShape::Bool), "off" | "not_home" | "false") => Some(json!(false)),
+            (Some(ValueShape::Bool), "on" | "home") => Some(json!(true)),
+            (Some(ValueShape::Bool), "off") => Some(json!(false)),
             (Some(ValueShape::Number), text) => number(&json!(text)).map(|n| json!(n)),
             (Some(ValueShape::Text), text) => match entity.capabilities.text_options() {
                 Some(options) if !options.iter().any(|o| o == text) => None,
@@ -787,7 +814,7 @@ impl Build<'_, '_> {
                     return Vec::new();
                 };
                 let entity = entity.clone();
-                let to = match switched(domain, event) {
+                let to = match switched_trigger(domain, event) {
                     Some(Some(on)) => Some(json!(on)),
                     Some(None) => None,
                     None => {
@@ -983,9 +1010,7 @@ impl Build<'_, '_> {
             "device" => {
                 let domain = condition["domain"].as_str().unwrap_or("");
                 let event = condition["type"].as_str().unwrap_or("");
-                let on = event
-                    .strip_prefix("is_")
-                    .and_then(|rest| switched(domain, rest));
+                let on = switched_condition(domain, event);
                 let (Some(Some(on)), Some(ha)) = (on, condition["entity_id"].as_str()) else {
                     self.miss(format!(
                         "Home Assistant's `{domain}` device condition `{event}`"
@@ -1130,13 +1155,23 @@ impl Build<'_, '_> {
                 return tails;
             }
         }
-        let mut data: Map<String, Value> = action
-            .get("data")
-            .or_else(|| action.get("service_data"))
-            .or_else(|| action.get("data_template"))
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        // Home Assistant merges these; one name said twice would be one of them dropped.
+        let mut data: Map<String, Value> = Map::new();
+        for key in ["data", "service_data", "data_template"] {
+            let Some(part) = action.get(key).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let Some(part) = part.as_object() else {
+                self.miss(format!("`{service}` with `{key}` written as {part}"));
+                return tails;
+            };
+            for (name, value) in part {
+                if data.insert(name.clone(), value.clone()).is_some() {
+                    self.miss(format!("`{service}` that sets `{name}` twice"));
+                    return tails;
+                }
+            }
+        }
         let named = target
             .get("entity_id")
             .or_else(|| action.get("entity_id"))
@@ -1203,8 +1238,15 @@ impl Build<'_, '_> {
                 Some(most) if (1.0..=32.0).contains(&most) => {
                     Some(json!({ "type": kind, "max": most as u8 }))
                 }
-                _ => {
+                Some(most) if most > 32.0 => {
                     self.miss(format!("its `{kind}` mode with more than 32 runs at once"));
+                    None
+                }
+                _ => {
+                    self.miss(format!(
+                        "its `{kind}` mode with a `max` of {}",
+                        setup["max"]
+                    ));
                     None
                 }
             },
@@ -1225,19 +1267,135 @@ fn one_or(mut items: Vec<Value>, combine: &str) -> Value {
     }
 }
 
-/// What a device trigger's `type` says the entity turned to: on (`Some(Some(true))`), off, or
-/// any change (`Some(None)`). `None` for one this import doesn't know.
-fn switched(domain: &str, event: &str) -> Option<Option<bool>> {
-    match (domain, event) {
-        (_, "turned_on" | "on") => Some(Some(true)),
-        (_, "turned_off" | "off") => Some(Some(false)),
-        (_, "changed_states") => Some(None),
-        // A binary sensor's pairs: `motion` and `no_motion`, `opened` and `not_opened`…
-        ("binary_sensor", event) if event.starts_with("no_") || event.starts_with("not_") => {
-            Some(Some(false))
-        }
-        ("binary_sensor", event) if !event.is_empty() => Some(Some(true)),
+/// A binary sensor's device trigger types, each class's turned-on type then its turned-off one,
+/// as Home Assistant pairs them (`binary_sensor/device_trigger.py`, `ENTITY_TRIGGERS`). Not
+/// guessed from the names: a lock sensor is on when it's *unlocked*, so `not_locked` is its
+/// turned-on type.
+const BINARY_SENSOR_TRIGGERS: &[(&str, &str)] = &[
+    ("bat_low", "not_bat_low"),
+    ("charging", "not_charging"),
+    ("co", "no_co"),
+    ("cold", "not_cold"),
+    ("connected", "not_connected"),
+    ("opened", "not_opened"),
+    ("gas", "no_gas"),
+    ("glass_break", "no_glass_break"),
+    ("hot", "not_hot"),
+    ("light", "no_light"),
+    ("not_locked", "locked"),
+    ("moist", "not_moist"),
+    ("motion", "no_motion"),
+    ("moving", "not_moving"),
+    ("occupied", "not_occupied"),
+    ("plugged_in", "not_plugged_in"),
+    ("powered", "not_powered"),
+    ("present", "not_present"),
+    ("problem", "no_problem"),
+    ("running", "not_running"),
+    ("unsafe", "not_unsafe"),
+    ("smoke", "no_smoke"),
+    ("sound", "no_sound"),
+    ("update", "no_update"),
+    ("tampered", "not_tampered"),
+    ("vibration", "no_vibration"),
+    ("turned_on", "turned_off"),
+];
+
+/// A binary sensor's device condition types that hold while it's on, and those that hold while
+/// it's off (`binary_sensor/device_condition.py`, `IS_ON` and `IS_OFF`).
+const BINARY_SENSOR_IS_ON: &[&str] = &[
+    "is_bat_low",
+    "is_charging",
+    "is_co",
+    "is_cold",
+    "is_connected",
+    "is_gas",
+    "is_glass_break",
+    "is_hot",
+    "is_light",
+    "is_not_locked",
+    "is_moist",
+    "is_motion",
+    "is_moving",
+    "is_occupied",
+    "is_open",
+    "is_plugged_in",
+    "is_powered",
+    "is_present",
+    "is_problem",
+    "is_running",
+    "is_smoke",
+    "is_sound",
+    "is_tampered",
+    "is_update",
+    "is_unsafe",
+    "is_vibration",
+    "is_on",
+];
+const BINARY_SENSOR_IS_OFF: &[&str] = &[
+    "is_not_bat_low",
+    "is_not_charging",
+    "is_not_cold",
+    "is_not_connected",
+    "is_not_hot",
+    "is_locked",
+    "is_not_moist",
+    "is_not_moving",
+    "is_not_occupied",
+    "is_not_open",
+    "is_not_plugged_in",
+    "is_not_powered",
+    "is_not_present",
+    "is_not_tampered",
+    "is_not_unsafe",
+    "is_no_co",
+    "is_no_gas",
+    "is_no_glass_break",
+    "is_no_light",
+    "is_no_motion",
+    "is_no_problem",
+    "is_not_running",
+    "is_no_smoke",
+    "is_no_sound",
+    "is_no_update",
+    "is_no_vibration",
+    "is_off",
+];
+
+/// What a device trigger watches for: turning on (`Some(true)`), off (`Some(false)`), or any
+/// change (`None`). `None` outside for a type Home Assistant doesn't have, which is refused.
+fn switched_trigger(domain: &str, event: &str) -> Option<Option<bool>> {
+    if event == "changed_states" {
+        return Some(None);
+    }
+    if domain == "binary_sensor" {
+        return BINARY_SENSOR_TRIGGERS.iter().find_map(|(on, off)| {
+            (event == *on)
+                .then_some(Some(true))
+                .or_else(|| (event == *off).then_some(Some(false)))
+        });
+    }
+    match event {
+        "turned_on" => Some(Some(true)),
+        "turned_off" => Some(Some(false)),
         _ => None,
+    }
+}
+
+/// Whether a device condition holds while its entity is on (`Some(true)`) or off, or `None` for
+/// a type Home Assistant doesn't have, which is refused.
+fn switched_condition(domain: &str, event: &str) -> Option<Option<bool>> {
+    let (on, off): (&[&str], &[&str]) = if domain == "binary_sensor" {
+        (BINARY_SENSOR_IS_ON, BINARY_SENSOR_IS_OFF)
+    } else {
+        (&["is_on"], &["is_off"])
+    };
+    if on.contains(&event) {
+        Some(Some(true))
+    } else if off.contains(&event) {
+        Some(Some(false))
+    } else {
+        None
     }
 }
 

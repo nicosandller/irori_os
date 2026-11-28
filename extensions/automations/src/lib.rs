@@ -75,6 +75,24 @@ pub struct Service {
 }
 
 impl Service {
+    /// Waits for one of Home Assistant's answers about its automations and finishes with it, as
+    /// the service's loop does. For tests, which have no loop; false when there will be none.
+    #[doc(hidden)]
+    pub async fn finish_one_fetched(&mut self) -> bool {
+        let Some(mut fetched) = self.fetched.take() else {
+            return false;
+        };
+        let got = fetched.recv().await;
+        self.fetched = Some(fetched);
+        match got {
+            Some(answered) => {
+                rpc::finish_fetched(self, answered);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// What a flow of `owner`'s is checked against: the home itself for the home's own, else
     /// the home as that person has it. Why not, when it can't be told.
     pub fn view(&self, owner: Option<&UserId>) -> Result<View<'_>, String> {

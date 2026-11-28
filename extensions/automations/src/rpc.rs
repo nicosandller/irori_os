@@ -882,8 +882,9 @@ pub fn finish_fetched(service: &mut Service, fetched: home_assistant::Fetched) {
             list,
             automation,
             setup,
+            asked,
         } => {
-            let result = bring_over(service, &list, &automation, setup);
+            let result = bring_over(service, &list, &automation, setup, asked);
             request.answer(Ok(result));
         }
     }
@@ -891,11 +892,13 @@ pub fn finish_fetched(service: &mut Service, fetched: home_assistant::Fetched) {
 
 /// Brings one automation over, or says why not: `{ "flow": id }` (with `already` when it was
 /// brought over before), or `{ "untranslatable": [why, …] }`, and then nothing is written.
+/// Nothing is written either once the page has stopped waiting.
 fn bring_over(
     service: &mut Service,
     list: &Value,
     automation: &home_assistant::Listed,
     setup: Result<Value, String>,
+    asked: tokio::time::Instant,
 ) -> Value {
     if let Some(flow) = home_assistant::twin_of(service.store.flows(), automation) {
         return json!({ "flow": flow, "already": true });
@@ -926,6 +929,12 @@ fn bring_over(
         .collect();
     if !errors.is_empty() {
         return json!({ "untranslatable": errors });
+    }
+    // Checked last, just before anything is written.
+    if asked.elapsed() > home_assistant::SAVE_WITHIN {
+        return json!({ "untranslatable": [
+            "Irori took too long to get to it, so nothing was brought over; try again"
+        ] });
     }
     if let Err(why) = service.store.save(&flow, now(), None) {
         return json!({ "untranslatable": [why] });

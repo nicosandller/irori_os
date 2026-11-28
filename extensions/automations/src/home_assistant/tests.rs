@@ -403,3 +403,123 @@ fn settings_beside_an_action_are_said_not_dropped() {
     .expect("json");
     assert!(call.to_string().contains("40"), "{call}");
 }
+
+#[test]
+fn a_lock_sensor_is_on_when_unlocked() {
+    // Home Assistant pairs a lock sensor's types the other way round: `locked` is the turned-off
+    // one, and `is_not_locked` holds while it's on.
+    let flow = bring(json!({
+        "triggers": [{ "trigger": "device", "device_id": "d1", "domain": "binary_sensor", "entity_id": "r-hall-motion", "type": "locked" }],
+        "conditions": [{ "condition": "device", "device_id": "d1", "domain": "binary_sensor", "entity_id": "r-hall-motion", "type": "is_not_locked" }],
+        "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.hall_ceiling" } }],
+    }));
+    let value = serde_json::to_value(flow.expect("a flow")).expect("json");
+    assert_eq!(
+        value["nodes"]["when_1"]["trigger"]["to"], false,
+        "locked is the off side"
+    );
+    assert_eq!(
+        value["nodes"]["check_1"]["condition"]["is"], true,
+        "is_not_locked is the on side"
+    );
+
+    // Every pair Home Assistant has comes over; a type it doesn't have is refused, not guessed.
+    let open = bring(json!({
+        "triggers": [{ "trigger": "device", "device_id": "d1", "domain": "binary_sensor", "entity_id": "r-hall-motion", "type": "opened" }],
+        "conditions": [{ "condition": "device", "device_id": "d1", "domain": "binary_sensor", "entity_id": "r-hall-motion", "type": "is_not_open" }],
+        "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.hall_ceiling" } }],
+    }));
+    let value = serde_json::to_value(open.expect("a flow")).expect("json");
+    assert_eq!(value["nodes"]["when_1"]["trigger"]["to"], true);
+    assert_eq!(value["nodes"]["check_1"]["condition"]["is"], false);
+    let made_up = bring(json!({
+        "triggers": [{ "trigger": "device", "device_id": "d1", "domain": "binary_sensor", "entity_id": "r-hall-motion", "type": "not_wobbly" }],
+        "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.hall_ceiling" } }],
+    }))
+    .expect_err("not a type Home Assistant has");
+    assert!(made_up[0].contains("not_wobbly"), "{made_up:?}");
+}
+
+#[test]
+fn not_home_isnt_away() {
+    // `not_home` is outside every zone; Irori's away is anywhere but home, zones included.
+    let mut registry = registry();
+    let tracker: Entity = serde_json::from_value(json!({
+        "id": "device_tracker.phone", "protocol": "homeassistant", "unique_id": "r-phone",
+        "name": "Phone", "capabilities": { "kind": "device_tracker" },
+    }))
+    .expect("an entity");
+    registry.entities.insert(tracker.id.clone(), tracker);
+    let mut brought = brought();
+    brought.insert("device_tracker.phone".into(), "r-phone".into());
+    let home = Home::new(&registry, brought);
+    let setup = |to: &str| {
+        json!({
+            "triggers": [{ "trigger": "state", "entity_id": "device_tracker.phone", "to": to }],
+            "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.hall_ceiling" } }],
+        })
+    };
+    let id = || RuleId::try_from("x").expect("an id");
+    let missing = translate(&setup("not_home"), &automation(), id(), &home).expect_err("refused");
+    assert!(missing[0].contains("zones"), "{missing:?}");
+    translate(&setup("false"), &automation(), id(), &home)
+        .expect_err("not a state Home Assistant has");
+    let flow = translate(&setup("home"), &automation(), id(), &home).expect("home is exact");
+    let value = serde_json::to_value(flow).expect("json");
+    assert_eq!(value["nodes"]["when_1"]["trigger"]["to"], true);
+}
+
+#[test]
+fn a_blueprint_says_so() {
+    let missing = bring(
+        json!({ "alias": "x", "use_blueprint": { "path": "motion_light.yaml", "input": {} } }),
+    )
+    .expect_err("refused");
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(missing[0].contains("blueprint"), "{missing:?}");
+}
+
+#[test]
+fn data_and_data_template_are_merged_and_a_name_set_twice_is_refused() {
+    let flow = bring(json!({
+        "triggers": [{ "trigger": "state", "entity_id": "binary_sensor.hall_motion", "to": "on" }],
+        "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.hall_ceiling" },
+                      "data": {}, "data_template": { "brightness_pct": 40 } }],
+    }))
+    .expect("it comes over");
+    let call = serde_json::to_value(
+        &flow.nodes[&irori_flow_types::NodeId::try_from("do_1").expect("an id")],
+    )
+    .expect("json");
+    assert!(call.to_string().contains("40"), "{call}");
+
+    let twice = bring(json!({
+        "triggers": [{ "trigger": "state", "entity_id": "binary_sensor.hall_motion", "to": "on" }],
+        "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.hall_ceiling" },
+                      "data": { "brightness_pct": 40 }, "data_template": { "brightness_pct": 60 } }],
+    }))
+    .expect_err("which one?");
+    assert!(twice[0].contains("twice"), "{twice:?}");
+}
+
+#[test]
+fn a_mode_max_is_said_as_written_and_each_reason_once() {
+    let missing = bring(json!({
+        "mode": "queued", "max": 0,
+        "triggers": [
+            { "trigger": "state", "entity_id": "binary_sensor.nowhere", "to": "on" },
+            { "trigger": "state", "entity_id": "binary_sensor.nowhere", "to": "off" },
+        ],
+        "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.hall_ceiling" } }],
+    }))
+    .expect_err("refused");
+    assert!(
+        missing.iter().any(|why| why.contains("`max` of 0")),
+        "{missing:?}"
+    );
+    let nowhere = missing
+        .iter()
+        .filter(|why| why.contains("binary_sensor.nowhere"))
+        .count();
+    assert_eq!(nowhere, 1, "{missing:?}");
+}
