@@ -137,7 +137,7 @@ fn turn_away(incoming: Incoming) {
 fn unreachable(settings: &Settings, why: String) -> String {
     if settings.on_this_machine() {
         format!(
-            "no Home Assistant answered on this machine ({}): {why}. If it runs on another machine, or on another port, enter its address in this extension's settings",
+            "couldn't reach the Home Assistant on this machine ({}): {why}. If it runs on another machine, or on another port, enter its address in this extension's settings",
             settings::ON_THIS_MACHINE
         )
     } else {

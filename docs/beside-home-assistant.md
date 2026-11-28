@@ -73,10 +73,17 @@ shell on the machine (`ssh`) and `sudo`.
 
    - **Leave "Home Assistant address" empty.** Irori then uses the Home Assistant on this machine,
      at `http://127.0.0.1:8123`. The token never leaves the machine, so plain `http://` is fine
-     here.
+     here, as long as only you run programs on it. While Home Assistant is stopped or
+     restarting, another program on the machine could take port 8123 and be sent the token. On a
+     machine others use too, serve Home Assistant over https and enter
+     `https://127.0.0.1:8123` with its certificate's fingerprint (below).
    - **Access token**: in Home Assistant, as an administrator, open your profile → Security →
      Long-lived access tokens → Create token, and paste it.
    - Turn off **Let Irori control devices** if you only want to look.
+
+   Typed an address and want the one on this machine back? The page can't save an empty field,
+   so type `http://127.0.0.1:8123`, which is the same thing, and enter the token again: a new
+   address always asks for it.
 
    Then bring over Home Assistant's floors and rooms, and add its devices, from the extension's
    page.
@@ -108,8 +115,8 @@ Irori made for itself.
 ### When Home Assistant isn't at `127.0.0.1:8123`
 
 With the address left empty, the bridge connects to `127.0.0.1:8123` and nowhere else. If nothing
-answers there, the extension's page says "no Home Assistant answered on this machine" and asks
-for the address. That happens when:
+answers there, or something other than Home Assistant does, the extension's page says it
+"couldn't reach the Home Assistant on this machine" and asks for the address. That happens when:
 
 - **Home Assistant serves https** (`ssl_certificate` in its `http:` settings). Enter
   `https://127.0.0.1:8123`, and under "Trust this certificate" its SHA-256 fingerprint or the

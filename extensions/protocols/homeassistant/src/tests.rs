@@ -954,7 +954,7 @@ fn with_no_address_an_unreachable_home_assistant_is_looked_for_on_this_machine()
     let here: Settings = serde_json::from_value(json!({ "token": TOKEN })).expect("settings");
     let said = crate::unreachable(&here, "couldn't reach Home Assistant: refused".into());
     assert!(
-        said.contains("no Home Assistant answered on this machine (http://127.0.0.1:8123)"),
+        said.contains("couldn't reach the Home Assistant on this machine (http://127.0.0.1:8123)"),
         "{said}"
     );
     assert!(said.contains("enter its address"), "{said}");

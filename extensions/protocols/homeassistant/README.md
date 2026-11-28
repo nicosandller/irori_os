@@ -155,8 +155,12 @@ exclude_areas = []
 Until `token` is given, the extension waits in "needs setup". With `url` left out or empty, it
 connects to the Home Assistant on this machine, at `http://127.0.0.1:8123`, so Irori installed
 beside Home Assistant needs no address (`docs/beside-home-assistant.md`). Over loopback the token
-never leaves the machine. If nothing answers there, the extension's page says so and asks for the
-address; it never looks anywhere else on its own. The address has to be on
+never leaves the machine, though another program on it could take port 8123 while Home Assistant
+is stopped: on a machine others use too, prefer `https://127.0.0.1:8123` with its certificate. If
+nothing answers there, the extension's page says so and asks for the address; it never looks
+anywhere else on its own. A token saved without an address belongs to that one: typing an
+address later clears it, as for any changed address. The settings page can't save an empty
+field, so to go back to this machine, type `http://127.0.0.1:8123`. The address has to be on
 the local network: a private, loopback or link-local IP address, `localhost`, or a name under
 `.local`, `.home.arpa`, `.internal`, `.lan` or `.home`. A Home Assistant Cloud (Nabu Casa)
 address is refused.
