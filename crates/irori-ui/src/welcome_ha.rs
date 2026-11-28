@@ -322,9 +322,14 @@ pub fn ConnectHomeAssistant(
                         .try_get_untracked()
                         .flatten()
                         .unwrap_or_else(|| "Home Assistant didn't answer in time.".to_owned());
+                    let stop_mark = if why.ends_with(['.', '!', '?']) {
+                        ""
+                    } else {
+                        "."
+                    };
                     return stop(format!(
-                        "Couldn't connect to Home Assistant: {why} Check the address and the \
-                         token, and that Home Assistant is on."
+                        "Couldn't connect to Home Assistant: {why}{stop_mark} Check the address \
+                         and the token, and that Home Assistant is on."
                     ));
                 }
                 gloo_timers::future::sleep(POLL).await;
