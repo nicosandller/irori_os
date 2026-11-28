@@ -24,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use super::{AppState, refused};
+use crate::config::People;
 
 /// The file next to `cli.url`, so the CLI finds it the same way.
 pub const FILE: &str = "setup.code";
@@ -105,6 +106,17 @@ impl SetupCode {
         Some(code)
     }
 
+    /// Whether this home was last seen with an owner.
+    fn thinks_owned(&self) -> bool {
+        matches!(
+            *self
+                .held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Held::Owned
+        )
+    }
+
     /// Whether `presented` is the code. Always false once there is an owner.
     pub fn accepts(&self, owned: bool, presented: Option<&str>) -> bool {
         match (self.wanted(owned), presented.map(normalize)) {
@@ -127,6 +139,19 @@ fn announce(code: &str, path: &Path) {
         code = %shown(code),
         "this home has no owner yet: the setup code is needed to set it up"
     );
+}
+
+/// Who is in the home, as it is now. A request reads the people as it arrives, and one that
+/// arrived just before the owner was set up still says there is none: asked again, it would
+/// make a new code after setup and announce it. The owner is only ever seen after being
+/// written, so an earlier "no owner" is read again; a later one is the owner's password
+/// really taken out of the files.
+pub async fn fresh(state: &AppState, people: People) -> People {
+    if !people.owned() && state.0.setup_code.thinks_owned() {
+        state.0.config.people().await
+    } else {
+        people
+    }
 }
 
 /// `ABCDEFGHJKMN` as `ABCD-EFGH-JKMN`.
@@ -236,7 +261,7 @@ pub struct Typed {
 
 /// `POST /api/setup/code`: the page's way in. The right code gets a cookie that carries it.
 pub async fn enter(State(state): State<AppState>, Json(typed): Json<Typed>) -> Response {
-    let owned = state.0.config.people().await.owned();
+    let owned = fresh(&state, state.0.config.people().await).await.owned();
     if owned {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,

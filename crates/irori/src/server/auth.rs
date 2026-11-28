@@ -717,7 +717,7 @@ fn turned_away(trail: &Trail, status: StatusCode, why: &str) -> Response {
 /// lock the page out. An extension's socket takes only the token made for that extension.
 async fn admit(state: &AppState, mut request: Request, next: Next, trail: &Trail) -> Response {
     let path = request.uri().path().to_owned();
-    let people = state.0.config.people().await;
+    let people = setup_code::fresh(state, state.0.config.people().await).await;
     let from = request
         .extensions()
         .get::<axum::extract::ConnectInfo<crate::tls::ClientAddr>>()
@@ -849,7 +849,7 @@ struct Setup {
 }
 
 async fn view(state: &AppState, who: &Actor, code: Option<&str>) -> SessionView {
-    let people = state.0.config.people().await;
+    let people = setup_code::fresh(state, state.0.config.people().await).await;
     let home = state.0.core.place();
     let owned = people.owned();
     let code = !owned && !state.0.setup_code.accepts(owned, code);
@@ -948,6 +948,7 @@ pub async fn sign_in(
     State(state): State<AppState>,
     Extension(Client(from)): Extension<Client>,
     Extension(trail): Extension<Trail>,
+    headers: HeaderMap,
     Json(ask): Json<SignIn>,
 ) -> Response {
     let auth = &state.0.auth;
@@ -999,7 +1000,10 @@ pub async fn sign_in(
         token: None,
     };
     trail.actor(who.audit());
-    let mut response = Json(view(&state, &who, None).await).into_response();
+    // A browser that gave the setup code still has it after signing in (an unowned home where
+    // somebody else has a password).
+    let code = setup_code::presented(&headers);
+    let mut response = Json(view(&state, &who, code).await).into_response();
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie(&token, SESSION_LIFE));

@@ -10810,6 +10810,51 @@ mod tests {
     /// whoever can read its files, not whoever can reach it, even while somebody else still has
     /// a password and the home asks who is there.
     #[tokio::test]
+    async fn a_request_from_before_setup_makes_no_new_code() -> anyhow::Result<()> {
+        let server = Server::new(core())?;
+        let host = irori_core::ExtensionHost::start(
+            &server.core,
+            Vec::new(),
+            irori_core::Timing::default(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let state = AppState::new(
+            crate::db::open(server.dir.path())?,
+            server.core.clone(),
+            server.config.clone(),
+            host,
+            server.history.clone(),
+            server.audit.clone(),
+            Arc::clone(&server.log),
+            server.restart.clone(),
+            server.restarting.clone(),
+        );
+        // What a request that arrived just before the owner was set up read.
+        let before = server.config.people().await;
+        assert!(!before.owned());
+        let app = router(state.clone());
+        let owner = serde_json::json!({ "name": "Nico", "password": "correct horse" });
+        let (status, why, _) = bare(
+            &app,
+            "POST",
+            "/api/setup",
+            Some(owner),
+            &[(setup_code::HEADER, TEST_CODE)],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{why}");
+        let file = server.dir.path().join(setup_code::FILE);
+        assert!(!file.exists());
+
+        // Read again, it has the owner, and no new code is made or announced.
+        let people = setup_code::fresh(&state, before).await;
+        assert!(people.owned());
+        assert!(state.0.setup_code.wanted(people.owned()).is_none());
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_forgotten_owner_is_set_up_again_only_with_a_new_setup_code() -> anyhow::Result<()> {
         let server = Server::new(core())?;
         let (app, owner) = locked_home(&server).await?;
@@ -10831,6 +10876,22 @@ mod tests {
         assert_eq!(session["locked"], true, "{session}");
         let made = std::fs::read_to_string(&file)?;
         assert_ne!(made.trim(), TEST_CODE);
+
+        // Somebody else signs in: a browser that gave the code is told it has, one that didn't
+        // is told it still must.
+        let guest = serde_json::json!({ "user": "guest", "password": "let me in!" });
+        let (status, answer, _) = bare(
+            &app,
+            "POST",
+            "/api/session",
+            Some(guest.clone()),
+            &[(setup_code::HEADER, made.trim())],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["code"], false, "{answer}");
+        let (_, answer, _) = bare(&app, "POST", "/api/session", Some(guest), &[]).await?;
+        assert_eq!(answer["code"], true, "{answer}");
 
         let owner = serde_json::json!({ "name": "Mallory", "password": "correct horse" });
         for headers in [&[][..], &[(setup_code::HEADER, TEST_CODE)][..]] {
