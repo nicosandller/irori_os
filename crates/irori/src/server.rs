@@ -2179,7 +2179,11 @@ fn tied_secrets(
             saving.contains_key(setting).then(|| crate::config::Tie {
                 secret: secret.clone(),
                 setting: setting.to_owned(),
-                default: tied.get("default").cloned(),
+                // An optional setting's `null` default is no value at all.
+                default: tied
+                    .get("default")
+                    .filter(|value| !value.is_null())
+                    .cloned(),
             })
         })
         .collect()
@@ -5676,7 +5680,7 @@ mod tests {
         type Config = TiedDefaultSettings;
         const MANIFEST: &'static str = r#"
             [extension]
-            id = "tied-default"
+            id = "tied_default"
             name = "Tied, with a default"
             version = "0.1.0"
             irori = ">=0.0.0"
@@ -5707,7 +5711,7 @@ mod tests {
         .map_err(anyhow::Error::msg)?;
         let ids = [
             ExtensionId::try_from("tied")?,
-            ExtensionId::try_from("tied-default")?,
+            ExtensionId::try_from("tied_default")?,
         ];
         for _ in 0..500 {
             if ids.iter().all(|id| core.extensions().contains_key(id)) {
@@ -5797,24 +5801,38 @@ mod tests {
     #[tokio::test]
     async fn a_token_saved_for_the_default_address_goes_with_a_typed_one() -> anyhow::Result<()> {
         let (server, host) = tied_server().await?;
-        save_to(&server, "tied-default", serde_json::json!({"token": "here"})).await?;
-        save_to(&server, "tied-default", serde_json::json!({"url": ""})).await?;
-        assert!(tied_secrets_file(&server).contains("here"));
         save_to(
             &server,
-            "tied-default",
+            "tied_default",
+            serde_json::json!({"token": "for-this-machine"}),
+        )
+        .await?;
+        // What the settings page does: an empty address isn't sent, so the file has none. Then
+        // an address is typed.
+        save_to(
+            &server,
+            "tied_default",
             serde_json::json!({"url": "http://b.local"}),
         )
         .await?;
-        assert!(!tied_secrets_file(&server).contains("here"));
+        assert!(!tied_secrets_file(&server).contains("for-this-machine"));
+        // Saving the default itself, after a token for it, keeps the token.
+        save_to(
+            &server,
+            "tied_default",
+            serde_json::json!({"url": "", "token": "for-this-machine"}),
+        )
+        .await?;
+        save_to(&server, "tied_default", serde_json::json!({"url": ""})).await?;
+        assert!(tied_secrets_file(&server).contains("for-this-machine"));
         // A new address with its own token keeps that one.
         save_to(
             &server,
-            "tied-default",
-            serde_json::json!({"url": "http://c.local", "token": "there"}),
+            "tied_default",
+            serde_json::json!({"url": "http://c.local", "token": "for-c-local"}),
         )
         .await?;
-        assert!(tied_secrets_file(&server).contains("there"));
+        assert!(tied_secrets_file(&server).contains("for-c-local"));
         host.shutdown().await;
         Ok(())
     }
@@ -7662,6 +7680,7 @@ mod tests {
                     serial_number: None,
                     suggested_area: None,
                     via_device_unique_id: None,
+                    connections: Vec::new(),
                 })
                 .await?;
                 for entity in 0..entities {
