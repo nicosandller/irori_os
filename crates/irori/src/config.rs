@@ -755,10 +755,23 @@ impl Config {
     /// as it is: names, room, floorplan spot and history stay, and if it comes back it's in the
     /// home again as it was. Once it has been gone [`irori_types::GONE_KEPT_DAYS`] days it is
     /// forgotten like a removed one.
-    pub async fn forget_retired(self, core: Core) {
+    ///
+    /// Subscribes when called, not when the returned task first runs: a device described in
+    /// the first moments after start, before a spawned task had its turn, would otherwise be
+    /// missed and stay listed as gone until the next hourly check.
+    pub fn forget_retired(self, core: Core) -> impl std::future::Future<Output = ()> {
+        let retired = core.retired();
+        let events = core.subscribe();
+        self.follow_retired(core, retired, events)
+    }
+
+    async fn follow_retired(
+        self,
+        core: Core,
+        mut retired: tokio::sync::broadcast::Receiver<irori_core::Retired>,
+        mut events: tokio::sync::broadcast::Receiver<irori_core::Event>,
+    ) {
         use tokio::sync::broadcast::error::RecvError;
-        let mut retired = core.retired();
-        let mut events = core.subscribe();
         let mut hourly = tokio::time::interval(GONE_CHECK);
         loop {
             tokio::select! {
