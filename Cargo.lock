@@ -2056,6 +2056,7 @@ name = "irori-protocol-bambu"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "getrandom 0.4.3",
  "irori-protocol",
  "irori-types",
  "rcgen",

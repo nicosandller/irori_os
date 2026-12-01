@@ -11,6 +11,8 @@ license.workspace = true
 irori-types.workspace = true
 irori-protocol.workspace = true
 
+# The MQTT client id: a printer keeps one connection per id.
+getrandom.workspace = true
 rumqttc.workspace = true
 # The printer's certificate is its own, not one a public authority issued for its address, so
 # the connection is built here: the handshake's signature is checked, and the certificate is

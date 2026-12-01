@@ -385,3 +385,11 @@ async fn commands_are_refused_while_read_only() {
     );
     world.drive.abort();
 }
+
+#[test]
+fn each_run_has_its_own_client_id() {
+    let (one, two) = (crate::link::client_id(), crate::link::client_id());
+    assert_ne!(one, two);
+    // MQTT 3.1.1 only promises client ids up to 23 characters.
+    assert!(one.len() <= 23 && one.starts_with("irori-"), "{one}");
+}

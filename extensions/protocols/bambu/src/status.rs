@@ -139,20 +139,26 @@ impl Status {
         if let Some(bed) = degrees("bed_temper") {
             self.bed = Some(bed);
         }
-        let units = print
-            .get("ams")
-            .and_then(|ams| ams.get("ams"))
-            .and_then(Value::as_array);
+        let ams = print.get("ams");
+        let units = ams.and_then(|ams| ams.get("ams")).and_then(Value::as_array);
+        // Which slots hold a spool, when the printer says: hex, one bit per slot of a four-slot
+        // unit, bit `unit * 4 + slot`.
+        let holding = ams
+            .and_then(|ams| ams.get("tray_exist_bits"))
+            .and_then(Value::as_str)
+            .filter(|bits| bits.len() <= 16)
+            .and_then(|bits| u64::from_str_radix(bits, 16).ok());
         for unit in units.into_iter().flatten().take(MOST_UNITS) {
-            self.merge_unit(unit);
+            self.merge_unit(unit, holding);
         }
         true
     }
 
-    fn merge_unit(&mut self, unit: &Value) {
+    fn merge_unit(&mut self, unit: &Value, holding: Option<u64>) {
         let Some(id) = unit.get("id").and_then(small) else {
             return;
         };
+        let unit_id = id;
         if !self.units.contains_key(&id) && self.units.len() >= MOST_UNITS {
             return;
         }
@@ -166,8 +172,13 @@ impl Status {
                 continue;
             };
             let slot = slots.entry(id).or_default();
-            // A slot with nothing in it is reported as its id alone.
+            // A slot with nothing in it is reported as its id alone, as the public client for
+            // these printers reads it too. But when the same report says the slot holds a
+            // spool, the id alone is no news, and what was known stays.
             if tray.len() == 1 {
+                if holds(holding, unit_id, id) == Some(true) {
+                    continue;
+                }
                 *slot = Slot {
                     empty: true,
                     ..Slot::default()
@@ -189,6 +200,13 @@ impl Status {
             }
         }
     }
+}
+
+/// Whether `tray_exist_bits` says this slot holds a spool. Only four-slot units below the
+/// single-slot ids (128 on) are in it, and only as far as 64 bits reach.
+fn holds(holding: Option<u64>, unit: u8, slot: u8) -> Option<bool> {
+    let bit = u32::from(unit) * 4 + u32::from(slot);
+    (unit < 128 && slot < 4 && bit < 64).then(|| holding.map(|bits| bits >> bit & 1 == 1))?
 }
 
 /// A number, however the printer wrote it: `4`, `22.7`, `"4"`, `"22.7"`.
@@ -303,6 +321,25 @@ mod tests {
             ..Slot::default()
         };
         assert_eq!(status.units[&0][&1], emptied);
+    }
+
+    #[test]
+    fn a_slot_said_to_hold_a_spool_is_not_emptied_by_its_id_alone() {
+        let mut status = full();
+        let before = status.clone();
+        // Slots 0 and 1 hold a spool (bits 0 and 1); slot 2 doesn't.
+        assert!(status.merge(&report(json!({
+            "ams": { "tray_exist_bits": "3", "ams": [{ "id": "0", "tray": [
+                { "id": "0" }, { "id": "1" }, { "id": "2" },
+            ]}]}
+        }))));
+        assert_eq!(status, before);
+        // Without the bit, the id alone still empties the slot.
+        assert!(status.merge(&report(json!({
+            "ams": { "tray_exist_bits": "1", "ams": [{ "id": "0", "tray": [{ "id": "1" }] }] }
+        }))));
+        assert!(status.units[&0][&1].empty);
+        assert_eq!(status.units[&0][&0], before.units[&0][&0]);
     }
 
     #[test]

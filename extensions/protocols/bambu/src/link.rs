@@ -218,7 +218,7 @@ pub fn connect(
         expect,
         ..Trust::default()
     }));
-    let client_id = format!("irori-{}", std::process::id());
+    let client_id = client_id();
     let mut options = MqttOptions::new(client_id, settings.host.clone(), settings.port);
     options.set_keep_alive(Duration::from_secs(30));
     options.set_max_packet_size(MOST_MESSAGE, 4096);
@@ -283,6 +283,23 @@ pub fn connect(
         }
     });
     Ok((rx, handle))
+}
+
+/// A client id of its own for this run. The printer drops a connection when another signs in
+/// with the same id, so a process id, which two homes can share, isn't enough. 22 characters:
+/// MQTT 3.1.1 only promises 23.
+pub(crate) fn client_id() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        // Not expected; the time still tells two homes apart far better than a process id.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        bytes = (nanos as u64 ^ u64::from(std::process::id())).to_le_bytes();
+    }
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("irori-{hex}")
 }
 
 fn why(error: &ConnectionError, trust: &Mutex<Trust>) -> Down {

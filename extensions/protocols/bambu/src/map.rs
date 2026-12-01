@@ -115,11 +115,14 @@ fn text(options: Vec<String>) -> SensorCapabilities {
     }
 }
 
-/// Units count from 1 for people. The single-slot units' ids start at 128.
+/// Units and slots count from 1 for people. The single-slot units' ids start at 128: their one
+/// slot needs no number, but any other slot one of them reports gets one, so no two names match.
 fn slot_name(unit: u8, slot: u8) -> String {
-    match unit {
-        128.. => format!("Filament unit HT {}", unit - 127),
-        _ => format!("Filament unit {} slot {}", unit + 1, u16::from(slot) + 1),
+    let slot_number = u16::from(slot) + 1;
+    match (unit, slot) {
+        (128.., 0) => format!("Filament unit HT {}", unit - 127),
+        (128.., _) => format!("Filament unit HT {} slot {slot_number}", unit - 127),
+        _ => format!("Filament unit {} slot {slot_number}", unit + 1),
     }
 }
 
@@ -248,6 +251,9 @@ mod tests {
             names[9].as_ref().map(Name::as_str),
             Some("Filament unit HT 1")
         );
+        // A single-slot unit reporting a second slot names it apart from the first.
+        assert_eq!(slot_name(128, 1), "Filament unit HT 1 slot 2");
+        assert_eq!(slot_name(129, 0), "Filament unit HT 2");
         for (entity, (unique_id, state, attributes)) in described.entities.iter().zip(readings) {
             entity.validate().expect("a valid entity");
             assert_eq!(entity.unique_id, unique_id);
