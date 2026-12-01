@@ -210,6 +210,7 @@ impl Home {
         };
 
         let mut devices: BTreeMap<DeviceId, (String, KeptDevice)> = BTreeMap::new();
+        let mut held: BTreeSet<DeviceId> = BTreeSet::new();
         let mut entities: Vec<(String, EntityId, KeptEntity)> = Vec::new();
         for (key, value) in kept {
             if let Some(id) = key.strip_prefix(DEVICE_PREFIX) {
@@ -284,9 +285,12 @@ impl Home {
                 {
                     device.description.via_device_unique_id = None;
                 }
-                // Out of the home now, by what a person has said since.
+                // Out of the home, by what the settings say now. Kept all the same: a
+                // `devices.toml` that doesn't read at a start has no last good contents, and
+                // makes every device look like one waiting to be added. Nobody hearing of it
+                // for long enough drops it, as for anything else.
                 if self.is_held(&device.protocol, &id) {
-                    restored.dropped.push(key);
+                    held.insert(id);
                     continue;
                 }
                 match self.describe_device(&device.protocol, device.description) {
@@ -313,7 +317,14 @@ impl Home {
                         .contains_key(&device_id_for(&entity.protocol, device))
                 });
             if !belongs {
-                restored.dropped.push(key);
+                let waits = entity
+                    .description
+                    .device_unique_id
+                    .as_ref()
+                    .is_some_and(|device| held.contains(&device_id_for(&entity.protocol, device)));
+                if !waits {
+                    restored.dropped.push(key);
+                }
                 continue;
             }
             let kind = entity.description.kind();
@@ -677,18 +688,27 @@ mod tests {
     }
 
     #[test]
-    fn a_device_that_now_waits_to_be_added_is_not_put_back() {
+    fn a_device_that_now_waits_to_be_added_is_not_put_back_but_is_still_kept() {
         let mut kept = Kept::default();
         plug_home(&mut kept);
+        // What a start with a `devices.toml` that doesn't read looks like.
         let settings = Settings {
             ask_before_adding: true,
             ..Settings::default()
         };
 
         let (home, _) = kept.restart_with(100, None, &BTreeSet::new(), settings);
-
         assert_eq!(home.devices().count(), 0);
-        assert!(kept.0.is_empty());
+        assert_eq!(
+            kept.0.len(),
+            2,
+            "kept for a start that reads the file again"
+        );
+
+        // The file reads again at the next start: the device is back.
+        let (home, _) = kept.restart(200, None);
+        assert_eq!(home.devices().count(), 1);
+        assert_eq!(home.entities().count(), 1);
     }
 
     #[test]

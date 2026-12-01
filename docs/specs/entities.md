@@ -297,7 +297,8 @@ Something that happens rather than a value that lasts (`event`, `button`) comes 
 
 What leaves the home leaves this too: a protocol removing a device or an entity, a person
 removing a device, an extension being uninstalled. A device that now waits to be added (§3.2 of
-[config.md](config.md)) isn't put back. And what a protocol stops mentioning without removing
+[config.md](config.md)) isn't put back, but stays kept: a `devices.toml` that doesn't read at a
+start makes every device look like that, and the next start that reads it puts them back. And what a protocol stops mentioning without removing
 doesn't stay for ever: a device or entity its protocol hasn't described or reported on for
 **30 days** isn't put back at the next start, and what was kept of it is dropped. Only that: its
 names and room stay in the config dir, and its history ages out as any other. An extension that
