@@ -18,7 +18,7 @@ mod talk;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -54,6 +54,10 @@ pub const SERVICE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often an install that was sent is looked in on ([`installs`]).
 const INSTALL_CHECKED_EVERY: Duration = Duration::from_secs(15);
+
+/// How long what the home keeps of itself waits before it's written, so a burst of changes
+/// (an extension describing every device as it starts) is one write, not one per change.
+const KEEP_AFTER: Duration = Duration::from_secs(2);
 
 /// Where the skipped versions of updates are kept, among the system extension's stored values.
 const SKIPPED_UPDATES: &str = "skipped_updates";
@@ -426,6 +430,8 @@ struct Shared {
     /// Held while what the home keeps of itself is taken and written, so two writers can't
     /// land in the other order and leave the older one kept (`home::known`).
     keeping: Mutex<()>,
+    /// A write of what the home keeps is waiting to happen (`KEEP_AFTER`).
+    keep_due: AtomicBool,
     /// The last lines each extension wrote to its own stderr, newest last. An extension that
     /// fails says why in its own words and nowhere else; keeping the tail is what lets the card
     /// show a real reason instead of an exit status, and what the log window reads.
@@ -519,6 +525,7 @@ impl Core {
             disabled: watch::Sender::new(BTreeSet::new()),
             storage: RwLock::new(Arc::new(irori_protocol::MemoryStorage::default())),
             keeping: Mutex::default(),
+            keep_due: AtomicBool::new(false),
             logs: RwLock::new(BTreeMap::new()),
             registry_revision: AtomicU64::new(0),
             reaches: Mutex::default(),
@@ -801,7 +808,31 @@ impl Core {
     }
 
     /// Writes what changed in the home since it was last kept (`home::known`).
+    /// Writes what changed in what the home keeps of itself, soon: a moment later, together
+    /// with whatever else changes meanwhile, off the async runtime. With no runtime (a test),
+    /// at once.
     fn keep_known(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.flush_known();
+            return;
+        };
+        if self.0.keep_due.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let core = self.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(KEEP_AFTER).await;
+            core.0.keep_due.store(false, Ordering::SeqCst);
+            let writing = tokio::task::spawn_blocking(move || core.flush_known());
+            if let Err(error) = writing.await {
+                tracing::warn!(%error, "couldn't keep the home's devices for the next start");
+            }
+        });
+    }
+
+    /// Writes what changed in what the home keeps of itself now, in one batch. Called as Irori
+    /// stops, so the last few changes aren't left waiting (`home::known`).
+    pub fn flush_known(&self) {
         let _keeping = self
             .0
             .keeping

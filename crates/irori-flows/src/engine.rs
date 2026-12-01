@@ -802,6 +802,23 @@ impl Engine {
         if happening && old.is_none_or(|old| old.last_changed == new.last_changed) {
             return;
         }
+        // Back from unavailable with the value it had (a device reconnecting, or every entity
+        // after Irori restarts, which brings them back unavailable with their last value): a
+        // hold is about the value lasting, so it starts counting again, as it would from not
+        // knowing. A trigger without a hold still doesn't fire: nothing changed.
+        let back = !happening
+            && hold.is_some()
+            && old.is_some_and(|old| old.availability == Availability::Unavailable)
+            && old_value == new_value
+            && !self
+                .flows
+                .get(flow)
+                .is_some_and(|loaded| loaded.holds.contains_key(node));
+        let (old, old_value) = if back {
+            (None, serde_json::Value::Null)
+        } else {
+            (old, old_value)
+        };
         if !happening && old.is_some() && old_value == new_value {
             if was_available && to.as_ref().is_some_and(|to| any_matches(to, &new_value)) {
                 self.near_miss(
@@ -822,6 +839,8 @@ impl Engine {
         }
         let note = if happening {
             format!("{entity}: {}", words(&new_value))
+        } else if back {
+            format!("{watched} came back {}", words(&new_value))
         } else {
             format!(
                 "{watched} went {} → {}",

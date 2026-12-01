@@ -286,6 +286,8 @@ trigger for it, and the flow editor offers it under Irori.
 Every device and entity in the home is kept in `irori.db` as its protocol last described it,
 with the entity's id: among the stored values of Irori's own extension (`extension_kv`, keys
 `home.device/<device id>` and `home.entity/<entity id>`), so this needs no change to the database.
+Changes are written a couple of seconds after they happen, all that changed meanwhile in one
+transaction, and once more as Irori stops.
 
 When Irori starts, after reading the config dir and before any extension runs, all of it is put
 back: the same devices and entity ids, each entity `unavailable` with the value it last had in
@@ -293,7 +295,9 @@ the recorder (§5.2). Flows that name it are armed, pages list it, the API serve
 call to it fails as it does for any stopped protocol. When its extension describes it again it
 is `available` with that value, as after an extension restarts, and its next report updates it.
 Something that happens rather than a value that lasts (`event`, `button`) comes back with
-`state: null`, so a flow doesn't see its last press as a new one.
+`state: null`, so a flow doesn't see its last press as a new one. Coming back with the same
+value isn't a change, so a trigger doesn't fire on it, but one with a `for` starts counting again
+([flows.md](flows.md) §3).
 
 What leaves the home leaves this too: a protocol removing a device or an entity, a person
 removing a device, an extension being uninstalled. A device that now waits to be added (§3.2 of

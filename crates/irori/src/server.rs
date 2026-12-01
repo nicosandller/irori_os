@@ -4231,6 +4231,7 @@ mod tests {
         })
         .await?;
         host.shutdown().await;
+        core.flush_known();
         let before = core.state(&lamp).expect("the lamp");
         until("its last value is in the history", || {
             irori_core::HistorySource::last(&history, &lamp)

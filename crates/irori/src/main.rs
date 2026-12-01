@@ -342,7 +342,7 @@ fn serve(config: PathBuf, flags: Flags) -> anyhow::Result<()> {
             // and one guessing can't make another wait.
             let app = server::router(server::AppState::new(
                 db,
-                core,
+                core.clone(),
                 settings,
                 host.clone(),
                 history,
@@ -367,6 +367,8 @@ fn serve(config: PathBuf, flags: Flags) -> anyhow::Result<()> {
             .context("server error");
             // Give every extension its chance to stop cleanly, even if the server failed.
             host.shutdown().await;
+            // What the home keeps of itself waits a moment to be written; write it now.
+            core.flush_known();
             if restarting.load(Ordering::SeqCst) {
                 // Never returns: the current image is replaced by a fresh `irori serve`. Only a
                 // failed exec comes back here. `exec` does not drop `cli_url`, so the file stays
