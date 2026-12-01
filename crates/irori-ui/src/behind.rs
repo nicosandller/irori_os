@@ -70,8 +70,8 @@ pub fn hole_lines(holes: &Holes) -> Vec<String> {
         .iter()
         .map(|gap| {
             format!(
-                "Irori fell behind {} and lost {} {} on the way to history, so changes from \
-                 then may be missing here.",
+                "Irori fell behind {} and lost up to {} {} on the way to history, so changes \
+                 from then may be missing here.",
                 when(gap.from, gap.to),
                 grouped(gap.count),
                 if gap.count == 1 { "change" } else { "changes" },
@@ -106,7 +106,8 @@ pub fn episode_line(episode: &FellBehind) -> String {
     let when = when_by(episode.from, episode.to, local_minute);
     match episode.lost.as_str() {
         "history" => format!(
-            "{when}: {count} {} didn't reach history. Charts of that time may be missing them.",
+            "{when}: up to {count} {} didn't reach history. Charts of that time may be \
+             missing them.",
             if episode.count == 1 {
                 "change"
             } else {
@@ -194,7 +195,7 @@ mod tests {
         let lines = hole_lines(&holes);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("between 14:02 and 14:05"), "{}", lines[0]);
-        assert!(lines[0].contains("1,976 changes"), "{}", lines[0]);
+        assert!(lines[0].contains("up to 1,976 changes"), "{}", lines[0]);
         assert!(lines[1].contains("newest 2,000"));
     }
 
@@ -207,7 +208,7 @@ mod tests {
             count: 410,
         };
         assert!(episode_line(&episode("automations")).contains("may not have run"));
-        assert!(episode_line(&episode("history")).starts_with("at 14:02: 410 changes"));
+        assert!(episode_line(&episode("history")).starts_with("at 14:02: up to 410 changes"));
         assert!(episode_line(&episode("reports")).contains("dropped"));
         assert!(episode_line(&episode("something_new")).contains("something_new"));
     }

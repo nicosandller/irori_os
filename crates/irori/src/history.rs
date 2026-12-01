@@ -37,7 +37,13 @@ struct Holes {
     /// Events this listener never got. Which entities they were of isn't known, so the hole is
     /// in every entity's history.
     everywhere: Spells,
+    /// When `by_entity` was last cleared of holes too old to show. A full table is looked over
+    /// at most once an hour, so a flood that fills it isn't made slower by every drop.
+    pruned: Option<Timestamp>,
 }
+
+/// How often a full table of holes may be looked over for old ones.
+const PRUNE_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
 /// The diary the page and the engines read.
 #[derive(Clone, Debug)]
@@ -116,11 +122,19 @@ impl History {
             return;
         }
         if holes.by_entity.len() >= HOLED_ENTITIES {
-            // Make room by letting go of holes the page no longer shows.
-            let since = day_ago();
-            holes
-                .by_entity
-                .retain(|_, spells| spells.since(since).next().is_some());
+            // Make room by letting go of holes the page no longer shows, at most once an hour:
+            // a table full of today's holes stays full, and looking again with every drop
+            // would cost the most when Irori is already behind.
+            let due = holes
+                .pruned
+                .is_none_or(|last| at.as_jiff().duration_since(last.as_jiff()) >= PRUNE_EVERY);
+            if due {
+                holes.pruned = Some(at);
+                let since = day_ago();
+                holes
+                    .by_entity
+                    .retain(|_, spells| spells.since(since).next().is_some());
+            }
             if holes.by_entity.len() >= HOLED_ENTITIES {
                 return;
             }
@@ -622,6 +636,36 @@ mod tests {
             history.holes(&plug()).iter().map(|h| h.count).sum::<u64>(),
             5
         );
+    }
+
+    /// A table full of holes too old to show makes room for a new one; a table full of today's
+    /// keeps them and lets the new one go to the notice alone.
+    #[test]
+    fn a_full_table_of_holes_lets_old_ones_go() {
+        let history = History::temporary();
+        let two_days_ago = Timestamp::from_jiff(
+            jiff::Timestamp::now()
+                .checked_sub(48.hours())
+                .expect("a representable time"),
+        );
+        for n in 0..HOLED_ENTITIES {
+            let id: EntityId = format!("sensor.old_{n}")
+                .parse()
+                .expect("a valid entity id");
+            history.holed(id, two_days_ago);
+        }
+        history.holed(plug(), now());
+        assert_eq!(history.holes(&plug()).len(), 1, "the old ones made room");
+
+        let today = History::temporary();
+        for n in 0..HOLED_ENTITIES {
+            let id: EntityId = format!("sensor.new_{n}")
+                .parse()
+                .expect("a valid entity id");
+            today.holed(id, now());
+        }
+        today.holed(plug(), now());
+        assert!(today.holes(&plug()).is_empty(), "nothing old to let go");
     }
 
     /// A home that kept up has no holes, and nothing is told.
