@@ -482,6 +482,10 @@ struct HistoryView {
     /// doesn't start at the start of the day. Absent when nothing was left out.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
+    /// Where the day has holes because Irori fell behind: changes that happened then may be
+    /// missing (issue #97). Kept since this start. Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gaps: Vec<irori_core::behind::Spell>,
 }
 
 /// How many calls one answer looks up the sender of.
@@ -529,6 +533,7 @@ async fn entity_history(
         })
         .collect();
     Json(HistoryView {
+        gaps: state.0.history.holes(&entity_id),
         entity: entity_id.clone(),
         states,
         by,
@@ -3147,6 +3152,11 @@ struct Health<'a> {
     features: &'a [&'static str],
     sqlite: SqliteHealth<'a>,
     history: HistoryHealth,
+    /// What was lost in the last day because Irori fell behind, oldest first: what, between
+    /// when and when, and how much. Counts and times only, never which entities (this answer
+    /// is open). Absent when nothing was (issue #97).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fell_behind: Vec<irori_core::behind::Episode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3154,6 +3164,9 @@ struct HistoryHealth {
     /// State changes left out of history since this start because the recorder fell behind.
     /// They are missing for good: a chart or a replay over that time is incomplete (issue #97).
     dropped_changes: u64,
+    /// The home's events that never reached the recorder since this start, because the
+    /// listener that feeds it fell behind. Missing for good too.
+    missed_events: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -3184,7 +3197,9 @@ async fn health(State(state): State<AppState>) -> Response {
         },
         history: HistoryHealth {
             dropped_changes: inner.history.dropped(),
+            missed_events: inner.history.missed_events(),
         },
+        fell_behind: inner.core.fell_behind_since(crate::history::day_ago()),
     })
     .into_response()
 }
@@ -4446,6 +4461,60 @@ mod tests {
             .send(Request::get("/api/history/sensor.never_heard_of").body(Body::empty())?)
             .await?;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        host.shutdown().await;
+        Ok(())
+    }
+
+    /// What Irori lost by falling behind is in the answers a page draws from: when and how
+    /// much on health, for the home page's notice, and the hole on the entity's history, for its
+    /// chart. A home that kept up has neither field (issue #97).
+    #[tokio::test]
+    async fn what_was_lost_is_on_health_and_on_the_history_it_is_missing_from()
+    -> anyhow::Result<()> {
+        let (core, host) = demo().await?;
+        let server = Server::new(core.clone())?;
+        let entity = core
+            .states()
+            .first()
+            .map(|state| state.entity_id.clone())
+            .ok_or_else(|| anyhow::anyhow!("the demo reported nothing"))?;
+
+        let (_, body) = server
+            .send(Request::get("/api/health").body(Body::empty())?)
+            .await?;
+        let health: serde_json::Value = serde_json::from_slice(&body)?;
+        assert!(health.get("fell_behind").is_none(), "{health}");
+        let (_, body) = server
+            .send(Request::get(format!("/api/history/{entity}")).body(Body::empty())?)
+            .await?;
+        let history: serde_json::Value = serde_json::from_slice(&body)?;
+        assert!(history.get("gaps").is_none(), "{history}");
+
+        let now = core.now();
+        server.history.holed(entity.clone(), now);
+        core.fell_behind(irori_core::behind::Lost::History, 1, now, now);
+        core.fell_behind(irori_core::behind::Lost::Automations, 410, now, now);
+
+        let (_, body) = server
+            .send(Request::get("/api/health").body(Body::empty())?)
+            .await?;
+        let health: serde_json::Value = serde_json::from_slice(&body)?;
+        let lost: Vec<&str> = health["fell_behind"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter_map(|episode| episode["lost"].as_str())
+            .collect();
+        assert_eq!(lost, ["history", "automations"], "{health}");
+        assert_eq!(health["fell_behind"][1]["count"], 410);
+        assert_eq!(health["fell_behind"][1]["from"], serde_json::json!(now));
+        let (_, body) = server
+            .send(Request::get(format!("/api/history/{entity}")).body(Body::empty())?)
+            .await?;
+        let history: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(history["gaps"][0]["count"], 1, "{history}");
+        assert_eq!(history["gaps"][0]["from"], serde_json::json!(now));
 
         host.shutdown().await;
         Ok(())
