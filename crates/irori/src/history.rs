@@ -260,7 +260,14 @@ pub async fn record(core: Core, history: History, mut events: broadcast::Receive
                     history.notice(&entity.id, class);
                 }
             }
-            Ok(Event::EntityRemoved { entity_id }) => history.forget(&entity_id),
+            // Not one its protocol took away on its own, whose history is kept, nor one that is
+            // back in the home already (a broker clearing a config and publishing it again).
+            Ok(Event::EntityRemoved { entity_id })
+                if !core.keeps_history(&entity_id) && core.entity(&entity_id).is_none() =>
+            {
+                history.forget(&entity_id);
+            }
+            Ok(Event::EntityRemoved { .. }) => {}
             // A button has no state to keep, so each press is kept as a row of its own: when,
             // and who asked (its context). Pages draw its day from these.
             Ok(Event::ServiceCalled {

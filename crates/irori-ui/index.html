@@ -1714,6 +1714,16 @@
         color: var(--card); }
     .inline-form .add.solid:hover { background: #ab4717; border-color: #ab4717; color: var(--card); }
     details.ignored summary { cursor: pointer; font-weight: 500; }
+    /* Devices their extension said were gone, kept until they come back (config.md §3.2). */
+    .gone { margin-top: 1.5rem; }
+    .gone h4 { margin: 0 0 .3rem; font-size: .7rem; font-family: var(--mono); font-weight: 400;
+               letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+    .gone > p { margin: 0 0 .6rem; }
+    .gone-list { display: grid; gap: .4rem; margin: 0; padding: 0; list-style: none; }
+    .gone-list li { display: flex; align-items: center; justify-content: space-between;
+                    gap: .7rem; padding: .6rem .75rem; background: var(--card);
+                    border: 1px dashed var(--line); border-radius: .5rem; }
+    .gone-list li > div { min-width: 0; }
 
     .empty { color: var(--muted); }
     .muted { color: var(--muted); }

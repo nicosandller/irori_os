@@ -43,6 +43,22 @@ pub struct Home {
     /// Updates waiting their turn to install, behind another on the same protocol.
     #[serde(default)]
     pub installs: Vec<QueuedInstall>,
+    /// Devices their own extension said were gone, kept until they come back.
+    #[serde(default)]
+    pub gone: Vec<GoneDevice>,
+}
+
+/// A device its extension said was gone, kept with its names, room and history.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GoneDevice {
+    pub id: DeviceId,
+    pub name: Name,
+    pub protocol: String,
+    /// When, in RFC 3339.
+    pub removed: String,
+    /// When it's forgotten unless it comes back, in RFC 3339.
+    pub expires: String,
+    pub entities: usize,
 }
 
 /// An update that was asked to install and is waiting for another to finish.

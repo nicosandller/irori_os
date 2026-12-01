@@ -100,6 +100,12 @@ A service call made with a token is recorded as `origin.type = "api"` and that t
 areas, floors, held devices, the floorplan when one has been drawn, and `installs`: the updates
 waiting their turn to install, each with its `entity_id` and how many are `ahead` of it.
 
+For the owner it also has `gone`, left out while it's empty: the devices their own extension said
+were gone without anyone removing them, kept with their names, rooms and history
+([config.md](config.md) §3.2). Each is `{ "id", "name", "protocol", "removed", "expires",
+"entities" }`: when it went, when it is forgotten unless it comes back first, and how many
+entities it had. `DELETE /api/devices/<id>` on one of them forgets it for good now.
+
 `POST /api/devices/add` is `{ "protocol": "<extension id>" }`, for an owner: it adds every device
 that extension has found and is holding (the `held` list; "Add all"), or, with
 `"devices": ["<device id>", …]`, only those of them ("Add selected"; an id that isn't among that

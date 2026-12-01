@@ -358,12 +358,22 @@ impl Drop for Delivery<'_> {
     }
 }
 
-/// A device its protocol removed for good, and the entities it had, by protocol and unique id.
+/// A device its protocol removed, and the entities it had, by protocol and unique id.
 #[derive(Debug, Clone)]
 pub struct Retired {
     pub device: DeviceId,
     pub entities: Vec<(ProtocolId, UniqueId)>,
+    /// Set when the protocol took it away on its own, without a person asking, and it was in
+    /// the home: what to write down so it's kept rather than forgotten (`gone.toml`,
+    /// `docs/specs/config.md` §3.2). `None` when a person unpaired it, or it was only found:
+    /// then it's forgotten as a device a person removed is.
+    pub gone: Option<irori_types::GoneDevice>,
 }
+
+/// How long after a person asks to unpair a device its protocol's removal of it is taken as
+/// that person's: the unpair's own wait, the server's watch for a late answer, and room to
+/// spare.
+const UNPAIR_ASKED_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// What each list of rooms holds, with the revision of the home it was worked out at.
 type ReachCache = BTreeMap<Vec<AreaId>, (u64, Arc<Rooms>)>;
@@ -379,8 +389,11 @@ struct Shared {
     // Never held across an `.await`: every change is a short synchronous step.
     home: RwLock<Home>,
     events: broadcast::Sender<Event>,
-    /// Devices their own protocol removed for good, with the entities they had.
+    /// Devices their own protocol removed, with the entities they had.
     retired: broadcast::Sender<Retired>,
+    /// Devices a person asked to unpair, until when a removal of each by its protocol is
+    /// theirs: forgotten for good, rather than kept as gone.
+    unpairing: Mutex<HashMap<DeviceId, std::time::Instant>>,
     links: RwLock<HashMap<ProtocolId, mpsc::Sender<IncomingCall>>>,
     /// Keyed by extension id rather than protocol id: an action is triggered on the extension
     /// itself, not resolved through an entity the way a service call is (D25 makes the two ids
@@ -477,6 +490,10 @@ fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Core {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         let version = Version::try_from(irori_types::VERSION)
@@ -492,6 +509,7 @@ impl Core {
             home: RwLock::default(),
             events: broadcast::channel(EVENT_BUFFER).0,
             retired: broadcast::channel(EVENT_BUFFER).0,
+            unpairing: Mutex::default(),
             links: RwLock::default(),
             action_links: RwLock::default(),
             action_windows: RwLock::default(),
@@ -1309,7 +1327,51 @@ impl Core {
         let extension = ExtensionId::try_from(protocol.as_str())
             .map_err(|e| CallActionError::Failed(e.to_string()))?;
         let asked = irori_protocol::host::incoming_unpair(unique_id, force);
-        self.ask(&extension, asked, UNPAIR_TIMEOUT).await
+        // Marked before asking: the protocol removes the device before it answers. Kept after
+        // a timeout, because the network can still let it go late, and that's this person's
+        // removal too.
+        lock(&self.0.unpairing).insert(id.clone(), std::time::Instant::now() + UNPAIR_ASKED_FOR);
+        let answer = self.ask(&extension, asked, UNPAIR_TIMEOUT).await;
+        if matches!(
+            answer,
+            Err(CallActionError::Failed(_) | CallActionError::NotRunning(_))
+        ) {
+            lock(&self.0.unpairing).remove(id);
+        }
+        answer
+    }
+
+    /// Whether a person asked for this device to be unpaired lately, so its protocol removing
+    /// it is theirs.
+    fn unpair_asked(&self, id: &DeviceId) -> bool {
+        let now = std::time::Instant::now();
+        let mut unpairing = lock(&self.0.unpairing);
+        unpairing.retain(|_, until| *until > now);
+        unpairing.contains_key(id)
+    }
+
+    /// Whether an entity's history stays although it has left the home: its protocol took it
+    /// away without a person asking (`docs/specs/config.md` §3.2).
+    pub fn keeps_history(&self, entity: &EntityId) -> bool {
+        read(&self.0.home).keeps_history(entity)
+    }
+
+    /// Forgets an entity's history for good: a device kept as gone has been forgotten.
+    pub fn forget_history(&self, entity: &EntityId) {
+        let history = read(&self.0.history).clone();
+        if let Some(history) = history {
+            history.forget(entity);
+        }
+    }
+
+    /// Lets go of the ids kept for entities that have been forgotten for good.
+    pub fn release_kept(&self, entities: &[EntityId]) {
+        write(&self.0.home).release_kept(entities);
+    }
+
+    /// Devices kept as gone, by id, as `gone.toml` says.
+    pub fn gone_devices(&self) -> BTreeMap<DeviceId, irori_types::GoneDevice> {
+        read(&self.0.home).settings().gone.clone()
     }
 
     /// A picture of what a camera sees now, or the one an image keeps, from its protocol
@@ -1534,7 +1596,9 @@ impl Core {
             }
             // History is told directly: a listener that falls behind the bus would miss the
             // event, and the entity's rows would outlive it.
-            if let Event::EntityRemoved { entity_id } = &event {
+            if let Event::EntityRemoved { entity_id } = &event
+                && !self.keeps_history(entity_id)
+            {
                 let history = read(&self.0.history).clone();
                 if let Some(history) = history {
                     history.forget(entity_id);
@@ -1575,15 +1639,36 @@ impl Core {
             Op::RemoveDevice(unique_id, reply) => {
                 let device = home::device_id_for(protocol, &unique_id);
                 let entities = self.device_entity_keys(&device).unwrap_or_default();
-                let removed = self.change(|home, _| home.remove_device(protocol, &unique_id));
-                if removed.is_ok() {
+                let removed = if self.unpair_asked(&device) {
+                    // A person asked: it goes for good, history and all.
+                    self.change(|home, _| home.remove_device(protocol, &unique_id))
+                        .map(|()| None)
+                } else {
+                    // Its protocol said so on its own: a network letting it go, a broker's
+                    // discovery cleared by another tool. Nothing a person said about it is lost
+                    // (`docs/specs/config.md` §3.2).
+                    let mut gone = None;
+                    self.change(|home, stamp| {
+                        let (events, kept) =
+                            home.remove_device_keeping(protocol, &unique_id, stamp.now)?;
+                        gone = kept;
+                        Ok(events)
+                    })
+                    .map(|()| gone)
+                };
+                let result = removed.map(|gone| {
                     // No listeners is fine.
-                    let _ = self.0.retired.send(Retired { device, entities });
-                }
-                (removed, reply)
+                    let _ = self.0.retired.send(Retired {
+                        device,
+                        entities,
+                        gone,
+                    });
+                });
+                (result, reply)
             }
+            // An entity its protocol takes away keeps its history and its id until it's back.
             Op::RemoveEntity(unique_id, reply) => (
-                self.change(|home, _| home.remove_entity(protocol, &unique_id)),
+                self.change(|home, _| home.remove_entity_keeping(protocol, &unique_id)),
                 reply,
             ),
             Op::SetAvailability(target, availability, reply) => (
