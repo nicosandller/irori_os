@@ -318,6 +318,13 @@ fn serve(config: PathBuf, flags: Flags) -> anyhow::Result<()> {
                 irori_protocol::builtin::<system_device::IroriDevice>()
                     .map_err(anyhow::Error::msg)?,
             ];
+            // The home as it was when Irori last ran, before any extension can describe it
+            // again: a device whose extension is slow to start, or that is offline, is listed
+            // and named in flows straight away, unavailable with its last value (issue #92).
+            // After the settings, so a device a person removed meanwhile stays out.
+            core.restore_home(builtins.iter().filter_map(|builtin| {
+                irori_types::ProtocolId::try_from(builtin.manifest.extension.id.as_str()).ok()
+            }));
             let host = ExtensionHost::start_with_packages(
                 &core,
                 builtins,

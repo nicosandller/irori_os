@@ -220,6 +220,11 @@ enum Job {
         since: Timestamp,
         reply: std::sync::mpsc::Sender<Vec<SummaryPoint>>,
     },
+    /// The newest row kept for this entity, however old.
+    Last {
+        entity_id: EntityId,
+        reply: std::sync::mpsc::Sender<Option<EntityState>>,
+    },
     /// Replace how long history is kept, summarize what a shorter window would otherwise
     /// delete, then delete.
     Configure {
@@ -314,6 +319,9 @@ fn abandon(job: Job) {
         }
         Job::Summaries { reply, .. } => {
             let _ = reply.send(Vec::new());
+        }
+        Job::Last { reply, .. } => {
+            let _ = reply.send(None);
         }
         Job::Check(reply) => {
             let _ = reply.send(false);
@@ -543,6 +551,20 @@ impl Recorder {
         }) {
             tracing::warn!("the recorder has stopped; history could not be read");
             return Changes::default();
+        }
+        reply_rx.recv().unwrap_or_default()
+    }
+
+    /// The newest change kept for `entity_id`, however long ago: what it last was. `None` when
+    /// nothing is kept, or the history can't be read.
+    pub fn last(&self, entity_id: &EntityId) -> Option<EntityState> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if !self.enqueue_waiting(Job::Last {
+            entity_id: entity_id.clone(),
+            reply: reply_tx,
+        }) {
+            tracing::warn!("the recorder has stopped; history could not be read");
+            return None;
         }
         reply_rx.recv().unwrap_or_default()
     }
@@ -813,6 +835,17 @@ fn apply(
                 }
             };
             let _ = reply.send(rows);
+        }
+        Job::Last { entity_id, reply } => {
+            write_batch(connection, batch, last_write_ok);
+            let row = match read_last(connection, &entity_id) {
+                Ok(row) => row,
+                Err(error) => {
+                    tracing::warn!(%error, "history could not be read");
+                    None
+                }
+            };
+            let _ = reply.send(row);
         }
         Job::Summaries {
             entity_id,
@@ -1091,6 +1124,28 @@ fn read(
     }
     states.reverse();
     Ok(Changes { states, truncated })
+}
+
+fn read_last(connection: &Connection, entity_id: &EntityId) -> Result<Option<EntityState>, String> {
+    use rusqlite::OptionalExtension as _;
+    let text: Option<String> = connection
+        .query_row(
+            "SELECT state FROM state_history WHERE entity_id = ?1
+             ORDER BY updated_ns DESC, id DESC LIMIT 1",
+            [entity_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(
+        text.and_then(|text| match serde_json::from_str::<EntityState>(&text) {
+            Ok(state) => Some(state),
+            Err(error) => {
+                tracing::warn!(%error, "skipped a history row that does not parse");
+                None
+            }
+        }),
+    )
 }
 
 fn prune(connection: &Connection, retention: &Retention) -> Result<(), String> {

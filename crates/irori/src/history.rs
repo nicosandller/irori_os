@@ -145,6 +145,14 @@ impl irori_core::HistorySource for History {
     fn forget(&self, entity_id: &EntityId) {
         self.recorder.forget(entity_id);
     }
+
+    /// A button's press row isn't a state it was in: a button has none to come back to.
+    fn last(&self, entity_id: &EntityId) -> Option<EntityState> {
+        let recorder = self.recorder.clone();
+        let entity_id = entity_id.clone();
+        off_the_runtime(move || recorder.last(&entity_id))
+            .filter(|state| !state.attributes.keys().any(|key| key.as_str() == PRESSED))
+    }
 }
 
 /// A history read waits on the writer thread. On the multi-thread runtime that wait must not
