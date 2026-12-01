@@ -155,7 +155,12 @@ impl History {
             .copied()
             .collect();
         found.sort_by_key(|spell| spell.from);
-        found
+        // This entity's own and every entity's holes, close together, are one on its chart.
+        let mut merged = Spells::default();
+        for spell in found {
+            merged.note(spell.from, spell.to, spell.count, usize::MAX);
+        }
+        merged.since(since).copied().collect()
     }
 
     /// How many of the home's events never reached the recorder since this start, because the
@@ -583,8 +588,8 @@ mod tests {
         assert_eq!(holes[0].count, 1976);
         let told = core.fell_behind_since(at("1970-01-01T00:00:00Z"));
         assert!(
-            told.iter().any(|episode| episode.lost == Lost::History
-                && episode.spell.count >= 1976),
+            told.iter()
+                .any(|episode| episode.lost == Lost::History && episode.spell.count >= 1976),
             "{told:?}"
         );
     }
@@ -599,12 +604,24 @@ mod tests {
         history.holed(plug(), later(when, 2_000));
         let holes = history.holes(&plug());
         assert_eq!(holes.len(), 1, "{holes:?}");
-        assert_eq!((holes[0].from, holes[0].to, holes[0].count), (when, later(when, 2_000), 2));
+        assert_eq!(
+            (holes[0].from, holes[0].to, holes[0].count),
+            (when, later(when, 2_000), 2)
+        );
         let other: EntityId = "switch.other".parse().expect("a valid entity id");
         assert!(history.holes(&other).is_empty());
-        // An entity that leaves the home takes its holes with it.
+        // A hole in everyone's history at the same moment is the same hole on this chart.
+        history.missed(later(when, 3_000), later(when, 3_000), 5);
+        let holes = history.holes(&plug());
+        assert_eq!(holes.len(), 1, "{holes:?}");
+        assert_eq!(holes[0].count, 7);
+        assert_eq!(history.holes(&other).len(), 1);
+        // An entity that leaves the home takes its own holes with it; everyone's stays.
         history.forget(&plug());
-        assert!(history.holes(&plug()).is_empty());
+        assert_eq!(
+            history.holes(&plug()).iter().map(|h| h.count).sum::<u64>(),
+            5
+        );
     }
 
     /// A home that kept up has no holes, and nothing is told.
@@ -625,6 +642,9 @@ mod tests {
         record(core.clone(), history.clone(), events).await;
         assert!(history.holes(&plug()).is_empty());
         assert_eq!(history.missed_events(), 0);
-        assert!(core.fell_behind_since(at("1970-01-01T00:00:00Z")).is_empty());
+        assert!(
+            core.fell_behind_since(at("1970-01-01T00:00:00Z"))
+                .is_empty()
+        );
     }
 }

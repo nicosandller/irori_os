@@ -4470,8 +4470,8 @@ mod tests {
     /// much on health, for the home page's notice, and the hole on the entity's history, for its
     /// chart. A home that kept up has neither field (issue #97).
     #[tokio::test]
-    async fn what_was_lost_is_on_health_and_on_the_history_it_is_missing_from()
-    -> anyhow::Result<()> {
+    async fn what_was_lost_is_on_health_and_on_the_history_it_is_missing_from() -> anyhow::Result<()>
+    {
         let (core, host) = demo().await?;
         let server = Server::new(core.clone())?;
         let entity = core

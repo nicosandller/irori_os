@@ -164,7 +164,11 @@ mod tests {
         // More than a minute after the last: a new spell.
         spells.note(at(200), at(200), 4, KEPT);
         assert_eq!(spells.since(at(-1)).count(), 2);
-        assert_eq!(spells.since(at(150)).count(), 1, "the older one ended before");
+        assert_eq!(
+            spells.since(at(150)).count(),
+            1,
+            "the older one ended before"
+        );
     }
 
     #[test]

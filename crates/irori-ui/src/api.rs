@@ -321,6 +321,28 @@ pub struct Health {
     pub uptime_ms: u128,
     pub features: Vec<String>,
     pub sqlite: Sqlite,
+    /// What was lost in the last day because Irori fell behind, oldest first. Absent when
+    /// nothing was, and from an older Irori.
+    #[serde(default)]
+    pub fell_behind: Vec<FellBehind>,
+}
+
+/// A spell in which Irori fell behind and lost something (issue #97).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FellBehind {
+    /// `history`, `automations` or `reports`. A word this page doesn't know is still said.
+    pub lost: String,
+    pub from: irori_types::Timestamp,
+    pub to: irori_types::Timestamp,
+    pub count: u64,
+}
+
+/// A stretch of an entity's day when Irori fell behind and changes may be missing.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Gap {
+    pub from: irori_types::Timestamp,
+    pub to: irori_types::Timestamp,
+    pub count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -1283,11 +1305,17 @@ pub async fn stop_action(extension: &ExtensionId, action_id: &str) -> Result<(),
 pub struct EntityHistory {
     pub entity: EntityId,
     pub states: Vec<EntityState>,
+    /// The day had more changes than one answer holds, and the oldest were left out.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Where the day has holes because Irori fell behind. Absent when there are none.
+    #[serde(default)]
+    pub gaps: Vec<Gap>,
 }
 
 /// The last day of an entity's changes, for the page's expandable table. The server keeps that
 /// day in the database, so a restart does not blank it.
-pub async fn entity_history(entity_id: &EntityId) -> Result<Vec<EntityState>, String> {
+pub async fn entity_history(entity_id: &EntityId) -> Result<EntityHistory, String> {
     let response = Request::get(&format!("{HISTORY_URL}/{entity_id}"))
         .send()
         .await
@@ -1303,7 +1331,6 @@ pub async fn entity_history(entity_id: &EntityId) -> Result<Vec<EntityState>, St
     response
         .json::<EntityHistory>()
         .await
-        .map(|history| history.states)
         .map_err(|e| format!("Irori sent something this page can't read: {e}"))
 }
 

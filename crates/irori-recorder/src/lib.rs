@@ -1346,7 +1346,10 @@ mod tests {
         assert_eq!(recorder.dropped(), 0);
         // The queue looks full: the writer isn't woken, so it stays that way for the append.
         lock(&recorder.shared.mailbox.queue).appends = QUEUE;
-        assert!(!recorder.append(sample("switch.plug", true, now())), "says it was dropped");
+        assert!(
+            !recorder.append(sample("switch.plug", true, now())),
+            "says it was dropped"
+        );
         assert_eq!(recorder.dropped(), 1);
         lock(&recorder.shared.mailbox.queue).appends = 0;
         assert!(recorder.append(sample("switch.plug", false, now())));

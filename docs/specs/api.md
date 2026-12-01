@@ -96,6 +96,18 @@ A service call made with a token is recorded as `origin.type = "api"` and that t
 `/api/dev/…` is gone. The same paths live at `/api/…`, with the same methods and bodies.
 `/api/health`, `/api/session`, and `/api/setup` were already there.
 
+`GET /api/health` is open: anyone who can reach the port may ask it. Besides the version, the
+uptime, the boot id and the database's state, it counts what Irori lost by falling behind since
+this start: `history.dropped_changes` (state changes the recorder couldn't save) and
+`history.missed_events` (the home's events that never reached the recorder). `fell_behind`, absent
+when nothing was lost in the last day, lists the spells in which something was, oldest first:
+`{ "lost", "from", "to", "count" }`, with `lost` one of `history` (changes that aren't in
+history), `automations` (events an automation engine wasn't sent, so a flow may not have run) or
+`reports` (state reports an extension sent faster than the core took them in). Losses within a
+minute of each other are one spell, and the newest 20 of each kind are kept, in memory: a restart
+forgets them. Only counts and times are said, never which entities. Settings shows them as a
+notice beside the System row (issue #97).
+
 `GET /api/home` is the picture the page shows: devices, entities, states, extensions,
 areas, floors, held devices, the floorplan when one has been drawn, and `installs`: the updates
 waiting their turn to install, each with its `entity_id` and how many are `ahead` of it.
@@ -187,9 +199,13 @@ without a speaker. Once open:
 
 A token needs `services:call`, as for a command.
 
-`GET /api/history/<entity_id>` is `{ "entity", "states", "by"?, "truncated"? }`: the last day's
-changes, oldest first, at most 2,000. When the day had more, the oldest are left out and
-`truncated` is `true`, so a chart or a replay knows its start is missing. `by` maps the context of a
+`GET /api/history/<entity_id>` is `{ "entity", "states", "by"?, "truncated"?, "gaps"? }`: the
+last day's changes, oldest first, at most 2,000. When the day had more, the oldest are left out and
+`truncated` is `true`, so a chart or a replay knows its start is missing. `gaps` lists where the
+day has holes because Irori fell behind, `{ "from", "to", "count" }` oldest first: a change of this
+entity the recorder couldn't save, or events the recorder's listener never got, which may have
+been anyone's and so are a hole in every entity's day. Absent when there are none; kept since this
+start. The device page hatches them on the chart and says them over the history. `by` maps the context of a
 command (the `parent_id` of a state change that answered it) to who sent it, when the activity
 log has the command: the owner and a person with the whole home are told the name, a person with
 some rooms is told their own and "someone" for the rest (`docs/specs/access.md` §3.1).
