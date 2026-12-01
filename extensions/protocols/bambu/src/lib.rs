@@ -82,6 +82,8 @@ pub(crate) async fn drive(
 ) -> Result<(), ProtocolError> {
     let mut pin = remembered(&ctx, &settings.serial).await;
     // What the owner typed wins over what was remembered: it is how a new certificate is taken.
+    // With neither, the link takes the first certificate the printer accepts the access code
+    // behind, and expects only that one from then on.
     let expect = settings.certificate.clone().or_else(|| pin.clone());
     let (mut events, link) =
         link::connect(&settings, expect, timing).map_err(ProtocolError::new)?;
@@ -97,7 +99,9 @@ pub(crate) async fn drive(
             }
             event = events.recv() => match event {
                 Some(LinkEvent::Connected { certificate }) => {
-                    if pin.as_deref() != Some(certificate.as_str()) {
+                    // The link already expects this certificate for the rest of the run; this
+                    // keeps it for the next one.
+                    if let Some(certificate) = certificate.filter(|shown| pin.as_ref() != Some(shown)) {
                         let value = serde_json::json!({
                             "serial": settings.serial, "fingerprint": certificate
                         });

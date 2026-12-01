@@ -266,6 +266,41 @@ async fn a_different_certificate_gets_no_access_code() {
     world.drive.abort();
 }
 
+/// Trust on first use holds for the rest of the run: once the printer took the access code,
+/// only the certificate it showed then gets it, even when nothing was remembered before.
+#[tokio::test]
+async fn after_a_drop_a_different_certificate_gets_no_access_code() {
+    let fake = Fake::start(SERIAL, CODE).await;
+    // Nothing remembered and nothing typed: the first certificate shown is taken.
+    let world = world(settings(&fake, CODE, None), None).await;
+    until("the status request", || fake.requests() == 1).await;
+    world
+        .until("the certificate kept", |log| !log.stored.is_empty())
+        .await;
+
+    // Something else answers at the printer's address after the connection drops.
+    let other = fake.new_certificate();
+    fake.hang_up();
+    let why = world.health("different certificate").await;
+    assert!(why.contains(&other), "{why}");
+    // Long enough for a few more tries, each refused before the access code goes out.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.seen.lock().expect("seen").codes, [CODE]);
+    let log = world.log.lock().expect("log");
+    assert_eq!(
+        log.stored,
+        [json!({ "serial": SERIAL, "fingerprint": fake.fingerprint })]
+    );
+    assert!(
+        !log.health
+            .iter()
+            .skip(1)
+            .any(|health| *health == Health::Running)
+    );
+    drop(log);
+    world.drive.abort();
+}
+
 #[tokio::test]
 async fn a_wrong_access_code_says_so_without_repeating_it() {
     let fake = Fake::start(SERIAL, CODE).await;

@@ -7,7 +7,9 @@
 //! - with a fingerprint to expect (typed into the settings, or remembered from the last time
 //!   the access code was accepted), only that certificate is taken, and the access code is not
 //!   sent to anything else;
-//! - with none, on the very first connection, the certificate shown is taken as it is.
+//! - with none, on the very first connection, the certificate shown is taken as it is. As soon
+//!   as the printer accepts the access code, that certificate is the one to expect: every
+//!   reconnect in the same run checks against it, and `lib.rs` remembers it for the next run.
 //!
 //! Whether Bambu Lab issued the certificate, and whether it names this printer's serial
 //! number, is not checked.
@@ -93,8 +95,9 @@ impl fmt::Display for Down {
 #[derive(Debug)]
 pub enum LinkEvent {
     /// The access code was accepted, by a printer showing the certificate with this fingerprint.
+    /// From now on it is the only one taken.
     Connected {
-        certificate: String,
+        certificate: Option<String>,
     },
     /// A message on the printer's report topic.
     Report(Vec<u8>),
@@ -109,18 +112,33 @@ pub fn fingerprint(der: &[u8]) -> String {
         .collect()
 }
 
-/// What the last handshake showed.
+/// The certificate to expect, and what the last handshake showed. Shared by the verifier and
+/// the connection task, so a certificate learned on one connection holds for every later one.
 #[derive(Debug, Default)]
-struct Shown {
-    fingerprint: Option<String>,
+struct Trust {
+    /// The only certificate taken, when there is one.
+    expect: Option<String>,
+    /// The certificate the last handshake showed.
+    shown: Option<String>,
+    /// The last handshake was refused for showing another certificate than `expect`.
     refused: bool,
+}
+
+impl Trust {
+    /// The printer accepted the access code on this connection: the certificate it showed is
+    /// the one to expect from now on, unless one is expected already. Returns that certificate.
+    fn accepted(&mut self) -> Option<String> {
+        if self.expect.is_none() {
+            self.expect.clone_from(&self.shown);
+        }
+        self.shown.clone()
+    }
 }
 
 #[derive(Debug)]
 struct Pinned {
     provider: Arc<rustls::crypto::CryptoProvider>,
-    expect: Option<String>,
-    shown: Arc<Mutex<Shown>>,
+    trust: Arc<Mutex<Trust>>,
 }
 
 impl ServerCertVerifier for Pinned {
@@ -133,11 +151,10 @@ impl ServerCertVerifier for Pinned {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let print = fingerprint(end_entity.as_ref());
-        let refused = self.expect.as_ref().is_some_and(|expect| *expect != print);
-        *self.shown.lock().expect("not poisoned") = Shown {
-            fingerprint: Some(print),
-            refused,
-        };
+        let mut trust = self.trust.lock().expect("not poisoned");
+        let refused = trust.expect.as_ref().is_some_and(|expect| *expect != print);
+        trust.shown = Some(print);
+        trust.refused = refused;
         if refused {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
@@ -175,12 +192,11 @@ impl ServerCertVerifier for Pinned {
 
 /// TLS 1.2 only: the public client for these printers notes a firmware that never answers a
 /// TLS 1.3 hello.
-fn tls(expect: Option<String>, shown: Arc<Mutex<Shown>>) -> Result<rustls::ClientConfig, String> {
+fn tls(trust: Arc<Mutex<Trust>>) -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(Pinned {
         provider: Arc::clone(&provider),
-        expect,
-        shown,
+        trust,
     });
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS12])
@@ -191,19 +207,23 @@ fn tls(expect: Option<String>, shown: Arc<Mutex<Shown>>) -> Result<rustls::Clien
 }
 
 /// Connects and keeps connecting, in the background, until the receiver is dropped or the task
-/// is aborted. `expect` is the only certificate taken, by fingerprint, when there is one.
+/// is aborted. `expect` is the only certificate taken, by fingerprint, when there is one; with
+/// none, the first one the printer accepts the access code behind is expected from then on.
 pub fn connect(
     settings: &Settings,
     expect: Option<String>,
     timing: Timing,
 ) -> Result<(mpsc::Receiver<LinkEvent>, tokio::task::JoinHandle<()>), String> {
-    let shown = Arc::new(Mutex::new(Shown::default()));
+    let trust = Arc::new(Mutex::new(Trust {
+        expect,
+        ..Trust::default()
+    }));
     let client_id = format!("irori-{}", std::process::id());
     let mut options = MqttOptions::new(client_id, settings.host.clone(), settings.port);
     options.set_keep_alive(Duration::from_secs(30));
     options.set_max_packet_size(MOST_MESSAGE, 4096);
     options.set_credentials("bblp", settings.access_code.expose());
-    let config = tls(expect, Arc::clone(&shown))?;
+    let config = tls(Arc::clone(&trust))?;
     options.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
         Arc::new(config),
     )));
@@ -229,17 +249,17 @@ pub fn connect(
                     if let Err(error) = asked {
                         tracing::warn!(%error, "couldn't ask the printer for its status");
                     }
-                    let certificate = shown.lock().expect("not poisoned").fingerprint.clone();
-                    LinkEvent::Connected {
-                        certificate: certificate.unwrap_or_default(),
-                    }
+                    // Learned here, before anything else can happen: the next handshake, after a
+                    // drop, already checks against it.
+                    let certificate = trust.lock().expect("not poisoned").accepted();
+                    LinkEvent::Connected { certificate }
                 }
                 Ok(Event::Incoming(Packet::Publish(publish))) if publish.topic == report => {
                     LinkEvent::Report(publish.payload.to_vec())
                 }
                 Ok(_) => continue,
                 Err(error) => {
-                    let down = why(&error, &shown);
+                    let down = why(&error, &trust);
                     let steady = connected_at
                         .take()
                         .is_some_and(|since| since.elapsed() >= timing.steady);
@@ -265,10 +285,10 @@ pub fn connect(
     Ok((rx, handle))
 }
 
-fn why(error: &ConnectionError, shown: &Mutex<Shown>) -> Down {
-    let mut shown = shown.lock().expect("not poisoned");
-    if std::mem::take(&mut shown.refused) {
-        return Down::WrongCertificate(shown.fingerprint.clone().unwrap_or_default());
+fn why(error: &ConnectionError, trust: &Mutex<Trust>) -> Down {
+    let mut trust = trust.lock().expect("not poisoned");
+    if std::mem::take(&mut trust.refused) {
+        return Down::WrongCertificate(trust.shown.clone().unwrap_or_default());
     }
     match error {
         ConnectionError::ConnectionRefused(

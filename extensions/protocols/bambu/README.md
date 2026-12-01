@@ -41,8 +41,9 @@ so the usual check can't pass. What the extension does instead:
   sent. Anything answering at the printer's address at that moment would get the access code.
   To rule that out, put the certificate's SHA-256 fingerprint in `certificate` before the first
   connection.
-- **Once the printer has accepted the access code, its certificate is remembered.** From then on
-  the access code only goes to a printer showing that same certificate. If the address answers
+- **Once the printer has accepted the access code, its certificate is remembered.** From then on,
+  on every reconnect and after a restart, the access code only goes to a printer showing that
+  same certificate. If the address answers
   with another one, nothing is sent, the device stays unavailable, and the card shows the
   fingerprint that was offered. If the printer really was reset or replaced, entering that
   fingerprint in `certificate` accepts it.

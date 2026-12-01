@@ -34,6 +34,9 @@ pub struct Fake {
     pub fingerprint: String,
     pub seen: Arc<Mutex<Seen>>,
     push: broadcast::Sender<Push>,
+    /// What new connections are answered with: swapped by [`Fake::new_certificate`].
+    config: Arc<Mutex<Arc<rustls::ServerConfig>>>,
+    serial: String,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -45,29 +48,20 @@ impl Drop for Fake {
 
 impl Fake {
     pub async fn start(serial: &str, code: &str) -> Self {
-        let made = rcgen::generate_simple_self_signed(vec![serial.to_owned()]).expect("a cert");
-        let certificate = made.cert.der().clone();
-        let fingerprint = crate::link::fingerprint(&certificate);
-        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("the ring provider supports TLS")
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], key)
-            .expect("a usable certificate");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (config, fingerprint) = certified(serial);
+        let config = Arc::new(Mutex::new(config));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("a port");
         let port = listener.local_addr().expect("an address").port();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let (push, _) = broadcast::channel(16);
         let task = tokio::spawn({
-            let (seen, push) = (Arc::clone(&seen), push.clone());
+            let (seen, push, current) = (Arc::clone(&seen), push.clone(), Arc::clone(&config));
             let (topic, code) = (format!("device/{serial}/report"), code.to_owned());
             async move {
                 while let Ok((stream, _)) = listener.accept().await {
-                    let (acceptor, seen, push) =
-                        (acceptor.clone(), Arc::clone(&seen), push.subscribe());
+                    let config = Arc::clone(&current.lock().expect("config"));
+                    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                    let (seen, push) = (Arc::clone(&seen), push.subscribe());
                     let (topic, code) = (topic.clone(), code.clone());
                     tokio::spawn(async move {
                         if let Ok(stream) = acceptor.accept(stream).await {
@@ -82,8 +76,19 @@ impl Fake {
             fingerprint,
             seen,
             push,
+            config,
+            serial: serial.to_owned(),
             task,
         }
+    }
+
+    /// Answers every connection from now on with a new certificate of its own, as something
+    /// else at the printer's address would, and returns its fingerprint. Connections already
+    /// open keep theirs.
+    pub fn new_certificate(&self) -> String {
+        let (config, fingerprint) = certified(&self.serial);
+        *self.config.lock().expect("config") = config;
+        fingerprint
     }
 
     /// Sends a status report with these fields to whoever is connected.
@@ -109,6 +114,22 @@ impl Fake {
     pub fn requests(&self) -> usize {
         self.seen.lock().expect("seen").requests.len()
     }
+}
+
+/// A new self-signed certificate for `serial`, ready to serve, and its fingerprint.
+fn certified(serial: &str) -> (Arc<rustls::ServerConfig>, String) {
+    let made = rcgen::generate_simple_self_signed(vec![serial.to_owned()]).expect("a cert");
+    let certificate = made.cert.der().clone();
+    let fingerprint = crate::link::fingerprint(&certificate);
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the ring provider supports TLS")
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .expect("a usable certificate");
+    (Arc::new(config), fingerprint)
 }
 
 async fn session(
