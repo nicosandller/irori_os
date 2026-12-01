@@ -148,6 +148,8 @@ impl AppRequest {
             value,
             error,
         };
+        // The answer is serialized twice, once here to count its bytes and again when it's sent.
+        // Counting keeps no copy of the text, and the extra pass is small next to building it.
         let size = encoded_len(&message);
         if size > MAX_LINE {
             const MIB: f64 = 1024.0 * 1024.0;
