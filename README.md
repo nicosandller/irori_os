@@ -10,6 +10,14 @@
   <a href="dev/README.md"><b>Try it on a Mac</b></a>
 </p>
 
+<p align="center">
+  <a href="docs/media/irori-showcase.mp4"><img src="docs/media/irori-showcase.webp" alt="IroriOS running the demo house: lights turned on from the floorplan, an automation lighting up as it runs, the network map, the assistant answering which lights are on and suggesting a change to an automation, and the light theme" width="760"></a>
+  <br>
+  <sub>The Demo extension's house, recorded live, with no hardware.
+  <a href="docs/media/irori-showcase.mp4"><b>Watch the full 90-second tour</b></a>: adding devices,
+  history charts, run traces and backtests, extensions, and the phone layout.</sub>
+</p>
+
 ## What it does today
 
 - **Devices:** a registry with live state, and a Devices page that shows everything and switches it.
