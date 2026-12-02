@@ -10839,6 +10839,58 @@ mod tests {
     /// whoever can read its files, not whoever can reach it, even while somebody else still has
     /// a password and the home asks who is there.
     #[tokio::test]
+    async fn the_setup_addresses_take_the_cookie_only_from_the_page() -> anyhow::Result<()> {
+        let server = Server::new(core())?;
+        let app = server.app()?;
+        let right = serde_json::json!({ "code": TEST_CODE });
+        let (_, _, cookie) = bare(&app, "POST", "/api/setup/code", Some(right), &[]).await?;
+        let sent = cookie
+            .expect("a cookie")
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        // A plain-text body needs no preflight, so a page on another port could send this
+        // with the cookie alone. Not without the header only Irori's page sends.
+        let upload = |header: Option<&'static str>, code: Option<HeaderValue>| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/setup/backup/upload")
+                .header(BARE, "1")
+                .header("cookie", sent.as_str())
+                .header("content-type", "text/plain");
+            if let Some(header) = header {
+                request = request.header(UI_HEADER, header);
+            }
+            if let Some(code) = code {
+                request = request.header(setup_code::HEADER, code);
+            }
+            request.body(Body::from("not a backup"))
+        };
+        for (what, request) in [
+            ("the cookie alone", upload(None, None)?),
+            // Not text: the code is then read from the cookie, so it is a cookie's request.
+            (
+                "a header that isn't text",
+                upload(None, Some(HeaderValue::from_bytes(b"\xff")?))?,
+            ),
+        ] {
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what}");
+        }
+        // From Irori's page it gets as far as looking at the body, which isn't a backup.
+        let response = app.clone().oneshot(upload(Some("1"), None)?).await?;
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+        // And a program that sends the code in its own header is not a page.
+        let program = upload(None, Some(HeaderValue::from_static(TEST_CODE)))?;
+        let response = app.clone().oneshot(program).await?;
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn wrong_setup_codes_wait_and_are_written_down_only_until_then() -> anyhow::Result<()> {
         let server = Server::new(core())?;
         let app = server.app()?;

@@ -269,6 +269,14 @@ pub fn presented(headers: &HeaderMap) -> Option<&str> {
         .map(|(_, code)| code)
 }
 
+/// Whether the code a request carries is the page's cookie, not a program's header: where
+/// `presented` takes it from, so the two can't disagree (a header that isn't text is no header).
+pub fn by_cookie(headers: &HeaderMap) -> bool {
+    !headers
+        .get(HEADER)
+        .is_some_and(|value| value.to_str().is_ok())
+}
+
 /// Whether `path` is one an unowned home answers without the code.
 pub fn open_without(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;

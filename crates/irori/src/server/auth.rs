@@ -710,6 +710,13 @@ fn turned_away(trail: &Trail, status: StatusCode, why: &str) -> Response {
     refused(status, why.to_owned())
 }
 
+const PAGE_ONLY: &str = "a change needs the `x-irori-ui: 1` header, which only the page sends";
+
+/// Whether the request carries the header only Irori's own page sends.
+fn ui_header(headers: &HeaderMap) -> bool {
+    headers.get(UI_HEADER).is_some_and(|value| value == "1")
+}
+
 /// The part of the guard that decides.
 ///
 /// A bearer token is that token, even when a cookie came along too. Any other
@@ -748,15 +755,28 @@ async fn admit(state: &AppState, mut request: Request, next: Next, trail: &Trail
         // started it (`server/setup_code.rs`). Somebody else's password doesn't change that for
         // the addresses that make an owner. A token and an extension's socket are secrets of
         // their own, and are let in above.
-        if !owned
+        let needs_code = !owned
             && (!people.locked() || setup_code::setting_up(&path))
-            && !setup_code::open_without(request.method(), &path)
+            && !setup_code::open_without(request.method(), &path);
+        if needs_code
             && !state
                 .0
                 .setup_code
                 .accepts(owned, setup_code::presented(request.headers()))
         {
             return turned_away(trail, StatusCode::UNAUTHORIZED, setup_code::NEEDED);
+        }
+        // The code's cookie is sent by the browser whoever wrote the page, and cookies ignore
+        // ports: another page on this machine gets it sent too. So a change it carries also
+        // needs the header only Irori's own page sends, the setup addresses included (they ask
+        // nothing else of a request, and one takes a plain-text body no preflight stops). A
+        // program sends the code in its own header instead, which a page can't without one.
+        if needs_code
+            && !matches!(*request.method(), Method::GET | Method::HEAD)
+            && setup_code::by_cookie(request.headers())
+            && !ui_header(request.headers())
+        {
+            return turned_away(trail, StatusCode::FORBIDDEN, PAGE_ONLY);
         }
         let who = actor(&state.0.auth, &people, request.headers());
         let needed = needs(request.method(), &path);
@@ -788,24 +808,9 @@ async fn admit(state: &AppState, mut request: Request, next: Next, trail: &Trail
             // A cookie is sent by the browser whoever wrote the page, so a change also has to
             // carry the header only Irori's own page sends (see `UI_HEADER`). A bearer token
             // is a secret the program was given, so it doesn't.
-            // The same goes for the setup code's cookie, while it is what lets a browser in:
-            // cookies ignore ports, so another page on this machine gets it sent too.
             let changes = !matches!(*request.method(), Method::GET | Method::HEAD);
-            let by_cookie = !owned && !request.headers().contains_key(setup_code::HEADER);
-            if (people.locked() || by_cookie)
-                && changes
-                && !request
-                    .headers()
-                    .get(UI_HEADER)
-                    .is_some_and(|value| value == "1")
-            {
-                return turned_away(
-                    trail,
-                    StatusCode::FORBIDDEN,
-                    &format!(
-                        "a change needs the `{UI_HEADER}: 1` header, which only the page sends"
-                    ),
-                );
+            if people.locked() && changes && !ui_header(request.headers()) {
+                return turned_away(trail, StatusCode::FORBIDDEN, PAGE_ONLY);
             }
         }
         who

@@ -59,8 +59,8 @@ socket. Without it the answer is `401` and says where the code is. It is sent ei
 | Irori's CLI | `x-irori-setup-code: <code>`. Without `--url` it reads `setup.code` next to the `cli.url` it uses; `--setup-code` (`IRORI_SETUP_CODE`) gives it for a server elsewhere. A file's code is never sent to a `--url` |
 | A program | `x-irori-setup-code: <code>` |
 
-A change sent with the cookie also needs `x-irori-ui: 1`, as a locked home asks of every
-change: cookies ignore ports, so the browser would send it to this server from another page on
+A change sent with the cookie also needs `x-irori-ui: 1`, the setup addresses included, as a
+locked home asks of every change: cookies ignore ports, so the browser would send it to this server from another page on
 the same machine too. A program sending the header doesn't. Wrong codes are counted per machine
 like wrong passwords: after five, `POST /api/setup/code` answers `429` for half a minute, and the
 tries made while waiting aren't written in the activity log.
