@@ -35,6 +35,8 @@ pub struct Settings {
         default = "no_text",
         extend("x-irori-warn" = {
             "starts_with": "http://",
+            // On this machine the token doesn't cross the network.
+            "except_starts_with": ["http://127.", "http://localhost", "http://[::1]"],
             "text": "Not encrypted: your Home Assistant administrator's access token travels unencrypted on your local network. Use https:// if your Home Assistant has a certificate."
         })
     )]
