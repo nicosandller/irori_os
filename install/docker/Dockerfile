@@ -29,7 +29,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tar \
     && rm -rf /var/lib/apt/lists/* \
     # A fixed id, so a later base image can't change who owns an existing volume, and `--user`
-    # or a bind mount can name it: 8480, like the port, clear of Debian's system and user ranges.
+    # or a bind mount can name it: 8480, like the port. It's inside the range Debian gives people
+    # (1000-59999), so on a host with a bind mount it may also be someone's own id.
     && groupadd --system --gid 8480 irori \
     && useradd --system --uid 8480 --gid irori --home-dir /var/lib/irori --create-home \
          --shell /usr/sbin/nologin irori
@@ -53,7 +54,7 @@ ENV IRORI_DATA=/var/lib/irori \
     IRORI_OFFICIAL_PACKAGES=/usr/share/irori/extensions
 
 EXPOSE 8480
-# Asks Irori on the port it listens on, over https when IRORI_TLS is on (healthcheck.sh).
+# Asks Irori at the address it wrote to cli.url, whichever that is (healthcheck.sh).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["/usr/local/bin/irori-healthcheck"]
 ENTRYPOINT ["/usr/local/bin/irori-entrypoint"]

@@ -21,10 +21,6 @@ services:
     restart: unless-stopped
     # Something to reap processes an extension leaves behind (Zigbee2MQTT, say): Irori doesn't.
     init: true
-    environment:
-      # Fail loudly if 8480 is taken, rather than stepping to 8481 where the health check
-      # doesn't look.
-      IRORI_BIND_FALLBACK: 127.0.0.1:8480
     # Close to the systemd unit's hardening. The entrypoint needs these four, as root, to give
     # Irori its folder and drop to the `irori` user; Irori itself runs with none.
     security_opt:
