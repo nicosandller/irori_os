@@ -10,13 +10,11 @@
   <a href="dev/README.md"><b>Try it on a Mac</b></a>
 </p>
 
-<p align="center">
-  <a href="docs/media/irori-showcase.mp4?raw=true"><img src="docs/media/irori-showcase.webp" alt="IroriOS running the demo house: lights turned on from the floorplan, an automation lighting up as it runs, the network map, the assistant answering which lights are on and suggesting a change to an automation, and the light theme" width="760"></a>
-  <br>
-  <sub>The Demo extension's house, recorded live, with no hardware.
-  <a href="docs/media/irori-showcase.mp4?raw=true"><b>Download the full 90-second tour</b></a> (MP4, 6 MB):
-  adding devices, history charts, run traces and backtests, extensions, and the phone layout.</sub>
-</p>
+https://github.com/user-attachments/assets/f5341386-8b1c-4a1f-be13-fae26bd660b2
+
+<p align="center"><sub>A 90-second tour of the Demo extension's house, recorded live, with no hardware:
+the floorplan, adding devices, history charts, an automation running with its trace and backtest,
+the network map, extensions, the assistant, light theme, and the phone layout.</sub></p>
 
 ## What it does today
 
