@@ -133,7 +133,7 @@ answers there, or something other than Home Assistant does, the extension's page
 
 ## In Docker
 
-Irori's image, `ghcr.io/nicosandller/irori` (published from 1.7.0 on), holds the same program and the official extensions,
+Irori's image, `ghcr.io/nicosandller/irori` (published from the release after 1.7.0 on), holds the same program and the official extensions,
 for Intel/AMD and ARM machines. [`install/docker/compose.yaml`](../install/docker/compose.yaml)
 runs it with host networking, the way Home Assistant Container itself runs, and keeps the home in
 a Docker volume:

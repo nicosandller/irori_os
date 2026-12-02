@@ -33,7 +33,5 @@ environment:
   IRORI_BIND: 0.0.0.0:8480
   IRORI_BIND_FALLBACK: 0.0.0.0:8480
   IRORI_TLS: "true"
-  # Needed to open Irori from a browser: the home is open on the network until the welcome sets
-  # the owner's password. That is why this app isn't published yet (../README.md): it waits for
-  # a one-time setup code that only the app's Log tab shows.
+  # Irori listens beyond this machine only when told to; the app is opened from a browser.
   IRORI_ALLOW_UNAUTHENTICATED_LAN: "true"
