@@ -1,0 +1,36 @@
+# Irori in Docker, beside a Home Assistant that runs in Docker too (Home Assistant Container).
+# See docs/beside-home-assistant.md. Start it in the folder holding this file:
+#
+#   docker compose up -d
+#
+# Host networking, the way Home Assistant Container itself runs. Irori then finds devices on your
+# network the same way a native install does, and the Home Assistant extension reaches
+# Home Assistant at http://127.0.0.1:8123 with only a token, as a native install beside it does.
+#
+# Irori listens on this machine only (127.0.0.1:8480), like the systemd unit. Open it the first
+# time through an ssh tunnel (`ssh -L 8480:127.0.0.1:8480 you@this-machine`), set up the owner,
+# then open it wider as the guide describes.
+name: irori
+
+services:
+  irori:
+    # A version, so updating is your choice: change it to a newer release, then
+    # `docker compose pull && docker compose up -d`.
+    image: ghcr.io/nicosandller/irori:1.7.0
+    network_mode: host
+    restart: unless-stopped
+    # Something to reap processes an extension leaves behind (Zigbee2MQTT, say): Irori doesn't.
+    init: true
+    # Close to the systemd unit's hardening. The entrypoint needs these four, as root, to give
+    # Irori its folder and drop to the `irori` user; Irori itself runs with none.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
+    volumes:
+      # The whole home: config in /var/lib/irori/config, the database and extensions beside it.
+      - irori:/var/lib/irori
+    stop_grace_period: 10s
+
+volumes:
+  irori:
