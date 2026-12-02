@@ -67,10 +67,20 @@ id = "tplink"
 name = "TP-Link Tapo and Kasa"
 category = "protocol"
 description = "TP-Link Tapo and Kasa plugs and power strips on the local network: each outlet, and power, voltage, current and energy where the device meters."
-version = "0.1.1"
+version = "0.2.0"
 source = "extensions/protocols/tplink"
 crate = "irori-protocol-tplink"
 bin = "irori-ext-tplink"
+
+[[extension]]
+id = "airgradient"
+name = "AirGradient"
+category = "protocol"
+description = "AirGradient air monitors on the local network: particulates, carbon dioxide, temperature, humidity, and the VOC and NOx indexes, read from each monitor's own local API."
+version = "0.1.0"
+source = "extensions/protocols/airgradient"
+crate = "irori-protocol-airgradient"
+bin = "irori-ext-airgradient"
 
 [[extension]]
 id = "zigbee"
