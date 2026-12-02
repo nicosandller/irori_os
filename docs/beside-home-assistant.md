@@ -68,8 +68,10 @@ shell on the machine (`ssh`) and `sudo`.
    ssh -L 8480:127.0.0.1:8480 you@your-home-assistant-machine
    ```
 
-   The welcome asks who you are, with a password. From then on Irori asks who is there before it
-   shows anything.
+   The welcome asks first for a setup code (from the release after 1.7.0 on). Irori prints it as
+   it starts, so `sudo journalctl -u irori` shows it, and `sudo cat /var/lib/irori/setup.code`
+   does too. Then it asks who you are, with a password. The code is gone after that, and Irori
+   asks who is there before it shows anything.
 
 4. Connect Home Assistant. Install the **Home Assistant** extension from the Extensions page, and in
    its settings:
@@ -94,7 +96,8 @@ shell on the machine (`ssh`) and `sudo`.
 ### Reaching Irori without a tunnel
 
 To open Irori from your phone, let it listen on the network once the welcome has set a password,
-and serve it over https so that password travels encrypted:
+and serve it over https so that password travels encrypted. (Setting up over the network over
+plain http would send the setup code and the password unencrypted.)
 
 ```sh
 sudo systemctl edit irori
@@ -144,7 +147,8 @@ docker compose up -d
 ```
 
 It listens on `127.0.0.1:8480` like the service above, so steps 3 and 4 are the same: a tunnel the
-first time, then the Home Assistant extension with the address left empty. To reach it without a
+first time, then the Home Assistant extension with the address left empty. Here the setup code is
+in the container's log: `docker compose logs irori`. To reach it without a
 tunnel, add the same three variables under `environment:` in the compose file. The image's
 health check follows whatever address and scheme Irori ends up on.
 
