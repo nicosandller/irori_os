@@ -41,6 +41,48 @@ browser's cookie. A token is a secret the program was given. The CLI does not se
 header with a token, and a token that tries to change how the home is set up gets the
 same refusal the page's API already returns.
 
+### 1.1 A home with no owner: the setup code
+
+Until the home's owner has a password, it trusts whoever sets it up, and only them. When Irori
+starts with no owner it makes a setup code (`XXXX-XXXX-XXXX`, twelve letters and digits), prints
+it to its terminal and its log, and keeps it in `<data>/setup.code`, readable by Irori's own user
+only. It is the same code from one start to the next until the owner is set up, and then it is
+deleted. Taking the owner's password out of the files makes a new one.
+
+While there is no owner, every address under `/api/` needs the code except `GET /api/health`,
+`GET /api/session` and `POST /api/setup/code`. That is reads as much as changes, and the live
+socket. Without it the answer is `401` and says where the code is. It is sent either way:
+
+| Who | How |
+|---|---|
+| The page | Asks for it on the welcome's first step and sends it to `POST /api/setup/code` (`{ "code": "…" }`). The right code is answered `204` with an `irori_setup` cookie (`HttpOnly`, `SameSite=Strict`, `Secure` with `--tls`, a day long) that carries it from then on; a wrong one is `403`. `GET /api/session` says `"code": true` while this browser has yet to give it |
+| Irori's CLI | `x-irori-setup-code: <code>`. Without `--url` it reads `setup.code` next to the `cli.url` it uses; `--setup-code` (`IRORI_SETUP_CODE`) gives it for a server elsewhere. A file's code is never sent to a `--url` |
+| A program | `x-irori-setup-code: <code>` |
+
+A change sent with the cookie also needs `x-irori-ui: 1`, the setup addresses included, as a
+locked home asks of every change: cookies ignore ports, so the browser would send it to this server from another page on
+the same machine too. A program sending the header doesn't. Wrong codes are counted per machine
+like wrong passwords: after five, `POST /api/setup/code` answers `429` for half a minute, and the
+tries made while waiting aren't written in the activity log.
+
+A code Irori finds as it starts that it can't have made for this home is replaced with a new one:
+one in a data folder that had no database yet, or one other users could read.
+
+Over plain http on the network the code and its cookie travel unencrypted until the owner is set
+up. Set the owner up straight away, or serve with `--tls`. The welcome shows the address it was
+opened at and asks for the code only there: a look-alike page at another address can ask for it
+too, so the address is the thing to check.
+
+A bearer token and an extension's own token are secrets of their own and don't need it. When
+somebody has a password but no owner does (the owner's was taken out of the files), the home asks
+who is there as usual, and only the setup addresses (`/api/setup`, `/api/setup/backup/…`) need
+the code.
+
+The code is there because a home with no owner is the owner's to whoever reaches it, and a web
+page open in the browser of the person installing it can reach it too: by DNS rebinding it gets
+the browser to treat this server as the page's own site, which no `Origin` or header check can
+tell apart. The page can't read the code, which is only where Irori was started.
+
 The API is not open to other websites. There is no CORS header on `/api/…`. A program calls
 Irori directly. A page on another origin cannot.
 

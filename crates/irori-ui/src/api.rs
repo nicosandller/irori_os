@@ -2360,6 +2360,10 @@ pub struct Session {
     /// Whether this browser may change how the home is set up.
     pub owner: bool,
     pub setup: Setup,
+    /// Whether the home has no owner and this browser has yet to give its setup code: until it
+    /// does, nothing but the welcome's first step is answered.
+    #[serde(default)]
+    pub code: bool,
 }
 
 impl Session {
@@ -2370,9 +2374,10 @@ impl Session {
         !self.owner && self.user.as_ref().is_some_and(|user| user.areas.is_some())
     }
 
-    /// Locked, and this browser is nobody yet: nothing it asks for will be answered.
+    /// Locked, and this browser is nobody yet, or the setup code is still to be given:
+    /// nothing it asks for will be answered.
     pub fn shut_out(&self) -> bool {
-        self.locked && self.user.is_none()
+        self.code || (self.locked && self.user.is_none())
     }
 
     /// Whether to show the sign-in page. Not while the home has no owner who could sign in
@@ -2435,6 +2440,24 @@ pub async fn sign_out() -> Result<(), String> {
 }
 
 /// Sets up the home's owner, with the password that locks it.
+/// Gives the setup code a home with no owner asks for. The answer is a cookie that carries it.
+pub async fn give_setup_code(code: &str) -> Result<(), String> {
+    let response = post("/api/setup/code")
+        .json(&serde_json::json!({ "code": code }))
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(unreachable)?;
+    if response.ok() {
+        return Ok(());
+    }
+    let status = response.status();
+    Err(match response.json::<Refused>().await {
+        Ok(refused) => refused.error,
+        Err(_) => format!("Irori refused that ({status})"),
+    })
+}
+
 pub async fn set_up(name: &Name, password: &str) -> Result<Session, String> {
     let response = post("/api/setup")
         .json(&serde_json::json!({ "name": name, "password": password }))

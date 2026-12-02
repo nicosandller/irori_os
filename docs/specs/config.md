@@ -42,7 +42,9 @@ afterwards.
 
 What a first run doesn't need is anything before that: Irori starts, finds devices and serves its
 API with nothing configured, which is what lets it be installed, scripted and checked before
-anybody opens the page. That open state ends the moment the owner is set up.
+anybody opens the page. It answers only to whoever has the setup code it printed as it started
+(also in `<data>/setup.code`, `api.md` §1.1), which the welcome asks for first. That open state
+ends the moment the owner is set up, and the code with it.
 
 ## 3. The files
 

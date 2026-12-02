@@ -111,7 +111,14 @@ pub fn Welcome() -> impl IntoView {
 
     let finish = move |_| close();
 
+    // A home with no owner asks first for the code it printed where it was started: the page
+    // has nothing to show until it is given.
+    let needs_code = move || session.with(|s| s.as_ref().is_some_and(|s| s.code));
+
     let body = move || {
+        if needs_code() {
+            return view! { <SetupCode /> }.into_any();
+        }
         match step.get() {
         0 => view! {
             <div class="welcome-step add-step welcome-hello">
@@ -282,6 +289,79 @@ pub fn Welcome() -> impl IntoView {
                 </ol>
             </div>
         </div>
+    }
+}
+
+/// The first step of a home with no owner: the code it printed where it was started. Only the
+/// person who started Irori has it, so a web page that reaches this server can't set it up.
+#[component]
+fn SetupCode() -> impl IntoView {
+    let code = RwSignal::new(String::new());
+    let trouble = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    // A page at another address can show this same step and ask for the code; the address is
+    // what tells them apart.
+    let here = window().location().host().unwrap_or_default();
+    let give = move |event: ev::SubmitEvent| {
+        event.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        let typed = code.get_untracked();
+        if typed.trim().is_empty() {
+            return trouble.set(Some("Type the code first.".to_owned()));
+        }
+        busy.set(true);
+        trouble.set(None);
+        spawn_local(async move {
+            match api::give_setup_code(&typed).await {
+                // Everything the page holds was refused until now: start it again, with the code.
+                Ok(()) => {
+                    let _ = window().location().reload();
+                }
+                Err(why) => {
+                    trouble.set(Some(why));
+                    busy.set(false);
+                }
+            }
+        });
+    };
+    view! {
+        <form class="welcome-step add-step welcome-hello" on:submit=give>
+            <span class="start-box welcome-mark" aria-hidden="true">
+                <span class="start-ember"></span>
+            </span>
+            <h1>"Welcome to IroriOS"</h1>
+            <p class="welcome-lede">
+                "First, the setup code. IroriOS printed it where it was started: in the \
+                 terminal, in its log, or in the setup.code file in its data folder."
+            </p>
+            <label class="settings-field">
+                "Setup code"
+                <input
+                    type="text"
+                    autocomplete="off"
+                    autocapitalize="characters"
+                    spellcheck="false"
+                    placeholder="XXXX-XXXX-XXXX"
+                    autofocus
+                    prop:value=move || code.get()
+                    on:input=move |event| code.set(event_target_value(&event))
+                />
+            </label>
+            <p class="muted small">
+                "It keeps anyone else, and any web page you have open, from setting up your \
+                 home before you do. You are at "
+                <strong>{here}</strong>
+                ": type the code only if that is the address you opened IroriOS at."
+            </p>
+            {move || trouble.get().map(|why| view! { <p class="why">{why}</p> })}
+            <div class="welcome-actions">
+                <button type="submit" class="welcome-next" disabled=move || busy.get()>
+                    "Continue"
+                </button>
+            </div>
+        </form>
     }
 }
 
