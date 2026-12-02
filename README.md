@@ -55,6 +55,10 @@ systemd unit that runs Irori as an unprivileged `irori` user with its data in `/
 `irori uninstall` removes what the installer put down, and leaves a development binary where it
 is.
 
+Already running Home Assistant? [docs/beside-home-assistant.md](docs/beside-home-assistant.md)
+installs Irori on the same machine, next to Home Assistant Container or Core, and connects the
+two with no address to type.
+
 ## First run
 
 ```sh
