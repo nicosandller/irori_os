@@ -78,7 +78,8 @@ pub struct Waiting {
     pub unique_id: UniqueId,
     /// What it calls itself, for recognising it.
     pub name: Name,
-    /// What's needed, in a sentence, e.g. "it wants an encryption key".
+    /// What's needed, e.g. "it wants an encryption key": a sentence, or a few lines for a step
+    /// done elsewhere (where to go, what to do, what to expect). Line breaks are kept.
     pub reason: String,
     /// Where a secret that would unlock it goes, if a secret is what it needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]

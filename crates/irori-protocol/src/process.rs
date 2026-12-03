@@ -1723,7 +1723,7 @@ mod tests {
 
     /// Another extension asking a process something (`docs/specs/protocols.md` §5.5): it reaches
     /// the protocol as a question saying who asked, and the answer comes back as `app_answer`.
-    /// A page's `app_request` (no `from`) never reaches a protocol.
+    /// A page's `app_request` (no `from`) arrives as the protocol's own page asking instead.
     #[tokio::test]
     async fn a_question_goes_out_with_who_asked_and_its_answer_comes_back() {
         let pending = Pending::default();
@@ -1741,10 +1741,10 @@ mod tests {
             &runtime,
         );
         assert_eq!(control, ReadControl::Continue);
-        assert!(
-            actions_rx.try_recv().is_err(),
-            "a page's question isn't a protocol's"
-        );
+        let crate::Incoming::Page(page) = actions_rx.try_recv().expect("queued").sorted() else {
+            panic!("a page's question arrives as its page asking, not another extension");
+        };
+        assert_eq!(page.method, "automations.list");
 
         let control = handle_host_line(
             r#"{"type":"app_request","id":4,"method":"automations.list","params":{"x":1},"from":"automations"}"#,

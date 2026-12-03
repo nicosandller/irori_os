@@ -617,7 +617,10 @@ async fn a_protocol_answers_its_own_page() {
     const PROTOCOL: &str = r#"#!/bin/sh
 while read line; do
   case "$line" in
-    *app_request*) echo "page: $line" >&2; echo '{"type":"app_answer","id":0,"value":{"spent":1.5}}';;
+    *app_request*)
+      echo "page: $line" >&2
+      id=$(echo "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+      echo "{\"type\":\"app_answer\",\"id\":$id,\"value\":{\"spent\":1.5}}";;
   esac
 done
 "#;
@@ -634,7 +637,7 @@ done
             name = "Meter"
             version = "0.1.0"
             # The first release whose toolkit hands a protocol its page's questions.
-            irori = ">=1.7.0"
+            irori = ">=1.9.0"
 
             [[contributes.protocol]]
             iot_class = "cloud_polling"

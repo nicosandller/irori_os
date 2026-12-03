@@ -88,8 +88,8 @@ fn account_step(reason: String) -> Waiting {
     }
 }
 
-/// The step that puts the public key on the website. A brand-new app lands here too, since
-/// Tesla can't register it until the key is there, so it reads as the next thing to do.
+/// The step that puts the public key on the website, when Tesla refused the app or has another
+/// key for it.
 pub fn key_step(domain: &str, key: &Key, why: &Registered) -> Waiting {
     let address = key_address(domain);
     let trouble = match why {
@@ -104,13 +104,21 @@ pub fn key_step(domain: &str, key: &Key, why: &Registered) -> Waiting {
              the app's Allowed Origin on developer.tesla.com."
         ),
     };
+    // Tesla answers nothing for an app it refused, so signing in waits for this step then; a key
+    // that differs stops only commands, so signing in is there beside it.
+    let next = match why {
+        Registered::Refused(_) => "signing in comes next",
+        Registered::Yes | Registered::KeyDiffers => {
+            "until then you can sign in, but the cars can't be sent commands"
+        }
+    };
     let reason = format!(
         "Put Irori's public key on your website.\n\
          Where: {address}\n\
          What to do: save the key below as a file at exactly that address. Open the link to \
          check it shows the key, then press Check the key again on this page.\n\
-         What to expect: Tesla reads the file and registers your app. This step goes away and \
-         signing in comes next.{trouble}"
+         What to expect: Tesla reads the file and registers your app. This step goes away; \
+         {next}.{trouble}"
     );
     Waiting {
         link: Some(WaitingLink {

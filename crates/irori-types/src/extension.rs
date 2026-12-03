@@ -108,7 +108,7 @@ impl ExtensionManifest {
     }
 
     /// Whether its process answers its page's questions. An engine always has; a protocol only
-    /// when it's built for Irori 1.7.0 or later, the first whose toolkit hands a protocol its
+    /// when it's built for Irori 1.9.0 or later, the first whose toolkit hands a protocol its
     /// page's questions. An older protocol never answers, so its page is told at once that
     /// there's nobody to ask, rather than waiting out every question.
     pub fn answers_its_page(&self) -> bool {
@@ -758,7 +758,7 @@ type Release = (u32, u32, u32);
 
 /// The first release whose toolkit hands a protocol its page's questions. If this release moves,
 /// so must the `irori` line of every protocol with a page (Tesla's test holds it to this).
-const PROTOCOL_PAGES_SINCE: Release = (1, 7, 0);
+const PROTOCOL_PAGES_SINCE: Release = (1, 9, 0);
 
 fn parse_version(value: &str) -> Result<(Release, Option<&str>), IdError> {
     const WHAT: &str = "version";
@@ -1354,10 +1354,10 @@ mod tests {
         assert!(rejected.to_string().contains("action id"), "{rejected}");
     }
 
-    /// A protocol's page is answered only when the protocol is built for 1.7.0 or later: an
+    /// A protocol's page is answered only when the protocol is built for 1.9.0 or later: an
     /// older toolkit ignores its page's questions. Without a page there's nothing to answer.
     #[test]
-    fn only_a_protocol_built_for_1_7_answers_its_page() {
+    fn only_a_protocol_built_for_1_9_answers_its_page() {
         let protocol = |irori: &str, page: bool| {
             let mut manifest = serde_json::json!({
                 "extension": { "id": "car", "name": "Car", "version": "0.1.0", "irori": irori },
@@ -1372,10 +1372,14 @@ mod tests {
             serde_json::from_value::<ExtensionManifest>(manifest).expect("valid")
         };
         assert!(!protocol(">=1.6.0", true).answers_its_page());
-        assert!(!protocol(">=1.6.9, <2.0.0", true).answers_its_page());
-        assert!(protocol(">=1.7.0", true).answers_its_page());
-        assert!(protocol(">=1.8.0, <2.0.0", true).answers_its_page());
-        assert!(!protocol(">=1.7.0", false).answers_its_page());
+        assert!(!protocol(">=1.8.9, <2.0.0", true).answers_its_page());
+        assert!(
+            !protocol(">=1.8.0", true).answers_its_page(),
+            "1.7.0 and 1.8.0 shipped without it"
+        );
+        assert!(protocol(">=1.9.0", true).answers_its_page());
+        assert!(protocol(">=1.10.0, <2.0.0", true).answers_its_page());
+        assert!(!protocol(">=1.9.0", false).answers_its_page());
     }
 
     /// An action that asks for a line of text (Matter's pairing code) and takes a while to

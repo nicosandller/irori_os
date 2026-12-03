@@ -42,7 +42,9 @@ time, each saying where to go, what to do and what to expect:
    again** registers with Tesla and compares.
 2. **Registering** the app with Tesla, in North America and Europe. Done on its own.
 3. **Signing in.** The card links to Tesla's sign-in; afterwards, paste the address you land on
-   into **Finish signing in**. The page there doesn't have to exist.
+   into **Finish signing in**. The page there doesn't have to exist. It waits while Tesla refuses
+   to register the app, since Tesla answers nothing until then; if Tesla only has a different key,
+   you can sign in meanwhile and the cars are read, but not sent commands.
 4. **The key on each car.** For a car without Irori's key, the card links to
    `tesla.com/_ak/{domain}`: open it on the phone with the Tesla app, approve, then tap the key
    card on the console. Until then the car is read but not commanded.

@@ -80,7 +80,13 @@ pub(crate) struct Timing {
     pub woken: Duration,
     /// How long a command may take, and how often it's tried while the car wakes.
     pub patience: sending::Patience,
+    /// How long after registering with Tesla fails it's tried again, the first time; each
+    /// failure in a row doubles it, up to `REGISTER_RETRY_MOST`.
+    pub register_retry: Duration,
 }
+
+/// The longest wait between tries at registering with Tesla.
+const REGISTER_RETRY_MOST: Duration = Duration::from_secs(3600);
 
 impl Timing {
     fn real() -> Self {
@@ -92,6 +98,7 @@ impl Timing {
             idle: usage::pace::LONGEST_GAP,
             woken: Duration::from_secs(25),
             patience: sending::Patience::real(),
+            register_retry: Duration::from_secs(60),
         }
     }
 }
@@ -157,7 +164,8 @@ struct Known {
 enum Registration {
     Checking,
     Done(Registered),
-    /// Tesla couldn't be asked; it's asked again with the next listing.
+    /// Tesla couldn't be asked; it's asked again after a wait (`World::next_register`), sooner
+    /// when a listing succeeds or Tesla says the app isn't registered.
     Later,
 }
 
@@ -180,6 +188,10 @@ struct World {
     listing: bool,
     next_list: Option<Instant>,
     list_backoff: Backoff,
+    /// When registering, which failed, is tried again.
+    next_register: Option<Instant>,
+    /// How many tries at registering have failed in a row.
+    register_fails: u32,
     cars: BTreeMap<String, CarSlot>,
     sites: BTreeMap<String, SiteSlot>,
     /// Each car's sessions, for commands.
@@ -262,6 +274,8 @@ pub(crate) async fn drive(
         listing: false,
         next_list: signed_in.then(Instant::now),
         list_backoff: Backoff::new(),
+        next_register: None,
+        register_fails: 0,
         cars: BTreeMap::new(),
         sites: BTreeMap::new(),
         links: BTreeMap::new(),
@@ -575,6 +589,7 @@ impl World {
             return;
         }
         self.registration = Registration::Checking;
+        self.next_register = None;
         let api = self.api.clone();
         let domain = self.settings.domain.clone();
         let done = self.done.clone();
@@ -638,9 +653,11 @@ impl World {
                             let _ = self.ctx.store(stored::REGISTERED, hex).await;
                         }
                         self.registration = Registration::Done(registered);
+                        self.register_fails = 0;
                     }
                     Err(error) => {
                         self.registration = Registration::Later;
+                        self.next_register = Some(Instant::now() + self.register_wait(&error));
                         self.trouble_from(error);
                     }
                 }
@@ -688,6 +705,12 @@ impl World {
                             _ => self.list_backoff.failed(),
                         };
                         let signed_out = matches!(error, ApiError::SignedOut(_));
+                        // Tesla's word for an app it hasn't registered: try that now, not later.
+                        if matches!(error, ApiError::Precondition(_))
+                            && self.registration == Registration::Later
+                        {
+                            self.next_register = Some(Instant::now());
+                        }
                         self.trouble_from(error);
                         if !signed_out {
                             self.next_list = Some(Instant::now() + wait);
@@ -717,6 +740,20 @@ impl World {
         if let Ok(value) = serde_json::to_value(&self.known) {
             let _ = self.ctx.store(stored::PRODUCTS, value).await;
         }
+    }
+
+    /// How long to wait before registering again after `error`: what Tesla asked for when it
+    /// said to slow down, otherwise a wait that doubles with each failure in a row.
+    fn register_wait(&mut self, error: &ApiError) -> Duration {
+        self.register_fails = self.register_fails.saturating_add(1);
+        if let ApiError::RateLimited(Some(wait)) = error {
+            return *wait;
+        }
+        let doublings = self.register_fails.saturating_sub(1).min(16);
+        self.timing
+            .register_retry
+            .saturating_mul(1 << doublings)
+            .min(REGISTER_RETRY_MOST)
     }
 
     /// Notes an account-wide failure.
@@ -762,9 +799,14 @@ impl World {
         {
             steps.push(setup::key_step(&self.settings.domain, key, why));
         }
-        // One thing at a time: Tesla answers nothing until the app is registered, so signing in
-        // waits for the key.
-        if !self.signed_in && steps.is_empty() {
+        // Tesla answers nothing for an app it refused to register, so signing in waits for that
+        // to be put right. A key that differs only stops commands: the cars can still be listed
+        // and read, so signing in goes ahead beside it.
+        let refused = matches!(
+            self.registration,
+            Registration::Done(Registered::Refused(_))
+        );
+        if !self.signed_in && !refused {
             let state = match &self.sign_in_state {
                 Some(state) => state.clone(),
                 None => {

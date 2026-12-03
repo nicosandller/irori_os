@@ -484,6 +484,7 @@ mod protocol {
                 retry: Duration::from_millis(30),
                 busy: Duration::from_millis(10),
             },
+            register_retry: Duration::from_millis(50),
         };
         let drive = tokio::spawn(drive(settings, ctx, timing));
         Home {
@@ -646,10 +647,16 @@ mod protocol {
                     .cloned()
             })
             .await;
-        assert!(
-            home.step("Sign in to Tesla").is_none(),
-            "signing in waits for the key"
-        );
+        home.until(
+            "signing in beside it: a key that differs stops only commands",
+            |log| {
+                log.waiting
+                    .iter()
+                    .any(|step| step.reason.starts_with("Sign in to Tesla"))
+                    .then_some(())
+            },
+        )
+        .await;
         let kept = home
             .until("Irori's own key kept", |log| {
                 log.stored
@@ -683,13 +690,72 @@ mod protocol {
             .then_some(())
         })
         .await;
-        home.until("signing in comes next", |log| {
+        home.until("signing in still there", |log| {
             log.waiting
                 .iter()
                 .any(|step| step.reason.starts_with("Sign in to Tesla"))
                 .then_some(())
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn signing_in_waits_while_tesla_refuses_to_register_the_app() {
+        let fake = Fake::start().await;
+        for region in ["na", "eu"] {
+            fake.answer(
+                &format!("POST /{region}/api/1/partner_accounts"),
+                vec![Answer::with(
+                    400,
+                    json!({ "error": "domain is not on the app's allowed origins" }),
+                )],
+            );
+        }
+        let home = home(fake, crate::settings::for_tests(), BTreeMap::new()).await;
+        home.until("the key step", |log| {
+            log.waiting
+                .iter()
+                .any(|step| step.reason.starts_with("Put Irori's public key"))
+                .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            home.step("Sign in to Tesla").is_none(),
+            "Tesla answers nothing for an app it refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn registering_that_failed_is_tried_again_without_signing_in() {
+        let key = Key::generate().expect("a key");
+        let fake = Fake::start().await;
+        let hex = key.public_hex();
+        fake.with(|state| {
+            state.registered.insert("na".into(), hex.clone());
+            state.registered.insert("eu".into(), hex.clone());
+        });
+        fake.answer(
+            "POST /na/api/1/partner_accounts",
+            vec![
+                Answer::status(503),
+                Answer::status(503),
+                Answer::ok(json!({ "domain": "tesla.example.com" })),
+            ],
+        );
+        let home = home(fake, pasted(&key), BTreeMap::new()).await;
+        home.until("the key registered on the third try", |log| {
+            log.stored
+                .get("registered")
+                .filter(|value| **value == json!(hex))
+                .map(drop)
+        })
+        .await;
+        assert_eq!(
+            home.fake.sent("/na/api/1/partner_accounts").len(),
+            3,
+            "tried until Tesla answered, then left alone"
+        );
     }
 
     #[tokio::test]

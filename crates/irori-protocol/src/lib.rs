@@ -347,7 +347,7 @@ pub struct IncomingAction {
     picture: Option<UniqueId>,
     /// Set when it's the extension's own page asking it something, which travels the same way
     /// too. [`ProtocolContext::next`] hands those out as [`Incoming::Page`].
-    page: Option<PageAsk>,
+    page: Option<Box<PageAsk>>,
     /// Set when it's a page asking to watch a camera live, which travels the same way too.
     /// [`ProtocolContext::next`] hands those out as [`Incoming::Live`].
     live: Option<IncomingLive>,
@@ -504,12 +504,19 @@ impl IncomingAction {
             (_, Some(unique_id), _, ActionReply::Picture(reply)) => {
                 Incoming::Picture(IncomingPicture { unique_id, reply })
             }
-            (_, _, Some(ask), ActionReply::Answer(reply)) => Incoming::Page(IncomingPage {
-                method: ask.method,
-                params: ask.params,
-                caller: ask.caller,
-                reply,
-            }),
+            (_, _, Some(ask), ActionReply::Answer(reply)) => {
+                let PageAsk {
+                    method,
+                    params,
+                    caller,
+                } = *ask;
+                Incoming::Page(IncomingPage {
+                    method,
+                    params,
+                    caller,
+                    reply,
+                })
+            }
             (unpair, picture, page, reply) => Incoming::Action(Self {
                 action_id: self.action_id,
                 stop: self.stop,
@@ -1358,11 +1365,11 @@ pub mod host {
             fields: BTreeMap::new(),
             unpair: None,
             picture: None,
-            page: Some(PageAsk {
+            page: Some(Box::new(PageAsk {
                 method,
                 params,
                 caller,
-            }),
+            })),
             live: None,
             talk: None,
             ask: None,

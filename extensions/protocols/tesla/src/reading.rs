@@ -224,7 +224,7 @@ impl World {
             .values()
             .flat_map(|slot| [slot.next_live, slot.next_history])
             .flatten();
-        [self.next_list, self.next_states]
+        [self.next_list, self.next_states, self.next_register]
             .into_iter()
             .flatten()
             .chain(cars)
@@ -243,6 +243,10 @@ impl World {
         if due(self.next_states) {
             self.next_states = None;
             self.check_states();
+        }
+        if due(self.next_register) {
+            self.next_register = None;
+            self.register(None);
         }
         let cars: Vec<String> = self
             .cars

@@ -4734,7 +4734,7 @@
           "$ref": "#/$defs/Name"
         },
         "reason": {
-          "description": "What's needed, in a sentence, e.g. \"it wants an encryption key\".",
+          "description": "What's needed, e.g. \"it wants an encryption key\": a sentence, or a few lines for a step\ndone elsewhere (where to go, what to do, what to expect). Line breaks are kept.",
           "type": "string"
         },
         "secret": {
