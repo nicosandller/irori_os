@@ -61,7 +61,7 @@ impl EngineLink {
 
     /// The next message for the process: an answer, a subscribed event, or a page's question.
     /// Cancel-safe, so the host can `select!` on it.
-    pub(crate) async fn next_outgoing(&mut self, _core: &Core) -> Option<ToExt> {
+    pub(crate) async fn next_outgoing(&mut self, core: &Core) -> Option<ToExt> {
         loop {
             tokio::select! {
                 biased;
@@ -91,6 +91,9 @@ impl EngineLink {
                         // What it knows is out of date: the nudge makes it ask again for the
                         // registry and the states (`docs/specs/automations.md` §B2).
                         if self.states || self.registry {
+                            // Kept for the home page too: a flow may not have run (issue #97).
+                            let now = core.now();
+                            core.fell_behind(crate::behind::Lost::Automations, missed, now, now);
                             return Some(ToExt::RegistryChanged { missed: Some(missed) });
                         }
                     }
@@ -404,5 +407,10 @@ mod tests {
             link.next_outgoing(&core).await,
             Some(ToExt::RegistryChanged { missed: Some(3) })
         ));
+        // And the home page is told, so a person knows a flow may not have run.
+        let told = core.fell_behind_since(irori_types::Timestamp::from_second(0).expect("epoch"));
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].lost, crate::behind::Lost::Automations);
+        assert_eq!(told[0].spell.count, 3);
     }
 }
