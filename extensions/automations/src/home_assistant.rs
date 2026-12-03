@@ -28,10 +28,14 @@ const BRIDGE: &str = "homeassistant";
 /// The page's questions.
 pub const AUTOMATIONS: &str = "home_assistant.automations";
 pub const BRING_OVER: &str = "home_assistant.bring_over";
+/// Switch back on one of Home Assistant's automations Irori switched off, turning its flow off.
+pub const RESTORE: &str = "home_assistant.restore";
+/// Take one off the list of what Irori switched off, without touching Home Assistant.
+pub const FORGET: &str = "home_assistant.forget";
 
 /// Whether the page's question is one of these.
 pub fn asks(method: &str) -> bool {
-    method == AUTOMATIONS || method == BRING_OVER
+    matches!(method, AUTOMATIONS | BRING_OVER | RESTORE | FORGET)
 }
 
 /// What came back from Home Assistant, for the service's own loop to finish with: the reading
@@ -41,6 +45,8 @@ pub enum Fetched {
     List {
         request: AppRequest,
         list: Result<Value, String>,
+        /// What Irori switched off there (issue #199), as the Home Assistant extension keeps it.
+        twins: Value,
     },
     Setup {
         request: AppRequest,
@@ -50,6 +56,26 @@ pub enum Fetched {
         /// When the page's request came in: past [`SAVE_WITHIN`], the page has given up, so
         /// nothing is made.
         asked: tokio::time::Instant,
+    },
+    /// The twin of a flow being turned on was switched off, or wasn't ([`crate::twin`]).
+    HandedOver {
+        request: AppRequest,
+        flow: RuleId,
+        entity_id: String,
+        answer: Result<Value, String>,
+    },
+    /// A twin was asked back, or forgotten: the page is answered `done`, with what Home
+    /// Assistant is still waited for.
+    GaveBack {
+        request: Option<AppRequest>,
+        done: Value,
+        answer: Result<Value, String>,
+    },
+    /// What Irori switched off, read to put right ([`crate::twin::reconcile`]), or to see
+    /// whether the Home Assistant extension is here at all (`looking`, [`crate::twin::look`]).
+    Twins {
+        twins: Result<Value, String>,
+        looking: bool,
     },
 }
 
@@ -79,8 +105,8 @@ pub fn start(
         ));
         return;
     }
-    // Asked only of a home Home Assistant's devices came into: anywhere else there is nobody to
-    // ask, and a core older than the Home Assistant extension wouldn't know the question.
+    // Asked only of a home with the Home Assistant extension (or its devices): anywhere else
+    // there is nobody to ask, and a core older than it wouldn't know the question.
     if !bridged {
         request.answer(Err("this home has no Home Assistant".to_owned()));
         return;
@@ -100,7 +126,19 @@ pub fn start(
         .map_err(|_| late())
         .and_then(|answer| answer.map_err(|e| e.to_string()));
         if request.method == AUTOMATIONS {
-            let _ = fetched.send(Fetched::List { request, list });
+            // Read too, for the list and to switch back on any whose flow is gone.
+            let twins = match &list {
+                Ok(_) => client
+                    .ask_extension(bridge.clone(), "twins.list", json!({}))
+                    .await
+                    .unwrap_or_else(|_| json!({})),
+                Err(_) => json!({}),
+            };
+            let _ = fetched.send(Fetched::List {
+                request,
+                list,
+                twins,
+            });
             return;
         }
         let list = match list {
@@ -288,6 +326,13 @@ impl<'a> Home<'a> {
         }
     }
 
+    /// The `unique_id` of Home Assistant's `ha` when the Home Assistant extension brought it
+    /// over but its device isn't in the home: held, waiting to be added.
+    fn held(&self, ha: &str) -> Option<&str> {
+        let unique = self.by_ha.get(ha)?;
+        (!self.by_unique.contains_key(unique.as_str())).then_some(unique.as_str())
+    }
+
     /// The Irori entity for Home Assistant's `ha` (an `entity_id`, or a registry `id`).
     fn entity(&self, ha: &str) -> Result<&'a Entity, String> {
         let unique = self.by_ha.get(ha).map_or(ha, String::as_str);
@@ -304,6 +349,16 @@ impl<'a> Home<'a> {
     }
 }
 
+/// Why an automation wasn't translated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotTranslated {
+    /// Each part that can't be said as a flow yet, for the owner.
+    Untranslatable(Vec<String>),
+    /// Everything else could be: only the devices of these entities (the Home Assistant
+    /// extension's `unique_id`s) aren't in the home yet. Once they're added, it can be.
+    NeedsDevices(Vec<String>),
+}
+
 /// Translates one automation's setup into a flow, switched off and remembering its twin. Every
 /// part that can't be translated is listed instead, and then no flow is made.
 pub fn translate(
@@ -311,21 +366,22 @@ pub fn translate(
     automation: &Listed,
     id: RuleId,
     home: &Home<'_>,
-) -> Result<Flow, Vec<String>> {
+) -> Result<Flow, NotTranslated> {
     let Some(twin_id) = automation.id.clone() else {
-        return Err(vec![NO_ID.to_owned()]);
+        return Err(NotTranslated::Untranslatable(vec![NO_ID.to_owned()]));
     };
     // Made from a blueprint: its triggers and actions are in the blueprint, not here.
     if setup.get("use_blueprint").is_some() {
-        return Err(vec![
+        return Err(NotTranslated::Untranslatable(vec![
             "it's made from a blueprint, which this import can't bring over yet".to_owned(),
-        ]);
+        ]));
     }
     let mut build = Build {
         home,
         nodes: Map::new(),
         wires: Vec::new(),
         missing: Vec::new(),
+        held: BTreeMap::new(),
         count: BTreeMap::new(),
     };
 
@@ -379,7 +435,14 @@ pub fn translate(
         // Each reason once, in the order they came.
         let mut seen = std::collections::BTreeSet::new();
         build.missing.retain(|why| seen.insert(why.clone()));
-        return Err(build.missing);
+        // Nothing in the way but devices waiting to be added: say which.
+        let said_for_held: std::collections::BTreeSet<&String> = build.held.values().collect();
+        if build.missing.iter().all(|why| said_for_held.contains(why)) {
+            return Err(NotTranslated::NeedsDevices(
+                build.held.into_keys().collect(),
+            ));
+        }
+        return Err(NotTranslated::Untranslatable(build.missing));
     }
     let name = setup["alias"]
         .as_str()
@@ -402,8 +465,9 @@ pub fn translate(
     {
         flow["description"] = json!(clip(description, 500));
     }
-    serde_json::from_value::<Flow>(flow)
-        .map_err(|why| vec![format!("Irori couldn't make a flow of it: {why}")])
+    serde_json::from_value::<Flow>(flow).map_err(|why| {
+        NotTranslated::Untranslatable(vec![format!("Irori couldn't make a flow of it: {why}")])
+    })
 }
 
 fn clip(text: &str, most: usize) -> String {
@@ -571,6 +635,8 @@ struct Build<'h, 'a> {
     wires: Vec<Value>,
     /// Each part that can't be translated, said for the owner.
     missing: Vec<String>,
+    /// Entities whose devices are held (their `unique_id`), each with what was said of it.
+    held: BTreeMap<String, String>,
     count: BTreeMap<&'static str, usize>,
 }
 
@@ -600,6 +666,9 @@ impl Build<'_, '_> {
         match self.home.entity(ha) {
             Ok(entity) => Some(entity),
             Err(why) => {
+                if let Some(unique) = self.home.held(ha) {
+                    self.held.insert(unique.to_owned(), why.clone());
+                }
                 self.miss(why);
                 None
             }

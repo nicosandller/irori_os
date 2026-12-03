@@ -390,7 +390,8 @@ pub fn ConnectHomeAssistant(
             let mut forget = serde_json::Map::new();
             forget.insert("url".into(), "".into());
             let _ = api::set_extension_settings(ID, &forget).await;
-            match api::uninstall_extension(ID).await {
+            // Nothing was switched off yet, so there is nothing to undo: no need to force it.
+            match api::uninstall_extension(ID, false).await {
                 Ok(()) => {
                     let _ = installed_here.try_set(false);
                     let _ = working.try_set(None);

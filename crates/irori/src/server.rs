@@ -1167,12 +1167,31 @@ struct AddFound {
     /// isn't among what the extension is holding (added a moment ago, or gone) is passed over.
     #[serde(default)]
     devices: Option<Vec<DeviceId>>,
+    /// Only the found devices that bring any of these entities (by the extension's
+    /// `unique_id`s): what an extension's page asks for when something it brings over needs
+    /// them (`docs/specs/automations.md` §B4).
+    #[serde(default)]
+    entities: Option<Vec<irori_types::UniqueId>>,
+    /// Says which devices would be added, adding none, so they can be named before anyone says
+    /// yes.
+    #[serde(default)]
+    preview: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct AddedFound {
     /// How many devices joined the home.
     added: usize,
+    /// For a preview: the devices that would be added.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    would_add: Option<Vec<FoundName>>,
+}
+
+/// A found device, named for the owner to say yes to.
+#[derive(Debug, Serialize)]
+struct FoundName {
+    id: DeviceId,
+    name: String,
 }
 
 /// Adds every device one extension has found and is holding ("Add all"), or the ones chosen of
@@ -1190,9 +1209,33 @@ async fn add_found_devices(
     let core = &state.0.core;
     let protocol = request.protocol;
     trail.target(protocol.as_str());
+    let held = match &request.entities {
+        Some(entities) => core.held_bringing(&protocol, entities),
+        None => core.held_devices(),
+    };
+    if request.preview {
+        let would_add = held
+            .into_iter()
+            .filter(|device| device.protocol == protocol)
+            .filter(|device| {
+                request
+                    .devices
+                    .as_ref()
+                    .is_none_or(|chosen| chosen.contains(&device.id))
+            })
+            .map(|device| FoundName {
+                id: device.id,
+                name: device.name.as_str().to_owned(),
+            })
+            .collect();
+        return Json(AddedFound {
+            added: 0,
+            would_add: Some(would_add),
+        })
+        .into_response();
+    }
     // Each with how many entities it brings, for adding them a few at a time.
-    let found: Vec<(DeviceId, usize)> = core
-        .held_devices()
+    let found: Vec<(DeviceId, usize)> = held
         .into_iter()
         .filter(|device| device.protocol == protocol)
         .filter(|device| {
@@ -1210,7 +1253,11 @@ async fn add_found_devices(
             .any(|id| id.as_str() == protocol.as_str());
         return if known {
             // Nothing to add, and nothing written.
-            Json(AddedFound { added: 0 }).into_response()
+            Json(AddedFound {
+                added: 0,
+                would_add: None,
+            })
+            .into_response()
         } else {
             refused(
                 StatusCode::NOT_FOUND,
@@ -1221,7 +1268,11 @@ async fn add_found_devices(
     match state.0.config.add_devices(core, &found).await {
         Ok(()) => {
             trail.detail(found.len().to_string());
-            Json(AddedFound { added: found.len() }).into_response()
+            Json(AddedFound {
+                added: found.len(),
+                would_add: None,
+            })
+            .into_response()
         }
         Err(e) => edit_failed(e),
     }
@@ -2979,7 +3030,17 @@ async fn install_url(State(state): State<AppState>, Json(body): Json<InstallUrl>
 
 /// Uninstalls an extension, and removes every device it brought in with it: installing it again
 /// starts from nothing in the home, with everything it finds listed under "+ Add device".
-async fn uninstall(State(state): State<AppState>, Path(id): Path<ExtensionId>) -> Response {
+///
+/// One that changed things outside Irori (its manifest says `tidies_up`) undoes them first. If
+/// it can't, nothing is removed, and the answer says `undo_failed` with its reason, so the page
+/// can offer `?force=true`: removed anyway, leaving those changes as they are. Uninstalling
+/// never becomes impossible because the other system is gone.
+async fn uninstall(
+    State(state): State<AppState>,
+    Path(id): Path<ExtensionId>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let force = query.as_deref() == Some("force=true");
     let claim = match state
         .0
         .host
@@ -2992,8 +3053,23 @@ async fn uninstall(State(state): State<AppState>, Path(id): Path<ExtensionId>) -
     // stopped but its devices still in the home.
     tokio::spawn(async move {
         let _claim = claim;
-        if let Err(why) = state.0.host.uninstall(&id).await {
-            return refused(StatusCode::BAD_REQUEST, why);
+        match state.0.host.uninstall(&id, force).await {
+            Ok(()) => {}
+            Err(irori_core::NotRemoved::NotUndone(why)) => {
+                #[derive(Debug, Serialize)]
+                struct UndoFailed {
+                    error: String,
+                    code: &'static str,
+                }
+                let failed = UndoFailed {
+                    error: why,
+                    code: "undo_failed",
+                };
+                return (StatusCode::CONFLICT, Json(failed)).into_response();
+            }
+            Err(irori_core::NotRemoved::Failed(why)) => {
+                return refused(StatusCode::BAD_REQUEST, why);
+            }
         }
         let Ok(protocol) = irori_types::ProtocolId::try_from(id.as_str()) else {
             return StatusCode::NO_CONTENT.into_response();
@@ -6098,6 +6174,7 @@ mod tests {
                     irori_protocol::Incoming::Ask(ask) => {
                         ask.reply(Err("the mesh answers no questions".into()));
                     }
+                    irori_protocol::Incoming::Removing(removing) => removing.reply(Ok(())),
                 }
             }
             Ok(())
@@ -7635,6 +7712,42 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["added"], 0, "{body}");
         assert_eq!(held("mesh"), left);
+
+        // By the entities they bring, as an extension's page asks: first named, nothing added.
+        let every = ["bulb_switch", "sleepy_switch", "stuck_switch", "hub_switch"];
+        let (status, body) = server
+            .json(
+                "POST",
+                "/api/devices/add",
+                serde_json::json!({"protocol": "mesh", "entities": every, "preview": true}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["added"], 0, "{body}");
+        let mut named: Vec<String> = body["would_add"]
+            .as_array()
+            .expect("named")
+            .iter()
+            .map(|device| device["id"].as_str().expect("an id").to_owned())
+            .collect();
+        named.sort();
+        assert_eq!(named, left, "only those still held");
+        assert_eq!(held("mesh"), left, "a preview adds nothing");
+        // Then added, and an entity no held device brings is passed over.
+        let (status, body) = server
+            .json(
+                "POST",
+                "/api/devices/add",
+                serde_json::json!({
+                    "protocol": "mesh",
+                    "entities": ([&every[..], &["nothing_brings_this"]].concat()),
+                }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["added"], left.len(), "{body}");
+        assert!(body.get("would_add").is_none(), "{body}");
+        assert!(held("mesh").is_empty());
         host.shutdown().await;
         Ok(())
     }

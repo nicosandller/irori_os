@@ -36,7 +36,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 pub use clock::{Clock, SystemClock};
 pub use events::Event;
-pub use host::{ExtensionHost, InboundLink, PackageClaim, PackageWork, Timing, Underway};
+pub use host::{
+    ExtensionHost, InboundLink, NotRemoved, PackageClaim, PackageWork, Timing, Underway,
+};
 pub use people::{NOTE_ACTIONS, Notes, Person};
 pub use reach::{Reach, Rooms, Seen};
 pub use services::{CallError, Command};
@@ -76,6 +78,10 @@ pub const PICTURE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an extension asking another waits for the answer: the one asked may have to read
 /// it from the system it bridges (`docs/specs/protocols.md` §5.5).
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long an extension that tidies up before it's removed may take (`docs/specs/protocols.md`
+/// §5.6): it may have to reach the system it bridges, once per thing it undoes.
+pub const TIDY_UP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long an extension's page waits for its engine to answer. Longer than a service call: a
 /// backtest replays a day of history (`docs/specs/automations.md` §B3).
@@ -203,6 +209,10 @@ pub struct ExtensionInfo {
     /// served: it's the core's to check.
     #[serde(skip)]
     pub answers: Vec<ExtensionId>,
+    /// Whether it's asked to tidy up before it's removed (the manifest's `tidies_up`). Not
+    /// served: it's the core's to act on.
+    #[serde(skip)]
+    pub tidies_up: bool,
 }
 
 /// An extension's page, as the shell lists it.
@@ -737,6 +747,11 @@ impl Core {
     /// Devices a person has chosen to keep out of the home, to list so they can be let back in.
     pub fn held_devices(&self) -> Vec<HeldDevice> {
         read(&self.0.home).held_devices()
+    }
+
+    /// The held devices of `protocol` that would bring any of `entities` ([`HeldDevice`]).
+    pub fn held_bringing(&self, protocol: &ProtocolId, entities: &[UniqueId]) -> Vec<HeldDevice> {
+        read(&self.0.home).held_bringing(protocol, entities)
     }
 
     pub fn entity_key(&self, id: &EntityId) -> Option<SettingsKey> {
@@ -1354,6 +1369,34 @@ impl Core {
     ) -> Result<(), CallActionError> {
         let asked = irori_protocol::host::incoming_stop(action_id.to_owned());
         self.ask(extension, asked, SERVICE_CALL_TIMEOUT).await
+    }
+
+    /// Asks an extension that is about to be removed to undo what it changed outside Irori, when
+    /// its manifest says `tidies_up` (`docs/specs/protocols.md` §5.6). `Ok` at once for any
+    /// other. An error is the extension's reason it can't go yet: it stays installed.
+    pub async fn tidy_up(&self, extension: &ExtensionId) -> Result<(), String> {
+        let tidies_up = read(&self.0.extensions)
+            .get(extension)
+            .and_then(|overview| overview.info.as_ref())
+            .is_some_and(|info| info.tidies_up);
+        if !tidies_up {
+            return Ok(());
+        }
+        let asked = irori_protocol::host::incoming_removing();
+        self.ask(extension, asked, TIDY_UP_TIMEOUT)
+            .await
+            .map_err(|why| match why {
+                CallActionError::NotRunning(_) => format!(
+                    "`{extension}` has to be running to undo what it changed outside Irori \
+                     before it's removed: turn it on, then remove it. Removing it anyway leaves \
+                     those changes as they are"
+                ),
+                CallActionError::Timeout => format!(
+                    "`{extension}` didn't finish undoing what it changed outside Irori in time, \
+                     so it wasn't removed. Removing it anyway leaves what it didn't undo as it is"
+                ),
+                CallActionError::Failed(why) => why,
+            })
     }
 
     /// Whether removing this device has to unpair it: its protocol's manifest says `unpairs`.

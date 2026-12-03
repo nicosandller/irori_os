@@ -71,6 +71,46 @@ fn bring(setup: Value) -> Result<Flow, Vec<String>> {
         RuleId::try_from("hall_light_on_motion").expect("an id"),
         &home,
     )
+    .map_err(reasons)
+}
+
+/// What the owner is told, whichever way it wasn't translated.
+fn reasons(not: NotTranslated) -> Vec<String> {
+    match not {
+        NotTranslated::Untranslatable(why) => why,
+        NotTranslated::NeedsDevices(entities) => vec![format!("needs devices: {entities:?}")],
+    }
+}
+
+#[test]
+fn an_automation_waiting_only_on_held_devices_says_which() {
+    let registry = registry();
+    let home = Home::new(&registry, brought());
+    let setup = json!({
+        "triggers": [{ "trigger": "state", "entity_id": "binary_sensor.hall_motion", "to": "on" }],
+        "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.kitchen" } }],
+    });
+    let id = || RuleId::try_from("x").expect("an id");
+    assert_eq!(
+        translate(&setup, &automation(), id(), &home).expect_err("the kitchen light is held"),
+        NotTranslated::NeedsDevices(vec!["r-kitchen".to_owned()])
+    );
+    // With something else in the way too, adding devices wouldn't be enough: all is said.
+    let mut both = setup.clone();
+    both["actions"]
+        .as_array_mut()
+        .expect("actions")
+        .push(json!({ "action": "light.turn_on", "target": { "area_id": "hall" } }));
+    let said = reasons(translate(&both, &automation(), id(), &home).expect_err("refused"));
+    assert!(
+        said.iter()
+            .any(|why| why.contains("`light.kitchen` isn't in this home yet")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().any(|why| why.contains("whole area")),
+        "{said:?}"
+    );
 }
 
 #[test]
@@ -287,6 +327,7 @@ fn one_written_in_yaml_without_an_id_cant_come_over() {
         RuleId::try_from("x").expect("an id"),
         &home,
     )
+    .map_err(reasons)
     .expect_err("no id");
     assert!(missing[0].contains("without an `id`"), "{missing:?}");
 }
@@ -460,7 +501,9 @@ fn not_home_isnt_away() {
         })
     };
     let id = || RuleId::try_from("x").expect("an id");
-    let missing = translate(&setup("not_home"), &automation(), id(), &home).expect_err("refused");
+    let missing = translate(&setup("not_home"), &automation(), id(), &home)
+        .map_err(reasons)
+        .expect_err("refused");
     assert!(missing[0].contains("zones"), "{missing:?}");
     translate(&setup("false"), &automation(), id(), &home)
         .expect_err("not a state Home Assistant has");
