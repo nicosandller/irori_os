@@ -269,9 +269,10 @@ fn Frame(id: String) -> impl IntoView {
                         Ok(entity) if !format::readable(entity_format, entity.kind()) => {
                             Ok(serde_json::Value::Array(Vec::new()))
                         }
-                        Ok(entity) => api::entity_history(&entity).await.map(|states| {
+                        Ok(entity) => api::entity_history(&entity).await.map(|history| {
                             serde_json::Value::Array(
-                                states
+                                history
+                                    .states
                                     .iter()
                                     .filter_map(|state| format::state_for(entity_format, state))
                                     .collect(),

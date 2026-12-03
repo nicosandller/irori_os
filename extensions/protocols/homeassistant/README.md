@@ -179,7 +179,8 @@ control devices": every command is then answered "read-only" and no service call
 ```toml
 [homeassistant]
 # Home Assistant's address, as you open it in a browser on this network. With http://, the
-# administrator's token travels unencrypted on your local network.
+# administrator's token travels unencrypted on your local network. Left out or empty: the Home
+# Assistant on this machine, at http://127.0.0.1:8123.
 url = "https://homeassistant.local:8123"
 # In Home Assistant, as an administrator: your profile → Security → Long-lived access tokens →
 # Create token. A secret: kept in secrets.toml and never shown again.
@@ -198,7 +199,15 @@ include_areas = []
 exclude_areas = []
 ```
 
-Until `url` and `token` are given, the extension waits in "needs setup". The address has to be on
+Until `token` is given, the extension waits in "needs setup". With `url` left out or empty, it
+connects to the Home Assistant on this machine, at `http://127.0.0.1:8123`, so Irori installed
+beside Home Assistant needs no address (`docs/beside-home-assistant.md`). Over loopback the token
+never leaves the machine, though another program on it could take port 8123 while Home Assistant
+is stopped: on a machine others use too, prefer `https://127.0.0.1:8123` with its certificate. If
+nothing answers there, the extension's page says so and asks for the address; it never looks
+anywhere else on its own. A token saved without an address belongs to that one: typing an
+address later clears it, as for any changed address. The settings page can't save an empty
+field, so to go back to this machine, type `http://127.0.0.1:8123`. The address has to be on
 the local network: a private, loopback or link-local IP address, `localhost`, or a name under
 `.local`, `.home.arpa`, `.internal`, `.lan` or `.home`. A Home Assistant Cloud (Nabu Casa)
 address is refused.
@@ -229,5 +238,6 @@ extension then says so on its page and asks for another token there.
 - A water heater whose modes aren't ones Irori's water heaters have is listed, with its modes.
 - Checking for an update again (`homeassistant.update_entity` isn't the update's own service).
 - History from Home Assistant's recorder (#167), a welcome step for trying Irori this way (#166),
-  warning that a flow and a Home Assistant automation act on the same device (#169), handing a device over from Home Assistant to a native
-  extension (#168), and packaging for Home Assistant OS (#170, #171).
+  warning that a flow and a Home Assistant automation act on the same device (#169), handing a
+  device over from Home Assistant to a native extension (#168), and Irori as a Home Assistant app
+  on Home Assistant OS (#171).

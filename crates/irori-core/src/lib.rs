@@ -1,6 +1,7 @@
 //! The core: registry, live state, events, service calls, and the extension host. Contains no
 //! protocol code; devices arrive through protocols (`docs/specs/protocols.md`).
 
+pub mod behind;
 mod clock;
 mod context_id;
 mod engine;
@@ -451,6 +452,9 @@ struct Shared {
     trusted_with_people: RwLock<Option<people::Trust>>,
     /// Where an engine's remarks go, for the activity log.
     notes: RwLock<Option<Arc<dyn Notes>>>,
+    /// What was lost because Irori fell behind, since this start (issue #97). Written only
+    /// when something is.
+    behind: Mutex<behind::Ledger>,
 }
 
 /// How many lines of an extension's own output are kept. Enough for a stack trace or a
@@ -532,6 +536,7 @@ impl Core {
             people: RwLock::default(),
             trusted_with_people: RwLock::default(),
             notes: RwLock::default(),
+            behind: Mutex::default(),
         }))
     }
 
@@ -541,6 +546,26 @@ impl Core {
 
     pub fn now(&self) -> Timestamp {
         self.0.clock.now()
+    }
+
+    /// Notes that `count` changes, events or reports were lost between `from` and `to` because
+    /// Irori fell behind, for the home page's notice (issue #97). Only for a loss: nothing
+    /// that arrives in time comes here.
+    pub fn fell_behind(&self, lost: behind::Lost, count: u64, from: Timestamp, to: Timestamp) {
+        self.0
+            .behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(lost, count, from, to);
+    }
+
+    /// What was lost since `since`, oldest first. Empty in a home that kept up.
+    pub fn fell_behind_since(&self, since: Timestamp) -> Vec<behind::Episode> {
+        self.0
+            .behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .since(since)
     }
 
     /// A fresh context for something that starts here, e.g. a command from the UI. Use the
@@ -1756,6 +1781,10 @@ impl Core {
             }
         }
         self.store_skips();
+        if dropped > 0 {
+            let now = self.now();
+            self.fell_behind(behind::Lost::Reports, dropped, now, now);
+        }
         if (dropped > 0 || rejected_count > 0)
             && let Some(overview) = write(&self.0.extensions).get_mut(extension)
         {

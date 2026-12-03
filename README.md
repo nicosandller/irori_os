@@ -55,15 +55,21 @@ systemd unit that runs Irori as an unprivileged `irori` user with its data in `/
 `irori uninstall` removes what the installer put down, and leaves a development binary where it
 is.
 
+Already running Home Assistant? [docs/beside-home-assistant.md](docs/beside-home-assistant.md)
+installs Irori on the same machine, next to Home Assistant Container or Core, and connects the
+two with no address to type.
+
 ## First run
 
 ```sh
 irori run                                  # http://127.0.0.1:8480
 ```
 
-Open the page. The welcome asks who you are and for a password; from then on Irori asks who is
-there before it shows anything. Until that owner is set up the home is open, so Irori listens
-only on `127.0.0.1`. To reach it from another device, such as your phone, pass both
+Open the page. The welcome asks first for the setup code Irori prints as it starts (it also keeps
+it in `setup.code` in its data directory; under systemd, `journalctl -u irori` shows it), then
+who you are and for a password; from then on Irori asks who is there before it shows anything.
+Until that owner is set up the home is open to whoever has the code, so Irori listens only on
+`127.0.0.1`. To reach it from another device, such as your phone, pass both
 `--bind 0.0.0.0:8480` and `--allow-unauthenticated-lan`: the first makes Irori listen beyond
 this machine, and the second says you accept that while the home is open. Add `--tls` to serve
 https so the password travels encrypted: Irori makes its own certificate the first time (your
@@ -107,11 +113,12 @@ deployment with a fixed, health-checked port (such as a container) should set
 entities, extensions, `token`, automations and more). `--json` prints one JSON document. See
 [docs/specs/cli.md](docs/specs/cli.md).
 
-**HTTP API.** An unlocked home answers without a token. Once the home has a password, send a
-token made in Settings → Programs:
+**HTTP API.** Until the owner is set up, a home answers whoever has the setup code it printed as
+it started (also in `data/setup.code`). Once the home has a password, send a token made in
+Settings → Programs:
 
 ```sh
-curl -s http://127.0.0.1:8480/api/home
+curl -s -H "x-irori-setup-code: $(cat data/setup.code)" http://127.0.0.1:8480/api/home
 curl -s -H "Authorization: Bearer irori_…" http://127.0.0.1:8480/api/states
 ```
 
@@ -237,8 +244,8 @@ crates/        irori-types, irori-core, irori-protocol, irori-rules, irori-recor
                irori-ha-discovery, irori-helpers, irori-node-runtime, irori-ui-kit,
                irori (the binary), and irori-ui
                (the Leptos web UI: wasm, built by `cargo xtask ui`, outside the workspace)
-extensions/    first-party extensions: automations, demo, and protocols/{cast, esphome,
-               homeassistant, matter, mqtt, onvif, switchbot, tplink, zigbee}
+extensions/    first-party extensions: automations, demo, and protocols/{airgradient, cast,
+               esphome, homeassistant, matter, mqtt, onvif, switchbot, tplink, zigbee}
 extras/        irori-assist (providers and prompts; the control plane is in the default build, weights are not)
 xtask/         repository automation (`cargo xtask …`)
 ```
