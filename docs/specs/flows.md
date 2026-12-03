@@ -157,7 +157,10 @@ Same meaning as rules.md §5, restated for what the engine watches:
 - `state`: fires when the entity's typed value changes and matches `from`/`to` (either may be
   left out, and either may list several values: any one matches), only while available; `for`
   holds the match for that long before firing, resetting if the value leaves what `to` wants (or,
-  with `from` alone, goes back to it) or the entity becomes unavailable. On a numeric
+  with `from` alone, goes back to it) or the entity becomes unavailable. An entity that comes
+  back available with the value it had (a device reconnecting, or every entity after Irori
+  restarts, entities.md §4.6) starts a `for` again as if its value were new, so "no motion for
+  15 minutes" still counts across a restart; a trigger without `for` doesn't fire. On a numeric
   sensor, `above`/`below` fire instead when the reading crosses into that range (rules.md §5.1);
   with `for`, it has to stay in the range, and moving about inside it doesn't reset the timer.
 - `startup`: fires once when the flow is armed after the engine starts.
