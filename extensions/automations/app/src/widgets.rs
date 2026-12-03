@@ -67,3 +67,40 @@ pub fn HandOverWarning(
         </div>
     }
 }
+
+/// The warning before every flow Home Assistant runs is turned on in Irori at once: each one's
+/// automation there is switched off, so none runs twice.
+#[component]
+pub fn HandOverAllWarning(
+    /// The Home Assistant automations that will be switched off, by their `entity_id`s.
+    automations: Vec<String>,
+    #[prop(into)] busy: Signal<bool>,
+    confirm: Callback<()>,
+    cancel: Callback<()>,
+) -> impl IntoView {
+    let count = automations.len();
+    view! {
+        <div class="hand-over" role="alertdialog" aria-label="Run all in Irori">
+            <p>
+                <strong>{format!("Turning these {count} on switches off their automations in Home Assistant")}</strong>
+                ", so none runs twice. Nothing else in Home Assistant changes:"
+            </p>
+            <ul class="mono hand-over-list">
+                {automations.into_iter().map(|automation| view! { <li>{automation}</li> }).collect_view()}
+            </ul>
+            <p class="muted">
+                "Turning a flow off, deleting it, “Give all back to Home Assistant”, or removing "
+                "Irori's Home Assistant extension switches its automation back on. If Irori is "
+                "stopped while they're on, the automations stay off in Home Assistant until Irori "
+                "is back."
+            </p>
+            <div class="row">
+                <button class="btn primary" disabled=move || busy.get()
+                    on:click=move |_| confirm.run(())>
+                    {move || if busy.get() { "Switching them off…" } else { "Switch them off and run all in Irori" }}
+                </button>
+                <button class="btn" disabled=move || busy.get() on:click=move |_| cancel.run(())>"Cancel"</button>
+            </div>
+        </div>
+    }
+}
