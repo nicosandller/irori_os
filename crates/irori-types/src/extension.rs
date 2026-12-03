@@ -341,6 +341,18 @@ pub struct ProtocolContribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 120))]
     pub answer_within_seconds: Option<u32>,
+    /// The extensions that may ask it questions (`docs/specs/protocols.md` §5.5): Automations
+    /// asking a bridge for the other system's own automations, say. The one asked decides who
+    /// may ask; nobody may unless named here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
+    pub answers: Vec<ExtensionId>,
+    /// Whether it changed something outside Irori that it has to undo before it's removed
+    /// (`docs/specs/protocols.md` §5.6): a Home Assistant automation it switched off, say. With
+    /// this set, removing the extension first asks it to tidy up (`removing`), and an error it
+    /// answers keeps it installed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tidies_up: bool,
 }
 
 /// The longest a protocol may say its service calls take. A person pressed something and waits
@@ -364,6 +376,7 @@ impl ProtocolContribution {
                  {MAX_CALL_ANSWER_SECONDS}"
             )));
         }
+        no_duplicates("contributes.protocol.answers", &self.answers)?;
         let action_ids: Vec<&str> = self.actions.iter().map(|a| a.id.as_str()).collect();
         no_duplicates("contributes.protocol.actions ids", &action_ids)?;
         for action in &self.actions {

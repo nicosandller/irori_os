@@ -257,6 +257,11 @@ async fn run(settings: Settings, mut ctx: ProtocolContext) -> Result<(), Protoco
                     Some(irori_protocol::Incoming::Talk(talk)) => {
                         talk.line.end(Some("Zigbee devices have no cameras".into()));
                     }
+                    Some(irori_protocol::Incoming::Ask(ask)) => {
+                        ask.reply(Err("Zigbee answers no questions".into()));
+                    }
+                    // Never sent: its manifest doesn't say `tidies_up`.
+                    Some(irori_protocol::Incoming::Removing(removing)) => removing.reply(Ok(())),
                     None => break Ok(()),
                 }
             }
@@ -873,6 +878,7 @@ mod tests {
                     host::Op::SetHealth(_)
                     | host::Op::SetWaiting(_)
                     | host::Op::SetUnmodeled(_)
+                    | host::Op::SuggestLayout(_)
                     | host::Op::SetNetworks(_)
                     | host::Op::SetActionOpen(_, _)
                     | host::Op::SetAvailableActions(_) => {}

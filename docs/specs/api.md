@@ -41,6 +41,48 @@ browser's cookie. A token is a secret the program was given. The CLI does not se
 header with a token, and a token that tries to change how the home is set up gets the
 same refusal the page's API already returns.
 
+### 1.1 A home with no owner: the setup code
+
+Until the home's owner has a password, it trusts whoever sets it up, and only them. When Irori
+starts with no owner it makes a setup code (`XXXX-XXXX-XXXX`, twelve letters and digits), prints
+it to its terminal and its log, and keeps it in `<data>/setup.code`, readable by Irori's own user
+only. It is the same code from one start to the next until the owner is set up, and then it is
+deleted. Taking the owner's password out of the files makes a new one.
+
+While there is no owner, every address under `/api/` needs the code except `GET /api/health`,
+`GET /api/session` and `POST /api/setup/code`. That is reads as much as changes, and the live
+socket. Without it the answer is `401` and says where the code is. It is sent either way:
+
+| Who | How |
+|---|---|
+| The page | Asks for it on the welcome's first step and sends it to `POST /api/setup/code` (`{ "code": "…" }`). The right code is answered `204` with an `irori_setup` cookie (`HttpOnly`, `SameSite=Strict`, `Secure` with `--tls`, a day long) that carries it from then on; a wrong one is `403`. `GET /api/session` says `"code": true` while this browser has yet to give it |
+| Irori's CLI | `x-irori-setup-code: <code>`. Without `--url` it reads `setup.code` next to the `cli.url` it uses; `--setup-code` (`IRORI_SETUP_CODE`) gives it for a server elsewhere. A file's code is never sent to a `--url` |
+| A program | `x-irori-setup-code: <code>` |
+
+A change sent with the cookie also needs `x-irori-ui: 1`, the setup addresses included, as a
+locked home asks of every change: cookies ignore ports, so the browser would send it to this server from another page on
+the same machine too. A program sending the header doesn't. Wrong codes are counted per machine
+like wrong passwords: after five, `POST /api/setup/code` answers `429` for half a minute, and the
+tries made while waiting aren't written in the activity log.
+
+A code Irori finds as it starts that it can't have made for this home is replaced with a new one:
+one in a data folder that had no database yet, or one other users could read.
+
+Over plain http on the network the code and its cookie travel unencrypted until the owner is set
+up. Set the owner up straight away, or serve with `--tls`. The welcome shows the address it was
+opened at and asks for the code only there: a look-alike page at another address can ask for it
+too, so the address is the thing to check.
+
+A bearer token and an extension's own token are secrets of their own and don't need it. When
+somebody has a password but no owner does (the owner's was taken out of the files), the home asks
+who is there as usual, and only the setup addresses (`/api/setup`, `/api/setup/backup/…`) need
+the code.
+
+The code is there because a home with no owner is the owner's to whoever reaches it, and a web
+page open in the browser of the person installing it can reach it too: by DNS rebinding it gets
+the browser to treat this server as the page's own site, which no `Origin` or header check can
+tell apart. The page can't read the code, which is only where Irori was started.
+
 The API is not open to other websites. There is no CORS header on `/api/…`. A program calls
 Irori directly. A page on another origin cannot.
 
@@ -96,9 +138,66 @@ A service call made with a token is recorded as `origin.type = "api"` and that t
 `/api/dev/…` is gone. The same paths live at `/api/…`, with the same methods and bodies.
 `/api/health`, `/api/session`, and `/api/setup` were already there.
 
+`GET /api/health` is open: anyone who can reach the port may ask it. Besides the version, the
+uptime, the boot id and the database's state, it counts what Irori lost by falling behind since
+this start: `history.dropped_changes` (state changes the recorder couldn't save) and
+`history.missed_events` (the home's events that never reached the recorder). `fell_behind`, absent
+when nothing was lost in the last day, lists the spells in which something was, oldest first:
+`{ "lost", "from", "to", "count" }`, with `lost` one of `history` (changes that aren't in
+history), `automations` (events an automation engine wasn't sent, so a flow may not have run) or
+`reports` (state reports an extension sent faster than the core took them in). Losses within a
+minute of each other are one spell, and the newest 20 of each kind are kept, in memory: a restart
+forgets them. Only counts and times are said, never which entities. Settings shows them as a
+notice beside the System row (issue #97).
+
 `GET /api/home` is the picture the page shows: devices, entities, states, extensions,
 areas, floors, held devices, the floorplan when one has been drawn, and `installs`: the updates
 waiting their turn to install, each with its `entity_id` and how many are `ahead` of it.
+
+`POST /api/devices/add` is `{ "protocol": "<extension id>" }`, for an owner: it adds every device
+that extension has found and is holding (the `held` list; "Add all"), or, with
+`"devices": ["<device id>", …]`, only those of them ("Add selected"; an id that isn't among that
+extension's held devices is passed over), as `PATCH /api/devices/<id>
+{ "added": true }` would one at a time, in a single edit of `devices.toml`
+([config.md](config.md) §3.2). The devices join the home a few hundred events' worth at a time,
+each step waiting for the listeners on the event stream to catch up, so none of them (the history,
+the websocket, an automation engine) falls far enough behind to miss events. A listener that has
+stopped reading altogether is waited for once, for half a second; the remaining steps then go a
+short pause apart instead of waiting on it. That listener misses events, as it would anyway; the
+ones that are reading still miss none. The answer comes once all of them have
+joined. The answer is `{ "added": <how many> }`. With `"entities": ["<unique id>", …]` only the
+held devices that would bring any of those entities (by the extension's own `unique_id`s) are
+added: what an extension's page asks for when something it brings over uses them
+([automations.md](automations.md) §B4). With `"preview": true` nothing is added, and the answer
+names what would be: `{ "added": 0, "would_add": [{ "id", "name" }, …] }`. Devices of other
+extensions are left as they are. An extension that holds nothing answers `{ "added": 0 }` and
+writes nothing; one that isn't installed is `404`. It is written in the activity log as
+`devices_added`, with the extension as its target and the count as its detail.
+
+A device that another extension already reaches ([protocols.md](protocols.md) §6.1) is not in
+`held` and is never added this way. In `devices`, the device it copies carries `also_through`,
+the extensions that reach it too, and a copy that was added before its twin was found carries
+`duplicate_of`. Both are left out when they don't apply, so a home where no extension names
+connections is served exactly as before.
+
+An extension that proposes floors and rooms ([protocols.md](protocols.md) §6.9) carries them in
+`GET /api/home` as `suggested_layout`: `{ "floors"?: [{ "name", "level"? }], "areas"?: [{ "name",
+"floor"? }] }`, holding only the ones the home doesn't have by those names (trimmed, ignoring
+case). Like the rest of `extensions`, it is shown only to someone who sees the whole home, and
+only the owner can accept it. It is left out when there's nothing to bring over, so a home whose
+extensions propose nothing reads as it always did.
+
+`POST /api/extensions/<id>/layout`, with the `suggested_layout` the owner was shown as its body, is
+the owner accepting it. Only what is both in that body and still proposed counts (the same floor at
+the same level, the same room on the same floor), so an extension that changes its proposal after
+the page drew it can't add to what the owner agreed to. It makes those missing
+floors, then those missing rooms, each on the floor it was proposed on, in one edit of `areas.toml`
+([config.md](config.md) §5), and answers `{ "floors": [Floor…], "areas": [Area…] }` with what it
+made. A floor or room that's there already is left exactly as it is. With nothing missing it
+answers both lists empty and writes nothing; an extension that isn't installed is `404`. Devices
+whose `suggested_area` names a new room land in it at once. It is written in the activity log as
+`layout_brought_over`, with the extension as its target and what was made ("2 rooms, 1 floor") as
+its detail.
 
 `GET /api/network` is every running protocol's network map ([protocols.md](protocols.md) §6.8):
 `{ "networks": [{ "extension", "name"?, "detail"?, "scanned_at"?, "nodes", "links" }…] }`, by
@@ -146,9 +245,13 @@ without a speaker. Once open:
 
 A token needs `services:call`, as for a command.
 
-`GET /api/history/<entity_id>` is `{ "entity", "states", "by"?, "truncated"? }`: the last day's
-changes, oldest first, at most 2,000. When the day had more, the oldest are left out and
-`truncated` is `true`, so a chart or a replay knows its start is missing. `by` maps the context of a
+`GET /api/history/<entity_id>` is `{ "entity", "states", "by"?, "truncated"?, "gaps"? }`: the
+last day's changes, oldest first, at most 2,000. When the day had more, the oldest are left out and
+`truncated` is `true`, so a chart or a replay knows its start is missing. `gaps` lists where the
+day has holes because Irori fell behind, `{ "from", "to", "count" }` oldest first: a change of this
+entity the recorder couldn't save, or events the recorder's listener never got, which may have
+been anyone's and so are a hole in every entity's day. Absent when there are none; kept since this
+start. The device page hatches them on the chart and says them over the history. `by` maps the context of a
 command (the `parent_id` of a state change that answered it) to who sent it, when the activity
 log has the command: the owner and a person with the whole home are told the name, a person with
 some rooms is told their own and "someone" for the rest (`docs/specs/access.md` §3.1).

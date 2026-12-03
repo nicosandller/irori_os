@@ -2149,6 +2149,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "irori-protocol-airgradient"
+version = "0.0.0"
+dependencies = [
+ "irori-protocol",
+ "irori-types",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "irori-protocol-cast"
 version = "0.0.0"
 dependencies = [
@@ -2193,6 +2207,30 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "irori-protocol-homeassistant"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "futures-util",
+ "irori-cloud",
+ "irori-protocol",
+ "irori-types",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -5479,7 +5517,9 @@ dependencies = [
  "flate2",
  "irori-flow-types",
  "irori-protocol",
+ "irori-protocol-airgradient",
  "irori-protocol-cast",
+ "irori-protocol-homeassistant",
  "irori-protocol-matter",
  "irori-protocol-mqtt",
  "irori-protocol-onvif",

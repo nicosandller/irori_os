@@ -439,7 +439,9 @@ mod protocol {
                     host::Op::SetWaiting(waiting) => log.waiting = waiting,
                     host::Op::SetAvailableActions(actions) => log.actions = actions,
                     host::Op::SetNetworks(networks) => log.networks = networks,
-                    host::Op::SetUnmodeled(_) | host::Op::SetActionOpen(_, _) => {}
+                    host::Op::SetUnmodeled(_)
+                    | host::Op::SetActionOpen(_, _)
+                    | host::Op::SuggestLayout(_) => {}
                     host::Op::Load(key, reply) => {
                         let _ = reply.send(Ok(log.stored.get(&key).cloned()));
                     }

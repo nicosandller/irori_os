@@ -10,13 +10,13 @@ use std::collections::BTreeMap;
 use irori_flow_types::{Flow, Node, Trigger};
 use irori_flows::engine::next_moment;
 use irori_flows::{sim, validate};
-use irori_protocol::engine::Caller;
+use irori_protocol::engine::{AppRequest, Caller};
 use irori_types::{ContextId, RuleId, Timestamp, UserId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{HISTORY_CAP, Service, a_day_before, brief, history, now};
+use crate::{HISTORY_CAP, Service, a_day_before, brief, history, home_assistant, now};
 
 /// Who is asking, as far as it matters to what they may touch: the home's own owner, or a
 /// regular user and the flows that are theirs (`docs/specs/access.md` §4).
@@ -190,12 +190,22 @@ fn allowed(service: &Service, who: &Who, method: &str, raw: &Value) -> Result<()
 }
 
 /// Whose a flow is, once saved: a new one is the asker's, if they are a regular user; one that
-/// is there keeps its owner, whoever saves it. Never what the page said.
+/// is there keeps its owner, whoever saves it. Never what the page said. The same goes for the
+/// Home Assistant automation it was brought over from: only bringing one over sets that.
 fn stamped(service: &Service, who: &Who, flow: &mut Flow) {
-    flow.owner = match service.store.flow(&flow.id) {
+    let existing = service.store.flow(&flow.id);
+    flow.owner = match existing {
         Some(existing) => existing.owner.clone(),
         None => who.by(),
     };
+    flow.home_assistant = existing.and_then(|existing| existing.home_assistant.clone());
+    // One brought over is turned on only by handing its twin over (`twin`): a save, a version
+    // put back or the assistant leave it as it was.
+    if let Some(existing) = existing
+        && existing.home_assistant.is_some()
+    {
+        flow.enabled = existing.enabled;
+    }
 }
 
 fn params<T: DeserializeOwned>(params: Value) -> Result<T, String> {
@@ -261,6 +271,7 @@ fn propose(service: &Service, who: &Who, raw: Value) -> Result<Value, String> {
     object.remove("groups");
     object.remove("enabled");
     object.remove("owner");
+    object.remove("home_assistant");
     match &id {
         Some(id) => {
             object.entry("id").or_insert_with(|| json!(id));
@@ -383,17 +394,26 @@ pub async fn handle(
 
 async fn ask(service: &mut Service, who: &Who, method: &str, raw: Value) -> Result<Value, String> {
     match method {
-        "flows.list" => answer(json!({
-            "flows": list(service, who),
-            // Files that couldn't be read are the home's to look at.
-            "file_problems": if who.owner {
-                service.store.problems().iter().map(|p| json!({
-                    "file": p.file, "reason": p.reason,
-                })).collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            },
-        })),
+        "flows.list" => {
+            let mut listing = json!({
+                "flows": list(service, who),
+                // Files that couldn't be read are the home's to look at.
+                "file_problems": if who.owner {
+                    service.store.problems().iter().map(|p| json!({
+                        "file": p.file, "reason": p.reason,
+                    })).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
+            });
+            // Said only in a home with the Home Assistant extension (or its devices), so the
+            // page can offer its automations and tell whose flows these are. A home without it
+            // is answered exactly as it was.
+            if home_assistant(service) {
+                listing["home_assistant"] = json!(true);
+            }
+            answer(listing)
+        }
         // One flow written out for the assistant. The core never opens the flow file.
         "flow.brief" => {
             #[derive(Deserialize)]
@@ -837,6 +857,269 @@ async fn ask(service: &mut Service, who: &Who, method: &str, raw: Value) -> Resu
     }
 }
 
+/// Finishes a question about Home Assistant's automations once Home Assistant has answered
+/// (`home_assistant::start` asked it): lists them with the flows brought over from them, or
+/// brings one over, switched off. Nothing in Home Assistant changes either way.
+pub fn finish_fetched(service: &mut Service, fetched: home_assistant::Fetched) {
+    use home_assistant::Fetched;
+    match fetched {
+        Fetched::List {
+            request,
+            list,
+            twins,
+        } => {
+            let switched_off = switched_off(service, &twins);
+            let answer = list.map(|list| {
+                let automations: Vec<Value> = home_assistant::listed(&list)
+                    .into_iter()
+                    .map(|automation| {
+                        let flow = home_assistant::twin_of(service.store.flows(), &automation);
+                        let mut row = json!({
+                            "entity_id": automation.entity_id,
+                            "name": automation.name,
+                            "on": automation.on,
+                            "readable": automation.id.is_some(),
+                        });
+                        if let Some(flow) = flow {
+                            row["flow"] = json!(flow);
+                        }
+                        row
+                    })
+                    .collect();
+                json!({ "automations": automations, "switched_off": switched_off })
+            });
+            request.answer(answer);
+        }
+        Fetched::HandedOver {
+            request,
+            flow,
+            entity_id,
+            answer,
+        } => crate::twin::handed_over(service, request, flow, entity_id, answer),
+        Fetched::GaveBack {
+            request,
+            done,
+            answer,
+        } => crate::twin::gave_back(request, done, answer),
+        Fetched::Twins { twins, looking } => {
+            if looking {
+                service.home_assistant_here = twins.is_ok();
+            }
+            match twins {
+                // Looking only puts things right the first time it finds the extension.
+                Ok(twins) if !looking || !service.twins_reconciled => {
+                    service.twins_reconciled = true;
+                    switched_off(service, &twins);
+                }
+                Ok(_) => {}
+                Err(_) if looking => {}
+                Err(why) => tracing::warn!(%why, "couldn't read what Irori switched off"),
+            }
+        }
+        Fetched::Setup {
+            request,
+            list,
+            automation,
+            setup,
+            asked,
+        } => {
+            let result = bring_over(service, &list, &automation, setup, asked);
+            request.answer(Ok(result));
+        }
+    }
+}
+
+/// What Irori switched off in Home Assistant, each with the flow it's the twin of. One whose
+/// flow is gone or off is asked back: its flow was deleted or turned off while the Home
+/// Assistant extension couldn't be asked, or its file was edited by hand.
+fn switched_off(service: &Service, twins: &Value) -> Vec<Value> {
+    let underway: Vec<&str> = service
+        .twins_underway
+        .iter()
+        .filter_map(|id| service.store.flow(id))
+        .filter_map(|flow| flow.home_assistant.as_ref())
+        .map(|twin| twin.entity_id.as_str())
+        .collect();
+    twins["twins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|held| {
+            let entity_id = held["entity_id"].as_str()?;
+            let flow = service.store.flows().find(|flow| {
+                flow.enabled
+                    && flow
+                        .home_assistant
+                        .as_ref()
+                        .is_some_and(|twin| twin.entity_id == entity_id)
+            });
+            let releasing = held["releasing"].as_bool().unwrap_or(false);
+            if flow.is_none() && !releasing && !underway.contains(&entity_id) {
+                crate::twin::give_back(service, entity_id.to_owned(), None, Value::Null);
+            }
+            let mut row = json!({
+                "entity_id": entity_id,
+                "name": held["name"].as_str().unwrap_or(entity_id),
+                "waiting": releasing || flow.is_none(),
+            });
+            if let Some(flow) = flow {
+                row["flow"] = json!(flow.id);
+            }
+            Some(row)
+        })
+        .collect()
+}
+
+/// The owner's Restore or Forget beside one Irori switched off. Restore turns off the flows
+/// that are its twin's first, so the two never both run, then asks for it back; Forget only
+/// takes it off the list, for one they switched back on in Home Assistant themselves.
+pub fn restore_or_forget(service: &mut Service, request: AppRequest) {
+    let Some(entity_id) = request.params["entity_id"].as_str().map(str::to_owned) else {
+        request.answer(Err("say which automation: `entity_id`".to_owned()));
+        return;
+    };
+    if !home_assistant(service) {
+        request.answer(Err("this home has no Home Assistant".to_owned()));
+        return;
+    }
+    if request.method == home_assistant::FORGET {
+        let client = service.client.clone();
+        let fetched = service.fetched_tx.clone();
+        tokio::spawn(async move {
+            let bridge = irori_types::ExtensionId::try_from("homeassistant").expect("an id");
+            let answer = client
+                .ask_extension(bridge, "twin.forget", json!({ "entity_id": entity_id }))
+                .await
+                .map_err(|why| why.to_string());
+            match answer {
+                Ok(_) => {
+                    let _ = fetched.send(home_assistant::Fetched::GaveBack {
+                        request: Some(request),
+                        done: Value::Null,
+                        answer: Ok(json!({})),
+                    });
+                }
+                Err(why) => request.answer(Err(why)),
+            }
+        });
+        return;
+    }
+    let underway = service.twins_underway.iter().any(|id| {
+        service
+            .store
+            .flow(id)
+            .and_then(|flow| flow.home_assistant.as_ref())
+            .is_some_and(|twin| twin.entity_id == entity_id)
+    });
+    if underway {
+        request.answer(Err(
+            "Home Assistant is still being asked about this automation; try again in a moment"
+                .to_owned(),
+        ));
+        return;
+    }
+    let turned_off: Vec<Flow> = service
+        .store
+        .flows()
+        .filter(|flow| {
+            flow.enabled
+                && flow
+                    .home_assistant
+                    .as_ref()
+                    .is_some_and(|twin| twin.entity_id == entity_id)
+        })
+        .cloned()
+        .map(|mut flow| {
+            flow.enabled = false;
+            flow
+        })
+        .collect();
+    for flow in &turned_off {
+        if let Err(why) = service.store.save(flow, now(), None) {
+            request.answer(Err(why));
+            return;
+        }
+    }
+    if !turned_off.is_empty() {
+        service.arm();
+    }
+    let done = json!({ "turned_off": turned_off.iter().map(|f| &f.id).collect::<Vec<_>>() });
+    crate::twin::give_back(service, entity_id, Some(request), done);
+}
+
+/// Brings one automation over, or says why not: `{ "flow": id }` (with `already` when it was
+/// brought over before), or `{ "untranslatable": [why, …] }`, and then nothing is written.
+/// Nothing is written either once the page has stopped waiting.
+fn bring_over(
+    service: &mut Service,
+    list: &Value,
+    automation: &home_assistant::Listed,
+    setup: Result<Value, String>,
+    asked: tokio::time::Instant,
+) -> Value {
+    if let Some(flow) = home_assistant::twin_of(service.store.flows(), automation) {
+        return json!({ "flow": flow, "already": true });
+    }
+    let setup = match setup {
+        Ok(setup) => setup,
+        Err(why) => return json!({ "untranslatable": [why] }),
+    };
+    let id = match home_assistant::free_id(&automation.entity_id, |id| {
+        service.store.flow(id).is_some() || service.store.knows(id)
+    }) {
+        Ok(id) => id,
+        Err(why) => return json!({ "untranslatable": [why] }),
+    };
+    let home = home_assistant::Home::new(&service.registry, home_assistant::brought(list));
+    let mut flow = match home_assistant::translate(&setup, automation, id, &home) {
+        Ok(flow) => flow,
+        Err(home_assistant::NotTranslated::Untranslatable(missing)) => {
+            return json!({ "untranslatable": missing });
+        }
+        // The page asks the owner to add them, then asks again.
+        Err(home_assistant::NotTranslated::NeedsDevices(entities)) => {
+            return json!({ "needs_devices": { "protocol": "homeassistant", "entities": entities } });
+        }
+    };
+    arrange(&mut flow);
+    // Checked against the home as a flow saved from the page is: one that couldn't run here
+    // isn't brought over either.
+    let errors: Vec<String> = service
+        .problems(&flow)
+        .into_iter()
+        .filter(Problem::is_error)
+        .map(|problem| problem.message)
+        .collect();
+    if !errors.is_empty() {
+        return json!({ "untranslatable": errors });
+    }
+    // Checked last, just before anything is written.
+    if asked.elapsed() > home_assistant::SAVE_WITHIN {
+        return json!({ "untranslatable": [
+            "Irori took too long to get to it, so nothing was brought over; try again"
+        ] });
+    }
+    if let Err(why) = service.store.save(&flow, now(), None) {
+        return json!({ "untranslatable": [why] });
+    }
+    service.arm();
+    json!({ "flow": flow.id })
+}
+
+/// Whether the home has Home Assistant: its extension answered when last looked for, or some
+/// of its devices are in the home.
+pub(crate) fn home_assistant(service: &Service) -> bool {
+    service.home_assistant_here || bridged(&service.registry)
+}
+
+/// Whether any entity of the home came through the Home Assistant extension.
+pub(crate) fn bridged(registry: &irori_rules::MapRegistry) -> bool {
+    registry
+        .entities
+        .values()
+        .any(|entity| entity.protocol.as_str() == "homeassistant")
+}
+
 fn list(service: &Service, who: &Who) -> Vec<FlowSummary> {
     let armed = service.engine.armed();
     service
@@ -872,6 +1155,10 @@ fn list(service: &Service, who: &Who) -> Vec<FlowSummary> {
                 active_runs: service.engine.running(&flow.id),
                 triggers: flow.nodes.values().filter(|n| n.is_trigger()).count(),
                 nodes: flow.nodes.len(),
+                home_assistant: flow
+                    .home_assistant
+                    .as_ref()
+                    .map(|twin| twin.entity_id.clone()),
             }
         })
         .collect()

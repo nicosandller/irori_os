@@ -721,6 +721,7 @@ impl World {
             serial_number: Some(vin.to_owned()),
             suggested_area: None,
             via_device_unique_id: UniqueId::try_from(ACCOUNT_DEVICE).ok(),
+            connections: Vec::new(),
         };
         let mut entities = vehicle::entities(&slot.reading);
         entities.push(entity::button(
@@ -782,6 +783,7 @@ impl World {
             serial_number: None,
             suggested_area: None,
             via_device_unique_id: UniqueId::try_from(ACCOUNT_DEVICE).ok(),
+            connections: Vec::new(),
         };
         let mut entities = energy::entities(&slot.site, &slot.reading);
         let refresh = prices.call(Endpoint::LiveStatus) + prices.call(Endpoint::EnergyHistory);

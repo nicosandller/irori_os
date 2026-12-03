@@ -317,6 +317,8 @@ impl World {
             Incoming::Picture(picture) => picture.reply(Err("Tesla has no cameras here".into())),
             Incoming::Live(live) => live.feed.end(Some("Tesla has no cameras here".into())),
             Incoming::Talk(talk) => talk.line.end(Some("Tesla has no cameras here".into())),
+            Incoming::Ask(ask) => ask.reply(Err("Tesla answers no other extension".into())),
+            Incoming::Removing(removing) => removing.reply(Ok(())),
         }
     }
 
@@ -511,6 +513,7 @@ impl World {
             serial_number: None,
             suggested_area: None,
             via_device_unique_id: None,
+            connections: Vec::new(),
         };
         if !reading::describe(
             &self.ctx,

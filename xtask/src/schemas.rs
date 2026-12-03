@@ -73,6 +73,10 @@ fn extension_config_schemas() -> Vec<(&'static str, schemars::Schema)> {
             schemars::schema_for!(irori_protocol_cast::settings::Settings),
         ),
         (
+            "extensions/protocols/homeassistant",
+            schemars::schema_for!(irori_protocol_homeassistant::settings::Settings),
+        ),
+        (
             "extensions/protocols/matter",
             schemars::schema_for!(irori_protocol_matter::settings::Settings),
         ),
@@ -87,6 +91,10 @@ fn extension_config_schemas() -> Vec<(&'static str, schemars::Schema)> {
         (
             "extensions/protocols/tesla",
             schemars::schema_for!(irori_protocol_tesla::settings::Settings),
+        ),
+        (
+            "extensions/protocols/airgradient",
+            schemars::schema_for!(irori_protocol_airgradient::settings::Settings),
         ),
         (
             "extensions/protocols/tplink",

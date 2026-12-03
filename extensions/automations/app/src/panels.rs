@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use irori_flow_types::api::{Backtest, RunSummary, TestRequest, Timeline, VersionEntry};
-use irori_flow_types::trace::{NearMiss, RunRecord, Step};
+use irori_flow_types::trace::{NearMiss, NearMissKind, RunRecord, Step};
 use irori_flow_types::{Flow, NodeId};
 use irori_types::EntityId;
 use leptos::prelude::*;
@@ -136,6 +136,22 @@ fn RunList() -> impl IntoView {
             }).collect_view()}
         })}
         <h2>"Runs"</h2>
+        // The newest time Irori fell behind and this flow may have missed its trigger: a run
+        // that should be in this list may not be (issue #97). Nothing when it never did.
+        {move || misses.with(|misses| {
+            misses
+                .iter()
+                .filter(|miss| miss.kind == NearMissKind::Missed)
+                .max_by_key(|miss| miss.at)
+                .map(|miss| view! {
+                    <div class="problem warning" role="note">
+                        {format!(
+                            "{}: Irori fell behind and this flow may have missed its trigger, so a run may be missing here. The near-miss below says what it was watching.",
+                            time::when(&miss.at)
+                        )}
+                    </div>
+                })
+        })}
         {move || match runs.get() {
             None => view! { <p class="muted">"Loading…"</p> }.into_any(),
             Some(Err(why)) => view! { <div class="problem">{why}</div> }.into_any(),
@@ -155,7 +171,7 @@ fn RunList() -> impl IntoView {
             }).collect_view().into_any(),
         }}
         <h2 style="margin-top:1rem">"Near-misses"</h2>
-        <p class="muted" style="font-size:.8rem">"Times it nearly ran: refused because a run was going, a hold that reset, a sensor that dropped off."</p>
+        <p class="muted" style="font-size:.8rem">"Times it nearly ran: refused because a run was going, a hold that reset, a sensor that dropped off, Irori falling behind."</p>
         {move || {
             let misses = misses.get();
             if misses.is_empty() {
@@ -668,7 +684,7 @@ pub fn Why() -> impl IntoView {
 
     #[derive(Clone)]
     enum Row {
-        Change(irori_types::EntityState),
+        Change(Box<irori_types::EntityState>),
         Miss(NearMiss),
         Run(RunSummary),
     }
@@ -687,7 +703,7 @@ pub fn Why() -> impl IntoView {
             Err(why) => view! { <div class="problem">{why}</div> }.into_any(),
             Ok(timeline) => {
                 let mut rows: Vec<(irori_types::Timestamp, Row)> = Vec::new();
-                rows.extend(timeline.changes.into_iter().map(|c| (c.last_updated, Row::Change(c))));
+                rows.extend(timeline.changes.into_iter().map(|c| (c.last_updated, Row::Change(Box::new(c)))));
                 rows.extend(timeline.near_misses.into_iter().map(|m| (m.at, Row::Miss(m))));
                 rows.extend(timeline.runs.into_iter().map(|r| (r.started_at, Row::Run(r))));
                 rows.sort_by_key(|(at, _)| std::cmp::Reverse(*at));

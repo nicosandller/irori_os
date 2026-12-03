@@ -12,7 +12,7 @@ use std::time::Duration;
 use irori_protocol::Builtin;
 use irori_protocol::host::{HostEnd, Op, Reports, connect};
 use irori_protocol::{
-    ExtProcess, FromExt, IncomingAction, IncomingCall, ProcessGroup, ToExt, spawn,
+    ExtProcess, FromExt, IncomingAction, IncomingCall, MAX_LINE, ProcessGroup, ToExt, spawn,
 };
 
 use crate::engine::EngineLink;
@@ -40,6 +40,11 @@ pub struct Timing {
     pub healthy_after: Duration,
     /// How long a protocol gets to finish after being told to stop.
     pub stop_grace: Duration,
+    /// How often a process that answers pings is pinged.
+    pub ping_every: Duration,
+    /// How long a process that answers pings may say nothing, pongs included, before it's taken
+    /// for hung, its entities are marked unavailable and it's restarted.
+    pub quiet_for: Duration,
 }
 
 impl Timing {
@@ -53,12 +58,17 @@ impl Timing {
             ("max_retry", self.max_retry),
             ("healthy_after", self.healthy_after),
             ("stop_grace", self.stop_grace),
+            ("ping_every", self.ping_every),
+            ("quiet_for", self.quiet_for),
         ];
         if let Some((name, _)) = named.iter().find(|(_, d)| *d > Self::MAX) {
             return Err(format!("timing: {name} must be at most 24 hours"));
         }
         if self.first_retry.is_zero() || self.first_retry > self.max_retry {
             return Err("timing: first_retry must be above zero and at most max_retry".into());
+        }
+        if self.ping_every.is_zero() || self.ping_every >= self.quiet_for {
+            return Err("timing: ping_every must be above zero and below quiet_for".into());
         }
         Ok(())
     }
@@ -71,6 +81,8 @@ impl Default for Timing {
             max_retry: Duration::from_secs(5 * 60),
             healthy_after: Duration::from_secs(10 * 60),
             stop_grace: Duration::from_secs(5),
+            ping_every: Duration::from_secs(30),
+            quiet_for: Duration::from_secs(90),
         }
     }
 }
@@ -262,6 +274,24 @@ impl HostInner {
     }
 }
 
+/// Why an extension wasn't uninstalled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRemoved {
+    /// It couldn't undo what it changed outside Irori (its manifest says `tidies_up`), and says
+    /// why. Uninstalling it anyway leaves that as it is.
+    NotUndone(String),
+    /// Removing it failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotUndone(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 impl ExtensionHost {
     /// Starts every built-in, each supervised in its own task. Fails if two share an id.
     pub fn start(core: &Core, builtins: Vec<Builtin>, timing: Timing) -> Result<Self, String> {
@@ -439,7 +469,22 @@ impl ExtensionHost {
     }
 
     /// Stops the extension, removes its devices, forgets it, and deletes its package directory.
-    pub async fn uninstall(&self, id: &ExtensionId) -> Result<(), String> {
+    /// One whose manifest says `tidies_up` is asked to undo what it changed outside Irori first.
+    /// If it can't, nothing is removed and [`NotRemoved::NotUndone`] says why, unless `anyway`:
+    /// then it's removed all the same, and what it couldn't undo stays as it is out there (the
+    /// owner was told what, by the refusal they chose to override).
+    pub async fn uninstall(&self, id: &ExtensionId, anyway: bool) -> Result<(), NotRemoved> {
+        if let Err(why) = self.inner.core.tidy_up(id).await {
+            if !anyway {
+                return Err(NotRemoved::NotUndone(why));
+            }
+            tracing::warn!(extension = %id, %why, "removed anyway, without undoing what it changed outside Irori");
+        }
+        self.remove(id).await.map_err(NotRemoved::Failed)
+    }
+
+    /// The removal itself, once tidying up is done or skipped.
+    async fn remove(&self, id: &ExtensionId) -> Result<(), String> {
         let task = {
             let mut running = self
                 .inner
@@ -854,6 +899,8 @@ async fn supervise(
             engine: false,
             answers_page: false,
             answer_within_seconds: contribution.answer_within_seconds,
+            answers: contribution.answers.clone(),
+            tidies_up: contribution.tidies_up,
         },
     );
 
@@ -966,6 +1013,7 @@ async fn supervise(
                 core.mark_unavailable(&protocol);
                 core.set_waiting(&extension, Vec::new());
                 core.set_unmodeled(&extension, Vec::new());
+                core.set_layout(&extension, irori_types::SuggestedLayout::default());
                 core.set_networks(&extension, Vec::new());
                 core.set_available_actions(&extension, Vec::new());
                 match outcome {
@@ -1385,6 +1433,8 @@ async fn supervise_package(
                 engine: false,
                 answers_page: false,
                 answer_within_seconds: None,
+                answers: Vec::new(),
+                tidies_up: false,
             },
         );
         if !has_app {
@@ -1464,6 +1514,10 @@ async fn supervise_package(
             answers_page: manifest.answers_its_page(),
             answer_within_seconds: contribution
                 .and_then(|contribution| contribution.answer_within_seconds),
+            answers: contribution
+                .map(|contribution| contribution.answers.clone())
+                .unwrap_or_default(),
+            tidies_up: contribution.is_some_and(|contribution| contribution.tidies_up),
         },
     );
 
@@ -1543,6 +1597,8 @@ async fn supervise_package(
                 .outgoing
                 .send(ToExt::Hello {
                     settings: ready.started_with.clone(),
+                    // The websocket has pings of its own.
+                    pings: false,
                 })
                 .await
                 .is_err()
@@ -1603,6 +1659,7 @@ async fn supervise_package(
             if let Err(reason) = outgoing
                 .deliver(ToExt::Hello {
                     settings: started_with.clone(),
+                    pings: true,
                 })
                 .await
             {
@@ -1703,6 +1760,7 @@ async fn supervise_package(
         }
         core.set_waiting(&extension, Vec::new());
         core.set_unmodeled(&extension, Vec::new());
+        core.set_layout(&extension, irori_types::SuggestedLayout::default());
         core.set_networks(&extension, Vec::new());
         core.set_available_actions(&extension, Vec::new());
         // The pump already asked a process to stop, and may have killed it. Say it once more
@@ -1839,11 +1897,30 @@ impl Reader {
 const OUTPUT_CLOSED: &str = "the extension closed its output";
 
 /// Reads one line of an extension's stdout as a message, in the host's words when it fails.
-async fn read_message(stdout: &mut BufReader<ChildStdout>) -> Result<FromExt, String> {
-    let mut line = String::new();
-    match stdout.read_line(&mut line).await {
+///
+/// No further than [`MAX_LINE`], the same bound the extension's side reads to: a line longer
+/// than any message ends the extension rather than being held whole in the core's memory.
+async fn read_message(
+    stdout: &mut BufReader<impl tokio::io::AsyncRead + Unpin>,
+) -> Result<FromExt, String> {
+    use tokio::io::AsyncReadExt as _;
+    // Bytes, so a line cut at the bound inside a character is too long rather than bad UTF-8;
+    // the JSON reader checks the UTF-8 of a line that fits.
+    let mut line = Vec::new();
+    // One byte past the bound: the newline after a line of exactly the bound, or the first byte
+    // that makes a line too long.
+    match (&mut *stdout)
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .await
+    {
         Ok(0) => Err(OUTPUT_CLOSED.to_owned()),
-        Ok(_) => serde_json::from_str(line.trim()).map_err(|e| format!("invalid message: {e}")),
+        Ok(n) if n > MAX_LINE && line.last() != Some(&b'\n') => {
+            Err(format!("a message longer than {MAX_LINE} bytes"))
+        }
+        Ok(_) => {
+            serde_json::from_slice(line.trim_ascii()).map_err(|e| format!("invalid message: {e}"))
+        }
         Err(error) => Err(error.to_string()),
     }
 }
@@ -1874,6 +1951,79 @@ impl Outgoing {
                 .map_err(|_| "the program hung up".to_owned()),
         }
     }
+}
+
+/// Writes `message` to the extension from `drive`, waiting at most `within` when it's set.
+///
+/// A process that has stopped reading fills its pipe, and a write with no deadline would then
+/// wait for good: `drive` would hear nothing more and never get to the ping that notices the
+/// hang (issue #98). A write that waits out its deadline ends the process as hung.
+async fn send(
+    outgoing: &mut Outgoing,
+    group: &mut Option<ProcessGroup>,
+    child: &mut Option<Child>,
+    message: ToExt,
+    within: Option<Duration>,
+) -> Result<(), Outcome> {
+    let Some(within) = within else {
+        return outgoing.deliver(message).await.map_err(Outcome::Ended);
+    };
+    match tokio::time::timeout(within, outgoing.deliver(message)).await {
+        Ok(sent) => sent.map_err(Outcome::Ended),
+        Err(_) => Err(end_hung(
+            group,
+            child,
+            format!(
+                "the extension stopped reading: a message to it waited {} s",
+                within.as_secs()
+            ),
+        )),
+    }
+}
+
+/// Ends a process taken for hung, at once. Asking it to stop would go down the same stuck
+/// pipe. Its entities go unavailable and it restarts, as after a crash.
+fn end_hung(
+    group: &mut Option<ProcessGroup>,
+    child: &mut Option<Child>,
+    reason: String,
+) -> Outcome {
+    if let Some(group) = group.as_mut() {
+        group.kill();
+    }
+    if let Some(child) = child.as_mut() {
+        let _ = child.start_kill();
+    }
+    Outcome::Ended(reason)
+}
+
+/// How long one write to the extension may wait before the process is taken for hung, or
+/// `None` to wait as long as it takes.
+///
+/// `timing` is `None` for a program that dialed in, which has the websocket's own pings.
+/// `answers_pings` is false for an extension that never said it answers them: one built before
+/// pings, or in another language without them. `heard_at` is when it last said anything.
+fn write_deadline(
+    timing: Option<Timing>,
+    answers_pings: bool,
+    heard_at: Instant,
+) -> Option<Duration> {
+    // Only for one that said it answers pings: the others behave as before.
+    let timing = timing.filter(|_| answers_pings)?;
+    // What's left of its quiet window: the loop hears nothing while a write waits, so this is
+    // the same "nothing from it for `quiet_for`" the ping checks. But never less than
+    // `ping_every`: a write is taken for a hang only once it has itself waited, on a process
+    // that read nothing in that time. How long the process has been quiet is the ping's to
+    // judge, and a write that met a briefly full pipe the moment the window ran out would
+    // otherwise end a process that was still reading. A hung process with a full pipe is then
+    // ended at most two `ping_every` after its window: the ping's own tick can come up to one
+    // late, and a write started just before it waits one more.
+    Some(
+        timing
+            .quiet_for
+            .saturating_sub(heard_at.elapsed())
+            .max(timing.ping_every),
+    )
 }
 
 impl Incoming {
@@ -2013,6 +2163,18 @@ async fn pass_talk(stream: u64, mut audio: mpsc::Receiver<Vec<u8>>, out: mpsc::S
 }
 
 fn action_message(id: u64, incoming: &IncomingAction) -> ToExt {
+    if incoming.removing() {
+        return ToExt::Removing { id };
+    }
+    if let Some((from, method, params)) = incoming.asking() {
+        return ToExt::AppRequest {
+            id,
+            method: method.to_owned(),
+            params: params.clone(),
+            caller: None,
+            from: Some(from.to_owned()),
+        };
+    }
     if let Some(unique_id) = incoming.picturing() {
         return ToExt::CameraPicture {
             id,
@@ -2073,6 +2235,21 @@ async fn drive(
     let mut next_call: u64 = 0;
     let mut next_action: u64 = 0;
     let child = &mut link.child;
+    // A process that answers pings is pinged, and taken for hung once it has said nothing,
+    // pongs included, for `quiet_for` (issue #98). One that never said it answers is left
+    // alone: an extension built before pings, or written in another language without them.
+    // A program that dialed in has the websocket's pings instead (`timing` is `None`).
+    let mut answers_pings = false;
+    let mut heard_at = Instant::now();
+    let ping_every = timing.map_or(Timing::MAX, |timing| timing.ping_every);
+    let mut ping = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // After anything is written, the next turn is the extension's: what it has said is read
+    // before anything more is written and before the ping weighs how long it has been quiet.
+    // Without it, changes always waiting to go out to an engine would leave its pongs unread,
+    // and it would be taken for hung while it was answering. Outside that turn writes come
+    // first, as before, so an extension that talks without pause can't hold up commands either.
+    let mut listen = false;
 
     let why = loop {
         tokio::select! {
@@ -2096,16 +2273,45 @@ async fn drive(
             () = async {
                 let _ = disabled.wait_for(|disabled| disabled.contains(extension)).await;
             } => break Outcome::Disabled,
-            Some(incoming) = calls.recv() => {
+            // Before the writes: a timer, it can't hold them up, and below them a steady stream
+            // of changes would keep it from ever running.
+            _ = ping.tick(), if answers_pings && !listen => {
+                let Some(timing) = timing else { continue };
+                let quiet = heard_at.elapsed();
+                // One that has spoken lately has shown it's there; only a quiet one is asked.
+                if quiet < timing.ping_every {
+                    continue;
+                }
+                // Not stale: the turn before this one read whatever it had said.
+                if quiet >= timing.quiet_for {
+                    return end_hung(&mut link.group, child, format!(
+                        "the extension stopped answering: nothing from it for {} s",
+                        timing.quiet_for.as_secs()
+                    ));
+                }
+                listen = true;
+                // A hung process stops reading too: the deadline keeps a full pipe from
+                // holding this write for good.
+                if let Err(outcome) = send(
+                    &mut link.outgoing, &mut link.group, child, ToExt::Ping {}, write_deadline(Some(timing), answers_pings, heard_at),
+                ).await {
+                    return outcome;
+                }
+            }
+            Some(incoming) = calls.recv(), if !listen => {
+                listen = true;
                 let id = next_call;
                 next_call += 1;
                 let call = incoming.call.clone();
                 pending_calls.insert(id, incoming);
-                if let Err(reason) = link.outgoing.deliver(ToExt::ServiceCall { id, call }).await {
-                    return Outcome::Ended(reason);
+                if let Err(outcome) = send(
+                    &mut link.outgoing, &mut link.group, child, ToExt::ServiceCall { id, call }, write_deadline(timing, answers_pings, heard_at),
+                ).await {
+                    return outcome;
                 }
             }
-            Some(incoming) = actions.recv() => {
+            Some(incoming) = actions.recv(), if !listen => {
+                listen = true;
                 let id = next_action;
                 next_action += 1;
                 let message = if incoming.talking() {
@@ -2131,11 +2337,14 @@ async fn drive(
                     pending_actions.insert(id, incoming);
                     message
                 };
-                if let Err(reason) = link.outgoing.deliver(message).await {
-                    return Outcome::Ended(reason);
+                if let Err(outcome) = send(
+                    &mut link.outgoing, &mut link.group, child, message, write_deadline(timing, answers_pings, heard_at),
+                ).await {
+                    return outcome;
                 }
             }
-            _ = sweep.tick(), if !live_feeds.is_empty() => {
+            _ = sweep.tick(), if !listen && !live_feeds.is_empty() => {
+                listen = true;
                 let unwatched: Vec<u64> = live_feeds
                     .iter()
                     .filter(|(_, feed)| feed.is_closed())
@@ -2143,29 +2352,43 @@ async fn drive(
                     .collect();
                 for stream in unwatched {
                     live_feeds.remove(&stream);
-                    if let Err(reason) = link.outgoing.deliver(ToExt::LiveStop { stream }).await {
-                        return Outcome::Ended(reason);
+                    if let Err(outcome) = send(
+                        &mut link.outgoing, &mut link.group, child, ToExt::LiveStop { stream }, write_deadline(timing, answers_pings, heard_at),
+                    ).await {
+                        return outcome;
                     }
                 }
             }
-            Some(message) = talk_out.recv() => {
+            Some(message) = talk_out.recv(), if !listen => {
+                listen = true;
                 if let ToExt::TalkStop { stream } = &message {
                     talk_lines.remove(stream);
                 }
-                if let Err(reason) = link.outgoing.deliver(message).await {
-                    return Outcome::Ended(reason);
+                if let Err(outcome) = send(
+                    &mut link.outgoing, &mut link.group, child, message, write_deadline(timing, answers_pings, heard_at),
+                ).await {
+                    return outcome;
                 }
             }
-            message = engine.next_outgoing(core) => {
+            message = engine.next_outgoing(core), if !listen => {
+                listen = true;
                 if let Some(message) = message
-                    && let Err(reason) = link.outgoing.deliver(message).await
+                    && let Err(outcome) = send(
+                        &mut link.outgoing, &mut link.group, child, message, write_deadline(timing, answers_pings, heard_at),
+                    ).await
                 {
-                    return Outcome::Ended(reason);
+                    return outcome;
                 }
             }
             msg = link.incoming.take() => {
+                listen = false;
                 match msg {
+                    Ok(FromExt::Pong {}) => {
+                        heard_at = Instant::now();
+                        answers_pings = true;
+                    }
                     Ok(from) => {
+                        heard_at = Instant::now();
                         let from = match engine.handle(core, extension, from) {
                             Some(from) => from,
                             None => continue,
@@ -2175,8 +2398,11 @@ async fn drive(
                             &mut pending_actions, &mut live_feeds, &mut talk_lines,
                         ).await {
                             Ok(Some(reply)) => {
-                                if let Err(reason) = link.outgoing.deliver(reply).await {
-                                    return Outcome::Ended(reason);
+                                listen = true;
+                                if let Err(outcome) = send(
+                                    &mut link.outgoing, &mut link.group, child, reply, write_deadline(timing, answers_pings, heard_at),
+                                ).await {
+                                    return outcome;
                                 }
                             }
                             Ok(None) => {}
@@ -2186,6 +2412,8 @@ async fn drive(
                     Err(reason) => return Outcome::Ended(exited_instead(child, reason).await),
                 }
             }
+            // The extension's turn, and it had nothing to say: writes may go again.
+            () = std::future::ready(()), if listen => listen = false,
         }
     };
 
@@ -2375,6 +2603,11 @@ async fn apply_from_ext(
             core.apply_op(extension, protocol, kinds, Op::SetUnmodeled(unmodeled));
             Ok(None)
         }
+        FromExt::SuggestLayout { floors, areas } => {
+            let layout = irori_types::SuggestedLayout { floors, areas };
+            core.apply_op(extension, protocol, kinds, Op::SuggestLayout(layout));
+            Ok(None)
+        }
         FromExt::SetNetworks { networks } => {
             core.apply_op(extension, protocol, kinds, Op::SetNetworks(networks));
             Ok(None)
@@ -2483,6 +2716,17 @@ async fn apply_from_ext(
             }
             Ok(None)
         }
+        // A protocol's answer to another extension's question; an engine's page's answers are
+        // taken by `EngineLink::handle` before they get here.
+        FromExt::AppAnswer { id, value, error } => {
+            if let Some(incoming) = pending_actions.remove(&id) {
+                incoming.reply_answer(match error {
+                    None => Ok(value.unwrap_or(serde_json::Value::Null)),
+                    Some(error) => Err(error),
+                });
+            }
+            Ok(None)
+        }
         // Answered by `EngineLink::handle` before they get here.
         FromExt::GetRegistry { .. }
         | FromExt::GetStates { .. }
@@ -2491,7 +2735,9 @@ async fn apply_from_ext(
         | FromExt::Note { .. }
         | FromExt::Subscribe { .. }
         | FromExt::CallService { .. }
-        | FromExt::AppAnswer { .. } => Ok(None),
+        | FromExt::AskExtension { .. } => Ok(None),
+        // Counted by `drive` before it gets here; one that arrives late has nothing to answer.
+        FromExt::Pong {} => Ok(None),
     }
 }
 
@@ -2522,6 +2768,105 @@ async fn reply_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line longer than any message is refused as too long, not read whole and then found
+    /// not to be a message; what comes before it and the pipe's end read as they did.
+    #[tokio::test]
+    async fn a_line_longer_than_any_message_is_refused_without_being_held() {
+        let mut said = br#"{"type":"remove_device","id":1,"unique_id":"lamp"}"#.to_vec();
+        said.push(b'\n');
+        said.extend(vec![b'x'; MAX_LINE + 10]);
+        let mut stdout = BufReader::new(said.as_slice());
+        assert!(matches!(
+            read_message(&mut stdout).await,
+            Ok(FromExt::RemoveDevice { .. })
+        ));
+        let error = read_message(&mut stdout).await.expect_err("too long");
+        assert!(error.contains("longer than"), "{error}");
+
+        let mut ended = BufReader::new(&b""[..]);
+        assert_eq!(
+            read_message(&mut ended).await.expect_err("closed"),
+            OUTPUT_CLOSED
+        );
+    }
+
+    /// A message of exactly `MAX_LINE` bytes, its newline not counted, is read; one byte more
+    /// is refused as too long.
+    #[tokio::test]
+    async fn a_message_of_exactly_max_line_is_read_and_one_byte_more_is_not() {
+        fn line_of(len: usize) -> Vec<u8> {
+            let (start, end) = (r#"{"type":"app_answer","id":1,"error":""#, r#""}"#);
+            let mut line = start.as_bytes().to_vec();
+            line.resize(len - end.len(), b'x');
+            line.extend_from_slice(end.as_bytes());
+            line.push(b'\n');
+            line
+        }
+        let at_limit = line_of(MAX_LINE);
+        let mut stdout = BufReader::new(at_limit.as_slice());
+        let read = read_message(&mut stdout).await;
+        assert!(
+            matches!(read, Ok(FromExt::AppAnswer { .. })),
+            "{:.200}",
+            format!("{read:?}")
+        );
+
+        let over = line_of(MAX_LINE + 1);
+        let mut stdout = BufReader::new(over.as_slice());
+        let error = read_message(&mut stdout).await.expect_err("too long");
+        assert!(error.contains("longer than"), "{error}");
+    }
+
+    /// A line cut at the bound in the middle of a character is too long, not bad UTF-8.
+    #[tokio::test]
+    async fn a_line_cut_inside_a_character_is_too_long() {
+        let mut line = br#"{"type":"app_answer","id":1,"error":""#.to_vec();
+        line.resize(MAX_LINE, b'x');
+        // `é` is two bytes; the bound falls between them.
+        line.extend_from_slice("é\"}\n".as_bytes());
+        let mut stdout = BufReader::new(line.as_slice());
+        let error = read_message(&mut stdout).await.expect_err("too long");
+        assert!(error.contains("longer than"), "{error}");
+    }
+
+    /// A line that fits but isn't UTF-8 is refused as an invalid message.
+    #[tokio::test]
+    async fn a_line_that_fits_but_isnt_utf8_is_an_invalid_message() {
+        let mut stdout =
+            BufReader::new(&b"{\"type\":\"app_answer\",\"id\":1,\"error\":\"\xff\"}\n"[..]);
+        let error = read_message(&mut stdout).await.expect_err("not UTF-8");
+        assert!(error.starts_with("invalid message"), "{error}");
+    }
+
+    /// However long a process that answers pings has been quiet, a write to it gets at least
+    /// `ping_every` before it's taken for hung: being quiet is the ping's to judge, and a write
+    /// with no time at all would end a process that is reading, the moment its pipe was briefly
+    /// full ("a message to it waited 0 s").
+    #[tokio::test(start_paused = true)]
+    async fn a_write_waits_at_least_ping_every_however_quiet_the_process() {
+        let timing = Timing::default();
+        let heard_at = Instant::now();
+        assert_eq!(
+            write_deadline(Some(timing), true, heard_at),
+            Some(timing.quiet_for),
+            "just heard: the whole quiet window"
+        );
+        tokio::time::advance(timing.quiet_for - timing.ping_every / 2).await;
+        assert_eq!(
+            write_deadline(Some(timing), true, heard_at),
+            Some(timing.ping_every),
+            "what's left of the window, but not less than ping_every"
+        );
+        tokio::time::advance(timing.quiet_for * 10).await;
+        assert_eq!(
+            write_deadline(Some(timing), true, heard_at),
+            Some(timing.ping_every),
+            "the window long spent: still ping_every, never zero"
+        );
+        assert_eq!(write_deadline(Some(timing), false, heard_at), None);
+        assert_eq!(write_deadline(None, true, heard_at), None);
+    }
 
     #[test]
     fn an_extension_line_keeps_its_own_level_and_loses_its_own_timestamp() {

@@ -43,6 +43,7 @@ pub fn Extensions() -> impl IntoView {
         catalog,
         trouble,
         lost: StoredValue::new(None),
+        anyway: RwSignal::new(None),
     };
     let reload = move || {
         spawn_local(async move {
@@ -152,7 +153,31 @@ pub fn Extensions() -> impl IntoView {
             "and anything it brought in. Building takes a few minutes, and leaving this page "
             "doesn't stop it."
         </p>
-        {move || trouble.get().map(|why| view! { <p class="banner">{why}</p> })}
+        {move || trouble.get().map(|why| {
+            // An Uninstall refused because the extension couldn't undo what it changed outside
+            // Irori, while that refusal is what's shown: it can be uninstalled anyway.
+            let anyway = watch
+                .anyway
+                .get()
+                .filter(|(_, refused)| *refused == why)
+                .map(|(id, _)| id);
+            view! {
+                <p class="banner">
+                    {why}
+                    {anyway.map(|id| view! {
+                        " "
+                        <button
+                            type="button"
+                            class="danger ext-btn"
+                            disabled=move || busy.get().is_some()
+                            on:click=move |_| act(id.clone(), Do::UninstallAnyway, busy, watch, trouble, false, updating)
+                        >
+                            "Uninstall anyway"
+                        </button>
+                    })}
+                </p>
+            }
+        })}
 
         <div class="ext-controls">
             <input
@@ -683,6 +708,8 @@ enum Do {
     /// Replace the installed version with the catalog's, keeping everything else.
     Update,
     Uninstall,
+    /// Uninstall one that couldn't undo what it changed outside Irori, leaving that as it is.
+    UninstallAnyway,
 }
 
 impl Do {
@@ -705,6 +732,9 @@ struct Watch {
     /// What the last failed refresh said, while it's the trouble shown. Only that is cleared
     /// once the server answers again; an Install's own failure stays until it's dealt with.
     lost: StoredValue<Option<String>>,
+    /// The extension whose Uninstall was refused because it couldn't undo what it changed
+    /// outside Irori, and that refusal: the banner offers to uninstall it anyway.
+    anyway: RwSignal<Option<(String, String)>>,
 }
 
 impl Watch {
@@ -760,8 +790,13 @@ fn act(
         let result = match what {
             Do::Install => api::install_extension(&id, approve_full_access, false).await,
             Do::Update => api::install_extension(&id, approve_full_access, true).await,
-            Do::Uninstall => api::uninstall_extension(&id).await,
+            Do::Uninstall => api::uninstall_extension(&id, false).await,
+            Do::UninstallAnyway => api::uninstall_extension(&id, true).await,
         };
+        let _ = watch.anyway.try_set(match &result {
+            Err(refused) if refused.undo_failed => Some((id.clone(), refused.error.clone())),
+            _ => None,
+        });
         match result {
             Ok(()) => {
                 trouble.set(None);

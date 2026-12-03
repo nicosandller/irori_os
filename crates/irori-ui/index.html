@@ -701,6 +701,11 @@
     @keyframes fell-b { from { color: var(--ember); translate: 0 -.3em; } }
     .badge { color: var(--muted); font: .65rem var(--mono); letter-spacing: .08em;
              text-transform: uppercase; }
+    /* Who runs a device, in a home that has Home Assistant. */
+    .side { display: table; margin: .2rem 0 0; padding: 0 .4rem; border: 1px solid var(--muted);
+            border-radius: 999px; font: .6rem var(--mono); letter-spacing: .06em;
+            text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+    .side.ha { color: var(--fg); border-color: var(--ember); }
     /* Why the last command was refused, on its own line under the row it belongs to. */
     .why { flex-basis: 100%; margin: .15rem 0 0; color: var(--ember); font-size: .8rem; }
 
@@ -1579,6 +1584,14 @@
     .chart-line { fill: none; stroke: var(--ember); stroke-width: 2; stroke-linejoin: round;
                   stroke-linecap: round; }
     .chart-area { fill: var(--ember); opacity: .12; }
+    .history-holes { margin: .25rem .75rem .5rem; }
+    .history-holes p { margin: 0; }
+    .banner.fell-behind { border-color: var(--warn); }
+    .banner.fell-behind ul { margin: .35rem 0; padding-left: 1.1rem; }
+    .banner.fell-behind p { margin: 0; }
+    /* A stretch when Irori fell behind and changes may be missing (issue #97). */
+    .chart-hole { fill: url(#chart-hatch); }
+    #chart-hatch line { stroke: var(--warn); stroke-width: 2; opacity: .55; }
     .arriving .chart-area { animation: settle 400ms var(--ease-out) 200ms backwards; }
     @keyframes settle { from { opacity: 0; } }
     .chart-tick { position: absolute; left: 0; translate: 0 -120%; color: var(--muted);
@@ -2892,6 +2905,9 @@
     /* What a setting is for, in the words its own extension used to describe it. A line under
        the field rather than a `title=` tooltip, which a phone can't show at all. */
     .settings-help { color: var(--muted); font-size: .78rem; line-height: 1.4; }
+    .settings-warning { color: var(--warn); font-size: .78rem; line-height: 1.4; padding: .35rem .55rem;
+                        border-left: 2px solid var(--warn); border-radius: 2px;
+                        background: color-mix(in srgb, var(--warn) 9%, transparent); }
     .settings-required { margin-left: .4rem; color: var(--ember); font: .65rem var(--mono);
                          letter-spacing: .08em; text-transform: uppercase; }
     .settings-field .choices { margin-top: .15rem; }
@@ -2953,6 +2969,8 @@
                              color: var(--muted); }
     .in-home h4 { margin-bottom: .5rem; }
     .found-actions { margin-left: auto; display: flex; gap: .5rem; }
+    .pick-all { display: inline-flex; align-items: center; gap: .4rem; font-size: .8rem;
+                color: var(--muted); cursor: pointer; white-space: nowrap; }
     button.primary { padding: .4rem .85rem; font: inherit; font-size: .85rem; font-weight: 500;
                      color: #fff; background: var(--ember); border: 1px solid var(--ember);
                      border-radius: .4rem; cursor: pointer;
@@ -3081,6 +3099,14 @@
                               border: 1px dashed var(--ember); border-radius: .5rem;
                               animation: rise var(--dur-base) var(--ease-out) backwards; }
     .found .waiting-list li:last-child { border-bottom: 1px dashed var(--ember); }
+
+    /* An extension's floors and rooms, to bring over in one step. */
+    .layout-offer { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap;
+                    padding: .7rem .8rem; margin-bottom: .6rem; background: var(--card);
+                    border: 1px dashed var(--ember); border-radius: .5rem; }
+    .layout-offer-text { flex: 1 1 16rem; min-width: 0; }
+    .layout-offer-text p { margin: 0; }
+    .layout-offer-text p + p { margin-top: .25rem; }
 
     /* What's already in the home: the same card, pointing to the device's page. */
     .home-card .device-card-inner:hover { border-color: var(--ember); }

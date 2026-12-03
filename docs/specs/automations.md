@@ -145,6 +145,7 @@ instead:
 | `get_reach { id, user }` | — (needs `users = true`, §B1) | Where a person stands now: `{ here: bool, name, owner: bool, entities?: [EntityId] }`. `here: false` is a person who was removed. `entities` is what they can see; left out, the whole home. Answered only to an extension that limits what people can do (`docs/specs/access.md` §4.1), and an error to any other |
 | `note { action, target, detail }` | — (needs `users = true`) | No answer. Asks the core to write a line in the activity log as Irori itself: `flow_turned_off` (a flow was running and the home changed under it; `detail` says why) or `flow_handed_over` (its owner was removed). Any other `action` is dropped |
 | `call_service { id, entity_id, command, data?, run_id, parent_id? }` | `services:call` | `null`, or an error |
+| `ask_extension { id, extension, method, params? }` | — (the one asked names this extension in `answers`) | What that extension answers, or an error. Asks another extension about what it bridges: the Automations extension asks the Home Assistant extension for Home Assistant's automations ([protocols.md](protocols.md) §5.5). Sent only when the home has that extension. A core older than 1.9.0 doesn't know it, so an engine that sends it needs `irori = ">=1.9.0"` |
 | `app_answer { id, value?, error? }` | — | (answers `app_request`) |
 
 **Core → extension**
@@ -153,7 +154,7 @@ instead:
 |---|---|
 | `answer { id, value?, error? }` | Reply to any request above |
 | `state_changed { entity_id, old_state?, new_state }` | After `subscribe { states: true }`, for every state change in the home |
-| `registry_changed { missed? }` | After `subscribe { registry: true }`, when an entity or device is added, changed or removed; and after any subscription, when the engine fell too far behind and missed events, with `missed` the number it wasn't sent. A nudge: the engine asks again with `get_registry` and `get_states`. What changed in between is gone, so a trigger that needed it didn't fire: the automations engine logs a `missed` near-miss on each flow whose triggers watch an entity ([flows.md](flows.md) §6) |
+| `registry_changed { missed? }` | After `subscribe { registry: true }`, when an entity or device is added, changed or removed; and after any subscription, when the engine fell too far behind and missed events, with `missed` the number it wasn't sent. A nudge: the engine asks again with `get_registry` and `get_states`. What changed in between is gone, so a trigger that needed it didn't fire: the automations engine logs a `missed` near-miss on each flow whose triggers watch an entity ([flows.md](flows.md) §6). An extension describing a big network sends thousands at once, so the automations engine reads a burst once, a quarter second after the last (at most a second after the first), while it takes state changes as they come. It reads at once when an old reading would be wrong: after `missed`, for a page's question, and for a state that a turned-on flow that can't arm yet watches. |
 | `app_request { id, method, params, caller? }` | The engine's page asked it something (§B3). `caller` is `{ user?, owner }`, put there by the core, never by the page. It is left out when the home's own owner asks. A regular user's question is sent only to an extension with `users = true` that the home trusts with it; an engine that reads no `caller` is therefore never one that could take a regular user for the owner |
 | `registry_changed {}` | (also) whenever a person's rooms or role change, or someone is added or removed: what a flow of theirs may touch is not what it was |
 
@@ -215,9 +216,11 @@ For each running extension with an `app` contribution, the core:
 What the core promises about the static files:
 
 - `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src
-  'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'`, with
-  the server's own address (from the request's `Host`) added beside each `'self'`: in the
-  sandboxed frame Safari and Firefox match `'self'` against the opaque origin, i.e. nothing.
+  'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self';
+  sandbox allow-scripts`, with the server's own address (from the request's `Host`) added beside
+  each `'self'`: in the sandboxed frame Safari and Firefox match `'self'` against the opaque
+  origin, i.e. nothing. `sandbox allow-scripts` repeats the frame's own sandbox, so the page has
+  an origin of its own however it was opened.
 - `Access-Control-Allow-Origin: *` **on these files only** — the page runs in a sandboxed frame
   with an opaque origin, so its own script, wasm and stylesheet fetches are cross-origin. Never
   on `/api/…`. The API is not open to other websites (`docs/specs/api.md`).
@@ -248,6 +251,7 @@ Page → shell: `{ irori: 1, id, op, args }`. Shell → page: `{ irori: 1, id, v
 | `registry` | `registry:read` | Entities, devices and areas as the shell has them |
 | `states` | `states:read` | Current states |
 | `history` `{ entity_id }` | `history:read` | The last day of one entity's changes |
+| `add_devices` `{ protocol, entities }` | the owner | Devices the page needs that `protocol` found and is holding, by the entities of theirs it uses. The shell names them in its own window, which the page can't draw over or answer for, and adds them only if the owner says yes (`POST /api/devices/add` with `entities`, [api.md](api.md) §3). Answers `{ added }`, or an error when the owner said no. Nothing is asked when none of them is held |
 | `navigate` `{ path }` | — | Updates the address bar's `/apps/<id>/<path>`, so back/forward and deep links work |
 | `log` `"…"` | — | Writes a line to the shell's console, unanswered: how a page reports its own crash |
 
