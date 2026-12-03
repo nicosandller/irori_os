@@ -111,7 +111,11 @@ the websocket, an automation engine) falls far enough behind to miss events. A l
 stopped reading altogether is waited for once, for half a second; the remaining steps then go a
 short pause apart instead of waiting on it. That listener misses events, as it would anyway; the
 ones that are reading still miss none. The answer comes once all of them have
-joined. The answer is `{ "added": <how many> }`. Devices of other
+joined. The answer is `{ "added": <how many> }`. With `"entities": ["<unique id>", …]` only the
+held devices that would bring any of those entities (by the extension's own `unique_id`s) are
+added: what an extension's page asks for when something it brings over uses them
+([automations.md](automations.md) §B4). With `"preview": true` nothing is added, and the answer
+names what would be: `{ "added": 0, "would_add": [{ "id", "name" }, …] }`. Devices of other
 extensions are left as they are. An extension that holds nothing answers `{ "added": 0 }` and
 writes nothing; one that isn't installed is `404`. It is written in the activity log as
 `devices_added`, with the extension as its target and the count as its detail.

@@ -674,6 +674,54 @@ pub async fn add_found_devices(
     })
 }
 
+/// A found device, named for the owner to say yes to.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FoundName {
+    pub id: DeviceId,
+    pub name: String,
+}
+
+/// The devices `extension` has found and is holding that would bring any of `entities` (by its
+/// `unique_id`s), added only once the owner says yes ([`add_found_devices`]).
+pub async fn found_bringing(
+    extension: &ExtensionId,
+    entities: &[String],
+) -> Result<Vec<FoundName>, String> {
+    #[derive(Serialize)]
+    struct Preview<'a> {
+        protocol: &'a str,
+        entities: &'a [String],
+        preview: bool,
+    }
+    #[derive(Deserialize)]
+    struct Previewed {
+        #[serde(default)]
+        would_add: Vec<FoundName>,
+    }
+    let response = post("/api/devices/add")
+        .json(&Preview {
+            protocol: extension.as_str(),
+            entities,
+            preview: true,
+        })
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(unreachable)?;
+    if response.ok() {
+        return response
+            .json::<Previewed>()
+            .await
+            .map(|previewed| previewed.would_add)
+            .map_err(|e| e.to_string());
+    }
+    let status = response.status();
+    Err(match response.json::<Refused>().await {
+        Ok(refused) => refused.error,
+        Err(_) => format!("Irori refused that ({status})"),
+    })
+}
+
 /// Why a device wasn't removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoveFailed {

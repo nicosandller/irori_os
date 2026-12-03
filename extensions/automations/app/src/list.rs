@@ -522,10 +522,46 @@ fn AddFromHomeAssistant(panel: HaPanel, brought: Callback<()>) -> impl IntoView 
     };
     let add_all = move |ids: Vec<String>| {
         spawn_local(async move {
+            // Those that need devices wait, so the owner is asked about all their devices once.
+            let mut waiting: Vec<(String, api::NeedsDevices)> = Vec::new();
             for (n, entity_id) in ids.iter().enumerate() {
                 let _ = adding_all.try_set(Some(format!("Adding {} of {}…", n + 1, ids.len())));
                 let answer = api::bring_over(entity_id).await;
+                if let Ok(api::BroughtOver {
+                    needs_devices: Some(needs),
+                    ..
+                }) = &answer
+                {
+                    waiting.push((entity_id.clone(), needs.clone()));
+                    continue;
+                }
                 let _ = results.try_update(|all| all.insert(entity_id.clone(), answer));
+            }
+            if let Some((_, first)) = waiting.first() {
+                let mut entities: Vec<String> = waiting
+                    .iter()
+                    .flat_map(|(_, needs)| needs.entities.iter().cloned())
+                    .collect();
+                entities.sort();
+                entities.dedup();
+                let needs = api::NeedsDevices {
+                    protocol: first.protocol.clone(),
+                    entities,
+                };
+                let _ = adding_all.try_set(Some("Asking to add their devices…".to_owned()));
+                let added = api::add_devices(&needs).await;
+                for (n, (entity_id, _)) in waiting.iter().enumerate() {
+                    let _ = adding_all.try_set(Some(format!(
+                        "Adding {} of {} that needed devices…",
+                        n + 1,
+                        waiting.len()
+                    )));
+                    let answer = match &added {
+                        Ok(_) => api::once_added(entity_id).await,
+                        Err(why) => Err(api::not_added(why.clone())),
+                    };
+                    let _ = results.try_update(|all| all.insert(entity_id.clone(), answer));
+                }
             }
             let _ = adding_all.try_set(None);
             brought.run(());
@@ -557,8 +593,9 @@ fn AddFromHomeAssistant(panel: HaPanel, brought: Callback<()>) -> impl IntoView 
                                 "Each is added as a flow that's off, under “Run by Home Assistant”: "
                                 "Home Assistant keeps running its own. Only when you turn the flow on "
                                 "does Irori run it and switch Home Assistant's off, after asking you. "
-                                "If anything in one can't be done by a flow yet, it isn't added, and "
-                                "you're told why."
+                                "If it uses devices that aren't in your home yet, Irori asks to add "
+                                "them too. If anything in one can't be done by a flow yet, it isn't "
+                                "added, and you're told why."
                             </p>
                             {move || match found.get() {
                                 None => view! { <p class="muted">"Asking Home Assistant…"</p> }.into_any(),
@@ -648,7 +685,7 @@ fn HaRow(
         let entity_id = entity_id.clone();
         busy.set(true);
         spawn_local(async move {
-            let answer = api::bring_over(&entity_id).await;
+            let answer = api::bring_over_adding_devices(&entity_id).await;
             let made = matches!(&answer, Ok(done) if done.flow.is_some());
             let _ = busy.try_set(false);
             let _ = results.try_update(|all| all.insert(entity_id, answer));

@@ -724,6 +724,11 @@ impl Core {
         read(&self.0.home).held_devices()
     }
 
+    /// The held devices of `protocol` that would bring any of `entities` ([`HeldDevice`]).
+    pub fn held_bringing(&self, protocol: &ProtocolId, entities: &[UniqueId]) -> Vec<HeldDevice> {
+        read(&self.0.home).held_bringing(protocol, entities)
+    }
+
     pub fn entity_key(&self, id: &EntityId) -> Option<SettingsKey> {
         read(&self.0.home).entity_key(id)
     }

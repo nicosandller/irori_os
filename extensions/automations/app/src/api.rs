@@ -28,7 +28,8 @@ pub struct Listing {
     pub flows: Vec<FlowSummary>,
     #[serde(default)]
     pub file_problems: Vec<FileProblem>,
-    /// Whether Home Assistant's devices are in this home, so flows say they are Irori's.
+    /// Whether this home has Home Assistant (its extension, or its devices), so its automations
+    /// are offered and flows say whose they are.
     #[serde(default)]
     pub home_assistant: bool,
 }
@@ -116,14 +117,73 @@ pub struct BroughtOver {
     pub already: bool,
     #[serde(default)]
     pub untranslatable: Vec<String>,
+    /// Everything else could come over, but devices it uses aren't in the home yet.
+    #[serde(default)]
+    pub needs_devices: Option<NeedsDevices>,
 }
 
+/// The devices something brought over needs, by the entities of theirs it uses.
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+pub struct NeedsDevices {
+    pub protocol: String,
+    pub entities: Vec<String>,
+}
+
+/// Brings one over as it is: one that needs devices added says so, and nothing is made.
 pub async fn bring_over(entity_id: &str) -> Result<BroughtOver, String> {
     call(
         "home_assistant.bring_over",
         json!({ "entity_id": entity_id }),
     )
     .await
+}
+
+/// Asks Irori to add the devices `needs` names. Irori names them in its own window and adds
+/// them only if the owner says yes; answers how many were added.
+pub async fn add_devices(needs: &NeedsDevices) -> Result<usize, String> {
+    let args = serde_json::to_value(needs).map_err(|e| e.to_string())?;
+    let answer = bridge().call("add_devices", args).await?;
+    Ok(answer["added"].as_u64().unwrap_or(0) as usize)
+}
+
+/// Brings one over, first adding the devices it uses that aren't in the home yet, once the
+/// owner says yes to them.
+pub async fn bring_over_adding_devices(entity_id: &str) -> Result<BroughtOver, String> {
+    let first = bring_over(entity_id).await?;
+    let Some(needs) = first.needs_devices.clone() else {
+        return Ok(first);
+    };
+    add_devices(&needs).await.map_err(not_added)?;
+    once_added(entity_id).await
+}
+
+/// What the owner is told when the devices weren't added (they said no, or adding failed).
+pub fn not_added(why: String) -> String {
+    let why = if why == DECLINED {
+        "you didn't add the devices it uses".to_owned()
+    } else {
+        format!("its devices couldn't be added: {why}")
+    };
+    format!("Not added: {why}. Home Assistant keeps running it.")
+}
+
+/// What Irori answers when the owner said no to adding the devices.
+const DECLINED: &str = "the devices weren't added";
+
+/// Brings one over again after its devices were added. They reach Automations a moment after
+/// the home, so it's asked again for a few seconds.
+pub async fn once_added(entity_id: &str) -> Result<BroughtOver, String> {
+    for _ in 0..20 {
+        let answer = bring_over(entity_id).await?;
+        if answer.needs_devices.is_none() {
+            return Ok(answer);
+        }
+        gloo_timers::future::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    Err(
+        "Its devices were added, but Automations hasn't seen them yet. Try Add again in a moment."
+            .to_owned(),
+    )
 }
 
 pub async fn list() -> Result<Listing, String> {

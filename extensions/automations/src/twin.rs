@@ -64,7 +64,7 @@ fn ask(
 /// Asks for `entity_id` to be switched back on, answering `request` (if any) once it's asked.
 pub fn give_back(service: &Service, entity_id: String, request: Option<AppRequest>, done: Value) {
     // A home without the Home Assistant extension: removing it switched everything back on.
-    if !crate::rpc::bridged(&service.registry) {
+    if !crate::rpc::home_assistant(service) {
         if let Some(request) = request {
             request.answer(Ok(done));
         }
@@ -87,9 +87,17 @@ pub fn give_back(service: &Service, entity_id: String, request: Option<AppReques
 /// or gone: Irori stopped, or the asker gave up, between the automation going off and its flow
 /// going on. Done once the Home Assistant extension is first seen, and after a failed hand-over.
 pub fn reconcile(service: &Service) {
-    if !crate::rpc::bridged(&service.registry) {
-        return;
-    }
+    ask_twins(service, false);
+}
+
+/// Looks for the Home Assistant extension by reading what Irori switched off there, which it
+/// answers without asking Home Assistant. The first answer is put right as [`reconcile`] does;
+/// no answer means the extension isn't here (or isn't running), and nothing is said.
+pub fn look(service: &Service) {
+    ask_twins(service, true);
+}
+
+fn ask_twins(service: &Service, looking: bool) {
     let client = service.client.clone();
     let fetched = service.fetched_tx.clone();
     tokio::spawn(async move {
@@ -98,7 +106,7 @@ pub fn reconcile(service: &Service) {
             .ask_extension(bridge, "twins.list", json!({}))
             .await
             .map_err(|why| why.to_string());
-        let _ = fetched.send(Fetched::Twins { twins });
+        let _ = fetched.send(Fetched::Twins { twins, looking });
     });
 }
 
@@ -130,7 +138,7 @@ pub fn start(service: &mut Service, request: AppRequest) {
                 )));
                 return;
             }
-            if !crate::rpc::bridged(&service.registry) {
+            if !crate::rpc::home_assistant(service) {
                 request.answer(Err(
                     "the Home Assistant extension isn't here to switch off its automation, so \
                      the flow stays off"
@@ -247,7 +255,7 @@ pub fn gave_back(request: Option<AppRequest>, done: Value, answer: Result<Value,
         Err(why) => {
             done["home_assistant_waiting"] = json!(format!(
                 "the Home Assistant extension couldn't be asked to switch it back on ({why}); \
-                 use Restore under Bring over from Home Assistant once it's running"
+                 use Restore in the Add from Home Assistant window once it's running"
             ));
         }
     }

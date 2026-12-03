@@ -406,9 +406,10 @@ async fn ask(service: &mut Service, who: &Who, method: &str, raw: Value) -> Resu
                     Vec::new()
                 },
             });
-            // Said only in a home Home Assistant's devices came into, so the page can tell whose
-            // flows these are. A home without it is answered exactly as it was.
-            if bridged(&service.registry) {
+            // Said only in a home with the Home Assistant extension (or its devices), so the
+            // page can offer its automations and tell whose flows these are. A home without it
+            // is answered exactly as it was.
+            if home_assistant(service) {
                 listing["home_assistant"] = json!(true);
             }
             answer(listing)
@@ -900,12 +901,21 @@ pub fn finish_fetched(service: &mut Service, fetched: home_assistant::Fetched) {
             done,
             answer,
         } => crate::twin::gave_back(request, done, answer),
-        Fetched::Twins { twins } => match twins {
-            Ok(twins) => {
-                switched_off(service, &twins);
+        Fetched::Twins { twins, looking } => {
+            if looking {
+                service.home_assistant_here = twins.is_ok();
             }
-            Err(why) => tracing::warn!(%why, "couldn't read what Irori switched off"),
-        },
+            match twins {
+                // Looking only puts things right the first time it finds the extension.
+                Ok(twins) if !looking || !service.twins_reconciled => {
+                    service.twins_reconciled = true;
+                    switched_off(service, &twins);
+                }
+                Ok(_) => {}
+                Err(_) if looking => {}
+                Err(why) => tracing::warn!(%why, "couldn't read what Irori switched off"),
+            }
+        }
         Fetched::Setup {
             request,
             list,
@@ -968,7 +978,7 @@ pub fn restore_or_forget(service: &mut Service, request: AppRequest) {
         request.answer(Err("say which automation: `entity_id`".to_owned()));
         return;
     };
-    if !bridged(&service.registry) {
+    if !home_assistant(service) {
         request.answer(Err("this home has no Home Assistant".to_owned()));
         return;
     }
@@ -1063,7 +1073,13 @@ fn bring_over(
     let home = home_assistant::Home::new(&service.registry, home_assistant::brought(list));
     let mut flow = match home_assistant::translate(&setup, automation, id, &home) {
         Ok(flow) => flow,
-        Err(missing) => return json!({ "untranslatable": missing }),
+        Err(home_assistant::NotTranslated::Untranslatable(missing)) => {
+            return json!({ "untranslatable": missing });
+        }
+        // The page asks the owner to add them, then asks again.
+        Err(home_assistant::NotTranslated::NeedsDevices(entities)) => {
+            return json!({ "needs_devices": { "protocol": "homeassistant", "entities": entities } });
+        }
     };
     arrange(&mut flow);
     // Checked against the home as a flow saved from the page is: one that couldn't run here
@@ -1088,6 +1104,12 @@ fn bring_over(
     }
     service.arm();
     json!({ "flow": flow.id })
+}
+
+/// Whether the home has Home Assistant: its extension answered when last looked for, or some
+/// of its devices are in the home.
+pub(crate) fn home_assistant(service: &Service) -> bool {
+    service.home_assistant_here || bridged(&service.registry)
 }
 
 /// Whether any entity of the home came through the Home Assistant extension.

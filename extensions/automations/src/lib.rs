@@ -31,6 +31,8 @@ use crate::store::Store;
 
 /// How often flow files are checked for edits made outside the page.
 const POLL: Duration = Duration::from_secs(2);
+/// How many polls apart the Home Assistant extension is looked for: about every 30 seconds.
+const LOOK_EVERY: u32 = 15;
 
 /// The wall clock. The engine itself never reads it (it's handed "now"); this process does.
 pub fn now() -> Timestamp {
@@ -78,6 +80,9 @@ pub struct Service {
     /// Whether what Irori switched off in Home Assistant was put right since starting
     /// ([`twin::reconcile`]), once the Home Assistant extension is seen.
     pub twins_reconciled: bool,
+    /// Whether the Home Assistant extension answered when last looked for ([`twin::look`]):
+    /// its automations can be brought over before any of its devices are in the home.
+    pub home_assistant_here: bool,
 }
 
 impl Service {
@@ -259,6 +264,7 @@ impl Service {
             kept_running: BTreeSet::new(),
             twins_underway: BTreeSet::new(),
             twins_reconciled: false,
+            home_assistant_here: false,
             fetched_tx,
             fetched: Some(fetched),
         };
@@ -527,7 +533,7 @@ impl Service {
                 home_assistant::start(
                     request,
                     &self.client,
-                    rpc::bridged(&self.registry),
+                    rpc::home_assistant(self),
                     &self.fetched_tx,
                 );
             }
@@ -717,6 +723,7 @@ pub async fn serve(
     mut answers: mpsc::UnboundedReceiver<(u64, Result<(), String>)>,
 ) {
     let mut poll = tokio::time::interval(POLL);
+    let mut ticks: u32 = 0;
     let mut reading = Reading::default();
     let mut fetched = service
         .fetched
@@ -777,10 +784,12 @@ pub async fn serve(
                 reading.read(&mut service, &mut incoming).await;
             }
             _ = poll.tick() => {
-                if !service.twins_reconciled && rpc::bridged(&service.registry) {
-                    service.twins_reconciled = true;
-                    twin::reconcile(&service);
+                // Whether the Home Assistant extension is here is looked at now and then, not
+                // on every question the page asks.
+                if ticks.is_multiple_of(LOOK_EVERY) {
+                    twin::look(&service);
                 }
+                ticks = ticks.wrapping_add(1);
                 if service.store.poll() {
                     for problem in service.store.problems() {
                         tracing::warn!(file = %problem.file, "{}", problem.reason);

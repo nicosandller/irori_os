@@ -97,10 +97,14 @@ Irori doesn't yet warn that a flow and a Home Assistant automation act on the sa
 
 ## Bringing an automation over
 
-On the Automations page, **Bring over from Home Assistant** lists Home Assistant's own
-automations. Bringing one over makes it an Irori flow, **switched off**, that remembers which Home
-Assistant automation it came from (its twin). Home Assistant keeps running its own, and bringing
-one over changes nothing in Home Assistant. When an automation uses something a flow can't do yet (a template, a
+On the Automations page, **+ Add from Home Assistant** opens a window listing Home Assistant's
+own automations, each with **Add**, and **Add all**. It's there as soon as this extension is
+installed, before any of its devices are added. Adding one makes it an Irori flow, **switched
+off**, that remembers which Home Assistant automation it came from (its twin). Home Assistant
+keeps running its own, and adding one changes nothing in Home Assistant. If it uses devices this
+extension found that aren't in your home yet, Irori names them in its own window first and adds
+them only if you say yes. The flows are then listed in two: **Run by Irori** and **Run by Home
+Assistant**, each with a button to move them all. When an automation uses something a flow can't do yet (a template, a
 `choose`, a call on a whole area…), nothing is brought over and every such part is listed. Only
 the home's owner can do this. What translates is in `docs/specs/flows.md` §8.
 
@@ -117,7 +121,7 @@ automation, and the flow stays off unless you confirm. If Home Assistant refuses
 reached, the flow stays off too and you're told why.
 
 - **Turning the flow off, deleting it, or removing this extension switches the twin back on.**
-  Under **Bring over from Home Assistant**, Irori lists what it switched off, each with
+  In the **+ Add from Home Assistant** window, Irori lists what it switched off, each with
   **Restore** (turns its flow off and switches it back on) and **Forget** (only takes it off the
   list, for one you switched back on in Home Assistant yourself).
 - **An automation you had already switched off in Home Assistant is left alone**, and Irori

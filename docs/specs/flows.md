@@ -299,7 +299,7 @@ says what it is about, and a test fails for one that does not. The assistant cal
 
 | Method | Params | Answer |
 |---|---|---|
-| `flows.list` | — | Each flow: id, name, enabled, armed, problems count, last run, near-miss count, and for an owner whose each is (`owner`) |
+| `flows.list` | — | Each flow: id, name, enabled, armed, problems count, last run, near-miss count, and for an owner whose each is (`owner`). In a home with Home Assistant (as `home_assistant.automations` says), `home_assistant: true`, so the page offers its automations and lists flows by who runs them; a home without it is answered as before |
 | `flows.get` | `id` | Definition, version, problems |
 | `flows.validate` | `flow` | Problems |
 | `flow.source` | `id` | The saved flow for the assistant to read and rewrite: the definition without `layout`, `groups` or `enabled`. Missing flow is an error. The core never opens the file |
@@ -320,10 +320,10 @@ says what it is about, and a test fails for one that does not. The assistant cal
 | `clock.holds` | `conditions`: `time` and `sun` conditions | For each, whether it holds right now (`holds`), or `why` that can't be told (no time zone, no location, no sunset at home today, or a window that isn't well formed). With the home's `time_zone`, `location`, `now` and today's `sun`, as `clock.next`. Read-only. It is what colours a window's dot on the canvas, so the dot and a run read the same clock |
 | `live` | `id`, `after?` | What the canvas plays while the flow is open: runs finished and near-misses since `after` (none without it; at most 5 each, oldest first), the triggers holding a `for` and when they'd fire, and `now` to ask with next time |
 | `tests.get` / `tests.save` | `id`, `settings` | How the page last set up a test of this flow (up to 16 KB, kept as given), so it runs again the same way. Deleted with the flow |
-| `home_assistant.automations` | — | Owner only, and only in a home Home Assistant's devices came into. Home Assistant's own automations, read through the Home Assistant extension ([protocols.md](protocols.md) §5.5): each `entity_id`, `name`, `on` (in Home Assistant), `readable` (whether Home Assistant keeps a setup of it to read; one written in YAML without an `id` has none), and `flow` when one was brought over from it; and `switched_off`, what Irori switched off there (each `entity_id`, `name`, `flow` while its flow is on, and `waiting` while it's waiting to be switched back on). Read beside the engine's loop, so flows keep running meanwhile. Reading changes nothing; a twin on the list whose flow is off or gone is asked back |
+| `home_assistant.automations` | — | Owner only, and only in a home with Home Assistant: its extension answered when last looked for (about every 30 seconds, without asking Home Assistant), or its devices are in the home. Its devices needn't be added first. Home Assistant's own automations, read through the Home Assistant extension ([protocols.md](protocols.md) §5.5): each `entity_id`, `name`, `on` (in Home Assistant), `readable` (whether Home Assistant keeps a setup of it to read; one written in YAML without an `id` has none), and `flow` when one was brought over from it; and `switched_off`, what Irori switched off there (each `entity_id`, `name`, `flow` while its flow is on, and `waiting` while it's waiting to be switched back on). Read beside the engine's loop, so flows keep running meanwhile. Reading changes nothing; a twin on the list whose flow is off or gone is asked back |
 | `home_assistant.restore` | `entity_id` | Owner only. Turns off every flow that is that automation's twin, then asks for the automation back on in Home Assistant. `{ turned_off, home_assistant_waiting? }` |
 | `home_assistant.forget` | `entity_id` | Owner only. Takes it off the Home Assistant extension's list without touching Home Assistant: for one the owner switched back on there themselves |
-| `home_assistant.bring_over` | `entity_id` | Owner only, as above. Reads that automation's setup and translates it into a flow (below), switched off, with `home_assistant` set: `{ flow }`, or `{ flow, already: true }` when one was brought over before. When any part can't be said as a flow, or the flow couldn't run in this home, nothing is written: `{ untranslatable: [why, …] }`. Nothing in Home Assistant changes: its automation keeps running |
+| `home_assistant.bring_over` | `entity_id` | Owner only, as above. Reads that automation's setup and translates it into a flow (below), switched off, with `home_assistant` set: `{ flow }`, or `{ flow, already: true }` when one was brought over before. When any part can't be said as a flow, or the flow couldn't run in this home, nothing is written: `{ untranslatable: [why, …] }`. When the only thing in the way is that devices it uses aren't added yet (found by the Home Assistant extension, and held), nothing is written either, and the answer says which: `{ needs_devices: { protocol: "homeassistant", entities: [unique_id, …] } }`. The page asks the shell to add them (`add_devices`, [automations.md](automations.md) §B4), which asks the owner, then asks again. "Add all" asks about every one's devices once. Nothing in Home Assistant changes: its automation keeps running |
 
 **Handing an automation over** (issue #199). The one thing Irori changes in Home Assistant, by
 the owner's choice: when they turn on a flow brought over, after a warning that names the
@@ -372,8 +372,9 @@ would run differently from the whole one Home Assistant keeps running. What tran
   wasn't.
 - `not_home` is refused: it means outside every one of Home Assistant's zones, and Irori only
   knows home or away, so it would match more. `home` comes over.
-- Entities are found through what the Home Assistant extension brought over. One it didn't bring,
-  or one whose device isn't added yet, is said as such.
+- Entities are found through what the Home Assistant extension brought over. One it didn't bring
+  is said as such. One whose device isn't added yet is said as such when something else is in the
+  way too; when it's all that is, the answer is `needs_devices` (above).
 
 Not yet: automations made from a blueprint, templates, `choose`/`if`, `repeat`, `wait_for_trigger`, `wait_template`, `parallel`,
 `variables`, events, calls on a whole area or device, triggers and conditions on attributes, and a
