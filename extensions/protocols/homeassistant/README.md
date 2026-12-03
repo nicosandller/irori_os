@@ -92,10 +92,51 @@ device: **Home Assistant** for what came through here, **Irori** for what one of
 extensions reaches. Automations says its flows are run by Irori. Without this extension nothing is
 labelled: a home with one side has nothing to tell apart.
 
-This extension doesn't read Home Assistant's own automations, or what they act on: Home Assistant
-doesn't give that over the WebSocket reads this extension is limited to (its states name an
-automation but not its targets), so Irori doesn't warn that a flow and a Home Assistant
-automation act on the same device. Tracked in #169.
+Irori doesn't yet warn that a flow and a Home Assistant automation act on the same device
+(#169).
+
+## Bringing an automation over
+
+On the Automations page, **+ Add from Home Assistant** opens a window listing Home Assistant's
+own automations, each with **Add**, and **Add all**. It's there as soon as this extension is
+installed, before any of its devices are added. Adding one makes it an Irori flow, **switched
+off**, that remembers which Home Assistant automation it came from (its twin). Home Assistant
+keeps running its own, and adding one changes nothing in Home Assistant. If it uses devices this
+extension found that aren't in your home yet, Irori names them in its own window first and adds
+them only if you say yes. The flows are then listed in two: **Run by Irori** and **Run by Home
+Assistant**, each with a button to move them all. When an automation uses something a flow can't do yet (a template, a
+`choose`, a call on a whole area…), nothing is brought over and every such part is listed. Only
+the home's owner can do this. What translates is in `docs/specs/flows.md` §8.
+
+This extension answers the Automations extension, and nobody else (its manifest's `answers`). It
+reads two things for it: the automations, from `get_states`, and one automation's setup, from Home
+Assistant's REST API (`GET /api/config/automation/config/<id>`). An automation written in YAML
+without an `id` has no setup there to read, and is listed as such.
+
+### Turning the flow on switches its twin off
+
+So the same light isn't switched by both, **turning a brought-over flow on switches off its twin
+in Home Assistant**, and only that one automation. Irori asks first: the warning names the
+automation, and the flow stays off unless you confirm. If Home Assistant refuses or can't be
+reached, the flow stays off too and you're told why.
+
+- **Turning the flow off, deleting it, or removing this extension switches the twin back on.**
+  In the **+ Add from Home Assistant** window, Irori lists what it switched off, each with
+  **Restore** (turns its flow off and switches it back on) and **Forget** (only takes it off the
+  list, for one you switched back on in Home Assistant yourself).
+- **An automation you had already switched off in Home Assistant is left alone**, and Irori
+  never switches it on.
+- **The list is kept**, so it survives restarts. What Irori couldn't switch back on yet (Home
+  Assistant was away) is switched on as soon as it connects again.
+- **If Irori is stopped while a flow is on, its automation stays off in Home Assistant until
+  Irori is back.** Switch it on in Home Assistant yourself if you stop Irori for good without
+  removing this extension.
+- **Removing this extension** first switches back on everything it switched off. If Home
+  Assistant can't be reached then, Irori says which automations are still off and doesn't
+  remove it yet. **Uninstall anyway** removes it all the same, and those automations stay off in
+  Home Assistant until you switch them on there yourself.
+- With "Let Irori control devices" off, nothing is switched: the flow stays off, and you're told
+  why.
 
 ## Going easy on the core
 
@@ -114,13 +155,19 @@ A big Home Assistant must not crowd out a home's own devices, so this extension 
 
 `dev/ha-load` checks this holds against a fake Home Assistant of 2,000 and 5,000 entities.
 
-## Never changes Home Assistant's setup
+## Never changes Home Assistant's setup, with one exception
 
 What this extension can send is a closed list, checked again before anything leaves: signing in,
 `get_config`, the four registries' `list`, `get_states`, `subscribe_entities`,
 `subscribe_events`, `unsubscribe_events`, `camera/stream` (which only starts a stream to read),
-and `call_service`. It never touches Home Assistant's registries, areas or automations, and it
-can't unpair anything. A test fails if anything else can be sent.
+and `call_service`.
+
+**The one exception**, by your choice: `automation.turn_off` and `automation.turn_on`, each on
+one automation, the twin of a flow you turned on in Irori (above). Nothing else about an
+automation is ever sent, and a test fails if anything else can be. Over HTTP it only reads, with a `GET`, from a closed list of addresses: a
+camera's or image's picture, a camera's live stream, and an automation's setup. It never touches
+Home Assistant's registries or areas, never edits an automation, and it can't unpair anything. A test fails if
+anything else can be sent.
 
 `call_service` does act on your home, and it is **on by default**: a command someone gives in
 Irori goes to that entity, with a service of its own kind. So Irori can switch, unlock, disarm and
@@ -132,7 +179,8 @@ control devices": every command is then answered "read-only" and no service call
 ```toml
 [homeassistant]
 # Home Assistant's address, as you open it in a browser on this network. With http://, the
-# administrator's token travels unencrypted on your local network.
+# administrator's token travels unencrypted on your local network. Left out or empty: the Home
+# Assistant on this machine, at http://127.0.0.1:8123.
 url = "https://homeassistant.local:8123"
 # In Home Assistant, as an administrator: your profile → Security → Long-lived access tokens →
 # Create token. A secret: kept in secrets.toml and never shown again.
@@ -151,7 +199,15 @@ include_areas = []
 exclude_areas = []
 ```
 
-Until `url` and `token` are given, the extension waits in "needs setup". The address has to be on
+Until `token` is given, the extension waits in "needs setup". With `url` left out or empty, it
+connects to the Home Assistant on this machine, at `http://127.0.0.1:8123`, so Irori installed
+beside Home Assistant needs no address (`docs/beside-home-assistant.md`). Over loopback the token
+never leaves the machine, though another program on it could take port 8123 while Home Assistant
+is stopped: on a machine others use too, prefer `https://127.0.0.1:8123` with its certificate. If
+nothing answers there, the extension's page says so and asks for the address; it never looks
+anywhere else on its own. A token saved without an address belongs to that one: typing an
+address later clears it, as for any changed address. The settings page can't save an empty
+field, so to go back to this machine, type `http://127.0.0.1:8123`. The address has to be on
 the local network: a private, loopback or link-local IP address, `localhost`, or a name under
 `.local`, `.home.arpa`, `.internal`, `.lan` or `.home`. A Home Assistant Cloud (Nabu Casa)
 address is refused.
@@ -182,5 +238,6 @@ extension then says so on its page and asks for another token there.
 - A water heater whose modes aren't ones Irori's water heaters have is listed, with its modes.
 - Checking for an update again (`homeassistant.update_entity` isn't the update's own service).
 - History from Home Assistant's recorder (#167), a welcome step for trying Irori this way (#166),
-  warning that a flow and a Home Assistant automation act on the same device (#169), handing a device over from Home Assistant to a native
-  extension (#168), and packaging for Home Assistant OS (#170, #171).
+  warning that a flow and a Home Assistant automation act on the same device (#169), handing a
+  device over from Home Assistant to a native extension (#168), and Irori as a Home Assistant app
+  on Home Assistant OS (#171).

@@ -1445,3 +1445,260 @@ async fn the_list_says_so_only_in_a_home_with_home_assistant() {
     let listed = list_as_owner(&mut service).await;
     assert_eq!(listed["home_assistant"], true, "{listed}");
 }
+
+/// A core in a home Home Assistant's devices came into: its light and motion sensor came through
+/// the Home Assistant extension. It plays that extension too, answering the engine's two
+/// questions about Home Assistant's automations, and passes on what the test sends the engine
+/// (`to_engine`) and the engine's answers to it (`answers`).
+async fn home_assistant_core(
+    stream: tokio::io::DuplexStream,
+    mut to_engine: mpsc::UnboundedReceiver<ToExt>,
+    answers: mpsc::UnboundedSender<FromExt>,
+    asked: mpsc::UnboundedSender<String>,
+) {
+    let (read, mut write) = tokio::io::split(stream);
+    let bridged = |name: &str, unique: &str, capabilities: Capabilities| {
+        let mut entity = entity(name, capabilities);
+        entity.protocol = "homeassistant".parse().expect("valid");
+        entity.unique_id = UniqueId::try_from(unique).expect("valid");
+        entity
+    };
+    let entities = vec![
+        bridged(
+            LIGHT,
+            "r-hall-light",
+            Capabilities::Light(LightCapabilities {
+                brightness: true,
+                color_temp_kelvin: None,
+                rgb: false,
+            }),
+        ),
+        bridged(
+            MOTION,
+            "r-hall-motion",
+            Capabilities::BinarySensor(BinarySensorCapabilities { device_class: None }),
+        ),
+    ];
+    let list = serde_json::json!({
+        "automations": [
+            { "entity_id": "automation.hall_light", "name": "Hall light", "on": true, "id": "1700000000001" },
+        ],
+        "entities": { "light.hall_ceiling": "r-hall-light", "binary_sensor.hall_motion": "r-hall-motion" },
+    });
+    let setup = serde_json::json!({
+        "id": "1700000000001",
+        "alias": "Hall light",
+        "triggers": [{ "trigger": "state", "entity_id": "binary_sensor.hall_motion", "to": "on" }],
+        "actions": [{ "action": "light.turn_on", "target": { "entity_id": "light.hall_ceiling" } }],
+    });
+    let send = |message: &ToExt| {
+        let mut text = serde_json::to_string(message).expect("serializes");
+        text.push('\n');
+        text
+    };
+    write
+        .write_all(b"{\"type\":\"hello\",\"settings\":{}}\n")
+        .await
+        .expect("hello");
+    let mut lines = tokio::io::BufReader::new(read).lines();
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => line,
+                _ => return,
+            },
+            Some(message) = to_engine.recv() => {
+                write.write_all(send(&message).as_bytes()).await.expect("write");
+                continue;
+            }
+        };
+        let message: FromExt = serde_json::from_str(&line).expect("a message");
+        let (id, value) = match &message {
+            FromExt::GetRegistry { id } => (
+                *id,
+                serde_json::json!({ "entities": entities, "timezone": false, "location": false }),
+            ),
+            FromExt::GetStates { id } => (*id, serde_json::json!([])),
+            FromExt::AskExtension {
+                id,
+                extension,
+                method,
+                ..
+            } => {
+                assert_eq!(extension.as_str(), "homeassistant");
+                let _ = asked.send(method.clone());
+                match method.as_str() {
+                    "automations.list" => (*id, list.clone()),
+                    "automation.setup" => (*id, setup.clone()),
+                    other => panic!("asked `{other}`"),
+                }
+            }
+            FromExt::AppAnswer { .. } => {
+                let _ = answers.send(message);
+                continue;
+            }
+            FromExt::Subscribe { id, .. }
+            | FromExt::GetHistory { id, .. }
+            | FromExt::CallService { id, .. } => (*id, serde_json::Value::Null),
+            _ => continue,
+        };
+        let reply = ToExt::Answer {
+            id,
+            value: Some(value),
+            error: None,
+        };
+        write
+            .write_all(send(&reply).as_bytes())
+            .await
+            .expect("write");
+    }
+}
+
+/// Bringing a Home Assistant automation over, from the page's request to the flow on disk
+/// (issue #198): only the owner may, it arrives switched off and remembering its twin, a second
+/// time answers `already` and makes nothing, and the twin survives the page saving the flow and
+/// a suggestion leaving it out.
+#[tokio::test]
+async fn a_home_assistant_automation_is_brought_over_once_and_keeps_its_twin() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir_all(dir.path().join("flows")).expect("mkdir");
+    let (core_end, engine_end) = tokio::io::duplex(1 << 20);
+    let (to_engine, to_engine_rx) = mpsc::unbounded_channel();
+    let (answers_tx, mut answers) = mpsc::unbounded_channel();
+    let (asked_tx, mut asked) = mpsc::unbounded_channel();
+    tokio::spawn(home_assistant_core(
+        core_end,
+        to_engine_rx,
+        answers_tx,
+        asked_tx,
+    ));
+    let (read, write) = tokio::io::split(engine_end);
+    let (_, client, mut incoming) = irori_protocol::engine::connect(read, write)
+        .await
+        .expect("connects");
+    let store = Store::open(dir.path().join("flows"), dir.path().join("data"));
+    let (mut service, _answers) = Service::start(client, store).await.expect("starts");
+
+    // The page asks; the request reaches the service as its loop would hand it over.
+    let mut ask = async |service: &mut Service, id: u64, caller: Caller| -> serde_json::Value {
+        to_engine
+            .send(ToExt::AppRequest {
+                id,
+                method: "home_assistant.bring_over".into(),
+                params: serde_json::json!({ "entity_id": "automation.hall_light" }),
+                caller: Some(caller.clone()),
+                from: None,
+            })
+            .expect("sent");
+        let request = incoming.recv().await.expect("the request");
+        assert!(service.incoming(request).await);
+        if caller.owner {
+            assert!(
+                service.finish_one_fetched().await,
+                "Home Assistant answered"
+            );
+        }
+        match answers.recv().await.expect("an answer") {
+            FromExt::AppAnswer {
+                id: answered,
+                value,
+                error,
+            } => {
+                assert_eq!(answered, id);
+                match error {
+                    Some(error) => serde_json::json!({ "error": error }),
+                    None => value.unwrap_or_default(),
+                }
+            }
+            other => panic!("answered with {other:?}"),
+        }
+    };
+
+    // Someone who isn't the owner is turned away, and Home Assistant isn't asked.
+    let refused = ask(&mut service, 1, leo()).await;
+    assert!(
+        refused["error"].as_str().unwrap_or("").contains("owner"),
+        "{refused}"
+    );
+    assert!(
+        asked.try_recv().is_err(),
+        "nothing was asked of Home Assistant"
+    );
+
+    let made = ask(&mut service, 2, Caller::owner()).await;
+    assert_eq!(made, serde_json::json!({ "flow": "hall_light" }));
+    assert_eq!(asked.recv().await.as_deref(), Some("automations.list"));
+    assert_eq!(asked.recv().await.as_deref(), Some("automation.setup"));
+    let flow = rpc::handle(
+        &mut service,
+        &Caller::owner(),
+        "flows.get",
+        serde_json::json!({ "id": "hall_light" }),
+    )
+    .await
+    .expect("the flow");
+    let flow = &flow["flow"];
+    assert_eq!(flow["enabled"], false, "{flow}");
+    assert_eq!(
+        flow["home_assistant"],
+        serde_json::json!({ "entity_id": "automation.hall_light", "id": "1700000000001" })
+    );
+
+    // A second time makes nothing.
+    let again = ask(&mut service, 3, Caller::owner()).await;
+    assert_eq!(
+        again,
+        serde_json::json!({ "flow": "hall_light", "already": true })
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("flows"))
+            .expect("the flows")
+            .count(),
+        1,
+        "one flow on disk"
+    );
+
+    // The page saves the flow without saying where it came from: the twin is kept.
+    let mut edited = flow.clone();
+    edited
+        .as_object_mut()
+        .expect("an object")
+        .remove("home_assistant");
+    edited["name"] = serde_json::json!("Hall light, from Irori");
+    rpc::handle(
+        &mut service,
+        &Caller::owner(),
+        "flows.save",
+        serde_json::json!({ "flow": edited }),
+    )
+    .await
+    .expect("saves");
+    // A suggestion naming a twin of its own isn't taken: the one kept stays.
+    let mut suggested = edited.clone();
+    suggested["home_assistant"] = serde_json::json!({ "entity_id": "automation.other", "id": "9" });
+    let proposed = rpc::handle(
+        &mut service,
+        &Caller::owner(),
+        "flows.propose",
+        serde_json::json!({ "id": "hall_light", "flow": suggested }),
+    )
+    .await
+    .expect("a suggestion");
+    assert_eq!(
+        proposed["flow"]["home_assistant"]["entity_id"], "automation.hall_light",
+        "{proposed}"
+    );
+    let kept = rpc::handle(
+        &mut service,
+        &Caller::owner(),
+        "flows.get",
+        serde_json::json!({ "id": "hall_light" }),
+    )
+    .await
+    .expect("the flow");
+    assert_eq!(kept["flow"]["name"], "Hall light, from Irori");
+    assert_eq!(
+        kept["flow"]["home_assistant"]["entity_id"],
+        "automation.hall_light"
+    );
+}

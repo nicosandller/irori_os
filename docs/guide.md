@@ -58,11 +58,12 @@ deployment with a fixed, health-checked port (such as a container) should set
 entities, extensions, `token`, automations and more). `--json` prints one JSON document. See
 [docs/specs/cli.md](specs/cli.md).
 
-**HTTP API.** An unlocked home answers without a token. Once the home has a password, send a
-token made in Settings → Programs:
+**HTTP API.** Until the owner is set up, a home answers whoever has the setup code it printed as
+it started (also in `data/setup.code`). Once the home has a password, send a token made in
+Settings → Programs:
 
 ```sh
-curl -s http://127.0.0.1:8480/api/home
+curl -s -H "x-irori-setup-code: $(cat data/setup.code)" http://127.0.0.1:8480/api/home
 curl -s -H "Authorization: Bearer irori_…" http://127.0.0.1:8480/api/states
 ```
 

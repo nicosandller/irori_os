@@ -1,9 +1,11 @@
 [extension]
 id = "automations"
 name = "Automations"
-version = "0.8.3"
-irori = ">=1.5.0"
-# 1.5.0 has people with rooms (`users = true` below, `get_reach`, who is asking). 1.4.0 has the
+version = "0.10.0"
+irori = ">=1.9.0"
+# 1.9.0 passes its questions on to the Home Assistant extension (`ask_extension`), and its page
+# can ask the shell to add devices (`add_devices`); an older core doesn't know the message and would
+# drop this extension's link at it. 1.5.0 has people with rooms (`users = true` below, `get_reach`, who is asking). 1.4.0 has the
 # `update` kind, and entity format 17 with it.
 description = "Build automations as flows on a canvas, watch them run, and see why one didn't."
 icon = "icon.svg"

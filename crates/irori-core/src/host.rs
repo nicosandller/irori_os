@@ -274,6 +274,24 @@ impl HostInner {
     }
 }
 
+/// Why an extension wasn't uninstalled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRemoved {
+    /// It couldn't undo what it changed outside Irori (its manifest says `tidies_up`), and says
+    /// why. Uninstalling it anyway leaves that as it is.
+    NotUndone(String),
+    /// Removing it failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotUndone(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 impl ExtensionHost {
     /// Starts every built-in, each supervised in its own task. Fails if two share an id.
     pub fn start(core: &Core, builtins: Vec<Builtin>, timing: Timing) -> Result<Self, String> {
@@ -451,7 +469,22 @@ impl ExtensionHost {
     }
 
     /// Stops the extension, removes its devices, forgets it, and deletes its package directory.
-    pub async fn uninstall(&self, id: &ExtensionId) -> Result<(), String> {
+    /// One whose manifest says `tidies_up` is asked to undo what it changed outside Irori first.
+    /// If it can't, nothing is removed and [`NotRemoved::NotUndone`] says why, unless `anyway`:
+    /// then it's removed all the same, and what it couldn't undo stays as it is out there (the
+    /// owner was told what, by the refusal they chose to override).
+    pub async fn uninstall(&self, id: &ExtensionId, anyway: bool) -> Result<(), NotRemoved> {
+        if let Err(why) = self.inner.core.tidy_up(id).await {
+            if !anyway {
+                return Err(NotRemoved::NotUndone(why));
+            }
+            tracing::warn!(extension = %id, %why, "removed anyway, without undoing what it changed outside Irori");
+        }
+        self.remove(id).await.map_err(NotRemoved::Failed)
+    }
+
+    /// The removal itself, once tidying up is done or skipped.
+    async fn remove(&self, id: &ExtensionId) -> Result<(), String> {
         let task = {
             let mut running = self
                 .inner
@@ -864,6 +897,8 @@ async fn supervise(
             unpairs: contribution.unpairs,
             app: None,
             engine: false,
+            answers: contribution.answers.clone(),
+            tidies_up: contribution.tidies_up,
         },
     );
 
@@ -1394,6 +1429,8 @@ async fn supervise_package(
                 unpairs: false,
                 app,
                 engine: false,
+                answers: Vec::new(),
+                tidies_up: false,
             },
         );
         if !has_app {
@@ -1470,6 +1507,10 @@ async fn supervise_package(
             unpairs: contribution.is_some_and(|contribution| contribution.unpairs),
             app: app.clone(),
             engine: manifest.is_engine(),
+            answers: contribution
+                .map(|contribution| contribution.answers.clone())
+                .unwrap_or_default(),
+            tidies_up: contribution.is_some_and(|contribution| contribution.tidies_up),
         },
     );
 
@@ -2092,6 +2133,18 @@ async fn pass_talk(stream: u64, mut audio: mpsc::Receiver<Vec<u8>>, out: mpsc::S
 }
 
 fn action_message(id: u64, incoming: &IncomingAction) -> ToExt {
+    if incoming.removing() {
+        return ToExt::Removing { id };
+    }
+    if let Some((from, method, params)) = incoming.asking() {
+        return ToExt::AppRequest {
+            id,
+            method: method.to_owned(),
+            params: params.clone(),
+            caller: None,
+            from: Some(from.to_owned()),
+        };
+    }
     if let Some(unique_id) = incoming.picturing() {
         return ToExt::CameraPicture {
             id,
@@ -2633,6 +2686,17 @@ async fn apply_from_ext(
             }
             Ok(None)
         }
+        // A protocol's answer to another extension's question; an engine's page's answers are
+        // taken by `EngineLink::handle` before they get here.
+        FromExt::AppAnswer { id, value, error } => {
+            if let Some(incoming) = pending_actions.remove(&id) {
+                incoming.reply_answer(match error {
+                    None => Ok(value.unwrap_or(serde_json::Value::Null)),
+                    Some(error) => Err(error),
+                });
+            }
+            Ok(None)
+        }
         // Answered by `EngineLink::handle` before they get here.
         FromExt::GetRegistry { .. }
         | FromExt::GetStates { .. }
@@ -2641,7 +2705,7 @@ async fn apply_from_ext(
         | FromExt::Note { .. }
         | FromExt::Subscribe { .. }
         | FromExt::CallService { .. }
-        | FromExt::AppAnswer { .. } => Ok(None),
+        | FromExt::AskExtension { .. } => Ok(None),
         // Counted by `drive` before it gets here; one that arrives late has nothing to answer.
         FromExt::Pong {} => Ok(None),
     }

@@ -1,6 +1,7 @@
 //! The core: registry, live state, events, service calls, and the extension host. Contains no
 //! protocol code; devices arrive through protocols (`docs/specs/protocols.md`).
 
+pub mod behind;
 mod clock;
 mod context_id;
 mod engine;
@@ -35,7 +36,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 pub use clock::{Clock, SystemClock};
 pub use events::Event;
-pub use host::{ExtensionHost, InboundLink, PackageClaim, PackageWork, Timing, Underway};
+pub use host::{
+    ExtensionHost, InboundLink, NotRemoved, PackageClaim, PackageWork, Timing, Underway,
+};
 pub use people::{NOTE_ACTIONS, Notes, Person};
 pub use reach::{Reach, Rooms, Seen};
 pub use services::{CallError, Command};
@@ -71,6 +74,14 @@ pub const UNPAIR_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// How long a page waits for a camera's picture. Longer than a live view can bear.
 pub const PICTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an extension asking another waits for the answer: the one asked may have to read
+/// it from the system it bridges (`docs/specs/protocols.md` §5.5).
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long an extension that tidies up before it's removed may take (`docs/specs/protocols.md`
+/// §5.6): it may have to reach the system it bridges, once per thing it undoes.
+pub const TIDY_UP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long an extension's page waits for its engine to answer. Longer than a service call: a
 /// backtest replays a day of history (`docs/specs/automations.md` §B3).
@@ -194,6 +205,14 @@ pub struct ExtensionInfo {
     /// Whether it's an automation engine.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub engine: bool,
+    /// The extensions its protocol answers questions from (the manifest's `answers`). Not
+    /// served: it's the core's to check.
+    #[serde(skip)]
+    pub answers: Vec<ExtensionId>,
+    /// Whether it's asked to tidy up before it's removed (the manifest's `tidies_up`). Not
+    /// served: it's the core's to act on.
+    #[serde(skip)]
+    pub tidies_up: bool,
 }
 
 /// An extension's page, as the shell lists it.
@@ -433,6 +452,9 @@ struct Shared {
     trusted_with_people: RwLock<Option<people::Trust>>,
     /// Where an engine's remarks go, for the activity log.
     notes: RwLock<Option<Arc<dyn Notes>>>,
+    /// What was lost because Irori fell behind, since this start (issue #97). Written only
+    /// when something is.
+    behind: Mutex<behind::Ledger>,
 }
 
 /// How many lines of an extension's own output are kept. Enough for a stack trace or a
@@ -514,6 +536,7 @@ impl Core {
             people: RwLock::default(),
             trusted_with_people: RwLock::default(),
             notes: RwLock::default(),
+            behind: Mutex::default(),
         }))
     }
 
@@ -523,6 +546,26 @@ impl Core {
 
     pub fn now(&self) -> Timestamp {
         self.0.clock.now()
+    }
+
+    /// Notes that `count` changes, events or reports were lost between `from` and `to` because
+    /// Irori fell behind, for the home page's notice (issue #97). Only for a loss: nothing
+    /// that arrives in time comes here.
+    pub fn fell_behind(&self, lost: behind::Lost, count: u64, from: Timestamp, to: Timestamp) {
+        self.0
+            .behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(lost, count, from, to);
+    }
+
+    /// What was lost since `since`, oldest first. Empty in a home that kept up.
+    pub fn fell_behind_since(&self, since: Timestamp) -> Vec<behind::Episode> {
+        self.0
+            .behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .since(since)
     }
 
     /// A fresh context for something that starts here, e.g. a command from the UI. Use the
@@ -704,6 +747,11 @@ impl Core {
     /// Devices a person has chosen to keep out of the home, to list so they can be let back in.
     pub fn held_devices(&self) -> Vec<HeldDevice> {
         read(&self.0.home).held_devices()
+    }
+
+    /// The held devices of `protocol` that would bring any of `entities` ([`HeldDevice`]).
+    pub fn held_bringing(&self, protocol: &ProtocolId, entities: &[UniqueId]) -> Vec<HeldDevice> {
+        read(&self.0.home).held_bringing(protocol, entities)
     }
 
     pub fn entity_key(&self, id: &EntityId) -> Option<SettingsKey> {
@@ -1219,6 +1267,44 @@ impl Core {
         }
     }
 
+    /// Asks a protocol extension something on another extension's behalf
+    /// (`docs/specs/protocols.md` §5.5), and waits for its answer (at most [`ASK_TIMEOUT`]).
+    /// Only a protocol whose manifest names the asker in `answers` is asked.
+    pub async fn ask_extension(
+        &self,
+        asker: &ExtensionId,
+        extension: &ExtensionId,
+        method: String,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let answers = read(&self.0.extensions)
+            .get(extension)
+            .and_then(|overview| overview.info.as_ref())
+            .is_some_and(|info| info.answers.contains(asker));
+        if !answers {
+            return Err(format!("`{extension}` doesn't answer `{asker}`"));
+        }
+        let sender = read(&self.0.action_links)
+            .get(extension)
+            .cloned()
+            .ok_or_else(|| format!("`{extension}` isn't running"))?;
+        let (incoming, result) =
+            irori_protocol::host::incoming_ask(asker.as_str().to_owned(), method, params);
+        let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
+        match tokio::time::timeout_at(deadline, sender.send(incoming)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(format!("`{extension}` isn't running")),
+            Err(_) => return Err(format!("`{extension}` is too busy to answer")),
+        }
+        match tokio::time::timeout_at(deadline, result).await {
+            Err(_) => Err(format!("`{extension}` didn't answer in time")),
+            Ok(Err(_)) => Err(format!(
+                "`{extension}` dropped the question without answering"
+            )),
+            Ok(Ok(answer)) => answer,
+        }
+    }
+
     /// Where engines' history questions are answered from. Set it before starting extensions.
     pub fn use_history(&self, history: Arc<dyn HistorySource>) {
         *write(&self.0.history) = Some(history);
@@ -1283,6 +1369,34 @@ impl Core {
     ) -> Result<(), CallActionError> {
         let asked = irori_protocol::host::incoming_stop(action_id.to_owned());
         self.ask(extension, asked, SERVICE_CALL_TIMEOUT).await
+    }
+
+    /// Asks an extension that is about to be removed to undo what it changed outside Irori, when
+    /// its manifest says `tidies_up` (`docs/specs/protocols.md` §5.6). `Ok` at once for any
+    /// other. An error is the extension's reason it can't go yet: it stays installed.
+    pub async fn tidy_up(&self, extension: &ExtensionId) -> Result<(), String> {
+        let tidies_up = read(&self.0.extensions)
+            .get(extension)
+            .and_then(|overview| overview.info.as_ref())
+            .is_some_and(|info| info.tidies_up);
+        if !tidies_up {
+            return Ok(());
+        }
+        let asked = irori_protocol::host::incoming_removing();
+        self.ask(extension, asked, TIDY_UP_TIMEOUT)
+            .await
+            .map_err(|why| match why {
+                CallActionError::NotRunning(_) => format!(
+                    "`{extension}` has to be running to undo what it changed outside Irori \
+                     before it's removed: turn it on, then remove it. Removing it anyway leaves \
+                     those changes as they are"
+                ),
+                CallActionError::Timeout => format!(
+                    "`{extension}` didn't finish undoing what it changed outside Irori in time, \
+                     so it wasn't removed. Removing it anyway leaves what it didn't undo as it is"
+                ),
+                CallActionError::Failed(why) => why,
+            })
     }
 
     /// Whether removing this device has to unpair it: its protocol's manifest says `unpairs`.
@@ -1667,6 +1781,10 @@ impl Core {
             }
         }
         self.store_skips();
+        if dropped > 0 {
+            let now = self.now();
+            self.fell_behind(behind::Lost::Reports, dropped, now, now);
+        }
         if (dropped > 0 || rejected_count > 0)
             && let Some(overview) = write(&self.0.extensions).get_mut(extension)
         {

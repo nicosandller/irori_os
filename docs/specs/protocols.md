@@ -125,6 +125,8 @@ core's process.
 | Unpair a device | receives a device `unique_id` and `force`; replies with a result | Only with `unpairs` in its manifest. §5.1 |
 | Send a picture | receives a camera or image entity's `unique_id`; replies with a picture or why there's none | Only for its own `camera` and `image` entities. §5.2 |
 | Send live video | receives a camera entity's `unique_id`, a quality and the codecs the page plays; sends an init segment, then video, until told to stop | Only for its own `camera` entities that say `live`. §5.3 |
+| Answer another extension | receives a question (a method and its parameters) from an extension its manifest names in `answers`; replies with JSON or why not | Only with `answers` in its manifest. §5.5 |
+| Tidy up before removal | is told it's about to be removed; undoes what it changed outside Irori, replies with a result | Only with `tidies_up` in its manifest. An error keeps it installed unless the owner uninstalls it anyway. §5.6 |
 | Store small data | key (1–128 characters) → JSON value, up to 64 KB each; load, store, forget | Private to the protocol, kept across restarts of it and of Irori, in the data directory's database. E.g. pairing keys, a cloud token refresh, the value a helper was left at. Not for settings (a person's decisions go in the config directory) and not for history |
 | Log | leveled, structured log lines | Tagged with the protocol id |
 
@@ -269,6 +271,47 @@ On the wire the request is `talk_start { stream, unique_id }`, then `talk_audio 
 for each chunk (`data` the bytes as base64) and `talk_stop { stream }`; the protocol answers with
 `talk_ready { stream }` and `talk_end { stream, error }`. In the SDK it is `Incoming::Talk`, whose
 `audio` is the chunks and whose `line` says `ready()` and `end(error)`.
+
+### 5.5 Questions from another extension
+
+A protocol that bridges another system can answer questions about it that aren't devices or
+entities: the Home Assistant extension tells the Automations extension about Home Assistant's
+own automations, so the owner can bring one over as a flow
+([flows.md](flows.md) §8, issue #198).
+
+- **The one asked decides who may ask.** Its manifest names the extensions in `answers`
+  ([extensions.md](extensions.md) §4). The core passes a question on only from one of them,
+  and says which one asked; nobody else's question reaches it, and no API scope is needed.
+- **An engine asks** with `ask_extension { id, extension, method, params }`
+  ([automations.md](automations.md) §B2), answered with `answer` like its other requests.
+- **The protocol receives it as `app_request`** with `from` set to the asker's id, and answers
+  with `app_answer { id, value?, error? }`, the pair an engine's page uses. In the SDK it is
+  `Incoming::Ask`, with `from`, `method` and `params`, answered with `reply`.
+- **It has 20 seconds** to answer, as it may have to read the system it bridges first.
+- **A core older than 1.9.0 doesn't know the message**, and drops the link of an extension
+  that sends it. An engine that asks says `irori = ">=1.9.0"` in its manifest, and so does a
+  protocol with `answers`, which an older core's manifest check refuses.
+
+### 5.6 Tidying up before it's removed
+
+A protocol that changed something outside Irori that only it can undo is asked to undo it before
+it's removed: the Home Assistant extension switches back on the Home Assistant automations it
+switched off for flows that ran in their place (issue #199).
+
+- **Only with `tidies_up = true`** in its manifest ([extensions.md](extensions.md) §4). Any
+  other extension is removed exactly as before, and never sees the message.
+- **On the wire** it is `removing { id }`, answered with `action_result { id, error? }`. In the
+  SDK it is `Incoming::Removing`, answered with `reply`. A protocol with nothing to undo answers
+  at once.
+- **An error keeps it installed, until the owner says otherwise.** The removal is refused with
+  the protocol's words, which say what's left and what to do. A protocol that isn't running, or
+  doesn't answer within 30 seconds, isn't removed either. The refusal is `409` with `code:
+  "undo_failed"`, and the Extensions page then offers **Uninstall anyway**
+  (`DELETE /api/extensions/<id>?force=true`): the protocol is still asked, in case it can undo
+  it now, and is removed whatever it answers, leaving what it couldn't undo as it is. Uninstalling
+  never becomes impossible because the other system is gone for good.
+- **It is sent only when the extension is removed**, not when Irori stops or the extension is
+  updated or restarted: then it is `stop`, and what it changed stays until it runs again.
 
 **What it can't do:** see or change other protocols' devices and entities (without the `api`
 permissions, [extensions.md](extensions.md) §7), touch rules, write history, or set timestamps and
@@ -787,7 +830,8 @@ answered with the same `id`. Sample conversations are in
 | → core | `set_action_open` | `action_id`, `closes_in_ms`? | A timed action is open (for this long), or closed. |
 | core → | `action_call` | `id`, `action_id`, `stop`?, `way`?, `fields`? | Someone pressed one of its actions. |
 | core → | `unpair_device` | `id`, `unique_id`, `force`? | Take a device off the network. Only to a protocol whose manifest says `unpairs`. |
-| → core | `action_result` | `id`, `error`? | The answer to `action_call` and `unpair_device`. |
+| core → | `removing` | `id` | It's about to be removed: undo what only it can undo outside Irori. Only to a protocol whose manifest says `tidies_up` (§5.6). |
+| → core | `action_result` | `id`, `error`? | The answer to `action_call`, `unpair_device` and `removing`. |
 | core → | `camera_picture` | `id`, `unique_id` | A page wants a picture from this camera. |
 | → core | `picture_result` | `id`, `picture`?: `{content_type, data}` (base64), `error`? | The picture, or why there's none. |
 
@@ -824,6 +868,7 @@ answered with the same `id`. Sample conversations are in
 | → core | `get_reach` | `id`, `user` | What a person can see and do now. |
 | → core | `subscribe` | `id`, `states`?, `registry`? | Start receiving the two messages below. |
 | → core | `call_service` | `id`, `entity_id`, `command`, `data`?, `run_id`, `parent_id`? | Ask an entity to do something, as a run of the engine. |
+| → core | `ask_extension` | `id`, `extension`, `method`, `params`? | Ask another extension something it answers this one (§5.5). No scope: the one asked names this extension in `answers`. |
 | → core | `note` | `action`, `target`, `detail` | Something the engine did, for the activity log. Not answered. |
 | core → | `answer` | `id`, `value`?, `error`? | The answer to the operations above. |
 | core → | `state_changed` | `entity_id`, `old_state`?, `new_state` | A state changed (after `subscribe` with `states`). |
@@ -833,8 +878,8 @@ answered with the same `id`. Sample conversations are in
 
 | Direction | `type` | Fields | Meaning |
 |---|---|---|---|
-| core → | `app_request` | `id`, `method`, `params`, `caller`?: `{user?, owner}` | The extension's page asked it something. |
-| → core | `app_answer` | `id`, `value`?, `error`? | Its answer. |
+| core → | `app_request` | `id`, `method`, `params`, `caller`?: `{user?, owner}`, `from`? | The extension's page asked it something; with `from`, another extension did (§5.5). |
+| → core | `app_answer` | `id`, `value`?, `error`? | Its answer, to its page or to the extension that asked (§5.5). |
 
 `?` marks a field that may be left out. A test in `crates/irori-protocol/tests/wire.rs` fails
 when a message type is in the code but missing from these tables.
