@@ -14,6 +14,10 @@
 #
 # A home that has its owner is locked, and this script has no password: there it checks health,
 # the page, and that the lock holds, and stops.
+#
+# A home with no owner answers only to its setup code (docs/specs/api.md §1.1). Give it as
+# IRORI_SETUP_CODE, or the file that holds it as IRORI_SETUP_CODE_FILE (read once the server
+# answers). Without one, the script checks that the home refuses a caller with no code, and stops.
 set -euo pipefail
 
 base_url="${1:-http://127.0.0.1:8480}"
@@ -64,6 +68,23 @@ if grep -q '"locked":true' <<<"$session"; then
   echo "smoke test passed (the catalog, log and config checks need an open home; skipped)"
   exit 0
 fi
+
+code="${IRORI_SETUP_CODE:-}"
+if [[ -z "$code" && -n "${IRORI_SETUP_CODE_FILE:-}" && -r "$IRORI_SETUP_CODE_FILE" ]]; then
+  code="$(tr -d '[:space:]' <"$IRORI_SETUP_CODE_FILE")"
+fi
+refused="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "$base_url/api/home")"
+[[ "$refused" == 401 ]] || fail "a home with no owner answered $refused to a caller with no setup code"
+refused="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 \
+  -H 'x-irori-setup-code: AAAA-AAAA-AAAA' "$base_url/api/home")"
+[[ "$refused" == 401 ]] || fail "a home with no owner answered $refused to a wrong setup code"
+echo "open: the home refuses a caller without its setup code"
+if [[ -z "$code" ]]; then
+  echo "smoke test passed (the catalog, log and config checks need the setup code; skipped)"
+  exit 0
+fi
+# Every request from here on carries it.
+curl() { command curl -H "x-irori-setup-code: $code" "$@"; }
 
 catalog="$(curl -fsS --max-time 2 "$base_url/api/catalog" 2>/dev/null)" || \
   fail "can't read the official extensions catalog"

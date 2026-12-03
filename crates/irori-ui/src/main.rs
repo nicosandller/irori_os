@@ -11,6 +11,7 @@ mod api;
 mod app_frame;
 mod assistant;
 mod backups;
+mod behind;
 mod camera_extras;
 mod camera_live;
 mod camera_talk;
@@ -50,6 +51,7 @@ mod transition;
 mod users;
 mod waiting;
 mod welcome;
+mod welcome_ha;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

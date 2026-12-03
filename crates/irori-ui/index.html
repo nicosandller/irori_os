@@ -1584,6 +1584,14 @@
     .chart-line { fill: none; stroke: var(--ember); stroke-width: 2; stroke-linejoin: round;
                   stroke-linecap: round; }
     .chart-area { fill: var(--ember); opacity: .12; }
+    .history-holes { margin: .25rem .75rem .5rem; }
+    .history-holes p { margin: 0; }
+    .banner.fell-behind { border-color: var(--warn); }
+    .banner.fell-behind ul { margin: .35rem 0; padding-left: 1.1rem; }
+    .banner.fell-behind p { margin: 0; }
+    /* A stretch when Irori fell behind and changes may be missing (issue #97). */
+    .chart-hole { fill: url(#chart-hatch); }
+    #chart-hatch line { stroke: var(--warn); stroke-width: 2; opacity: .55; }
     .arriving .chart-area { animation: settle 400ms var(--ease-out) 200ms backwards; }
     @keyframes settle { from { opacity: 0; } }
     .chart-tick { position: absolute; left: 0; translate: 0 -120%; color: var(--muted);

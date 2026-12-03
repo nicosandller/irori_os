@@ -6,9 +6,11 @@
 //! next timer, for a call's answer, and every couple of seconds to notice edited flow files.
 
 pub mod brief;
+pub mod home_assistant;
 pub mod people;
 pub mod rpc;
 pub mod store;
+pub mod twin;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -29,6 +31,8 @@ use crate::store::Store;
 
 /// How often flow files are checked for edits made outside the page.
 const POLL: Duration = Duration::from_secs(2);
+/// How many polls apart the Home Assistant extension is looked for: about every 30 seconds.
+const LOOK_EVERY: u32 = 15;
 
 /// The wall clock. The engine itself never reads it (it's handed "now"); this process does.
 pub fn now() -> Timestamp {
@@ -67,9 +71,39 @@ pub struct Service {
     calls: mpsc::UnboundedSender<(u64, Result<(), String>)>,
     /// The runs in progress when they were last kept on disk.
     kept_running: BTreeSet<ContextId>,
+    /// What Home Assistant answered about its automations, read beside the loop
+    /// ([`home_assistant`]); the loop finishes with it.
+    fetched_tx: mpsc::UnboundedSender<home_assistant::Fetched>,
+    fetched: Option<mpsc::UnboundedReceiver<home_assistant::Fetched>>,
+    /// Flows whose Home Assistant twin is being switched off right now ([`twin`]).
+    pub twins_underway: BTreeSet<RuleId>,
+    /// Whether what Irori switched off in Home Assistant was put right since starting
+    /// ([`twin::reconcile`]), once the Home Assistant extension is seen.
+    pub twins_reconciled: bool,
+    /// Whether the Home Assistant extension answered when last looked for ([`twin::look`]):
+    /// its automations can be brought over before any of its devices are in the home.
+    pub home_assistant_here: bool,
 }
 
 impl Service {
+    /// Waits for one of Home Assistant's answers about its automations and finishes with it, as
+    /// the service's loop does. For tests, which have no loop; false when there will be none.
+    #[doc(hidden)]
+    pub async fn finish_one_fetched(&mut self) -> bool {
+        let Some(mut fetched) = self.fetched.take() else {
+            return false;
+        };
+        let got = fetched.recv().await;
+        self.fetched = Some(fetched);
+        match got {
+            Some(answered) => {
+                rpc::finish_fetched(self, answered);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// What a flow of `owner`'s is checked against: the home itself for the home's own, else
     /// the home as that person has it. Why not, when it can't be told.
     pub fn view(&self, owner: Option<&UserId>) -> Result<View<'_>, String> {
@@ -206,6 +240,7 @@ impl Service {
         store: Store,
     ) -> Result<(Self, mpsc::UnboundedReceiver<(u64, Result<(), String>)>), String> {
         let (calls, answers) = mpsc::unbounded_channel();
+        let (fetched_tx, fetched) = mpsc::unbounded_channel();
         let mut engine = Engine::new(Box::new(RandomIds));
         // Subscribed before reading, so nothing that happens in between is missed.
         client
@@ -227,6 +262,11 @@ impl Service {
             waiting: BTreeSet::new(),
             calls,
             kept_running: BTreeSet::new(),
+            twins_underway: BTreeSet::new(),
+            twins_reconciled: false,
+            home_assistant_here: false,
+            fetched_tx,
+            fetched: Some(fetched),
         };
         // Runs a stop with no warning cut off last time: recorded, so the run's page says what
         // happened instead of the run never having been.
@@ -477,6 +517,26 @@ impl Service {
                 self.apply_effects();
             }
             Incoming::RegistryChanged => self.read_again().await,
+            // Bringing a Home Assistant automation over: Home Assistant is read beside the
+            // loop, and `finish_fetched` takes it from there.
+            // A flow brought over from Home Assistant turned on or off, or deleted: its twin
+            // there is switched too (`twin`).
+            Incoming::App(request) if twin::takes(self, &request) => twin::start(self, request),
+            Incoming::App(request)
+                if request.caller.owner
+                    && (request.method == home_assistant::RESTORE
+                        || request.method == home_assistant::FORGET) =>
+            {
+                rpc::restore_or_forget(self, request);
+            }
+            Incoming::App(request) if home_assistant::asks(&request.method) => {
+                home_assistant::start(
+                    request,
+                    &self.client,
+                    rpc::home_assistant(self),
+                    &self.fetched_tx,
+                );
+            }
             Incoming::App(request) => {
                 let result = rpc::handle(
                     self,
@@ -663,7 +723,12 @@ pub async fn serve(
     mut answers: mpsc::UnboundedReceiver<(u64, Result<(), String>)>,
 ) {
     let mut poll = tokio::time::interval(POLL);
+    let mut ticks: u32 = 0;
     let mut reading = Reading::default();
+    let mut fetched = service
+        .fetched
+        .take()
+        .expect("served once, with what Home Assistant answers");
     loop {
         let wake = service.engine.next_deadline().map(|at| {
             let wait = at.as_jiff().duration_since(now().as_jiff());
@@ -704,6 +769,9 @@ pub async fn serve(
                     }
                 }
             }
+            Some(answered) = fetched.recv() => {
+                rpc::finish_fetched(&mut service, answered);
+            }
             Some((call_id, result)) = answers.recv() => {
                 service.engine.call_finished(call_id, result, now());
                 service.apply_effects();
@@ -716,6 +784,12 @@ pub async fn serve(
                 reading.read(&mut service, &mut incoming).await;
             }
             _ = poll.tick() => {
+                // Whether the Home Assistant extension is here is looked at now and then, not
+                // on every question the page asks.
+                if ticks.is_multiple_of(LOOK_EVERY) {
+                    twin::look(&service);
+                }
+                ticks = ticks.wrapping_add(1);
                 if service.store.poll() {
                     for problem in service.store.problems() {
                         tracing::warn!(file = %problem.file, "{}", problem.reason);
