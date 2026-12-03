@@ -308,6 +308,14 @@ enum ActionReply {
     Answer(oneshot::Sender<Result<serde_json::Value, String>>),
 }
 
+/// What the extension's page asked: a method of its own naming, its parameters, and who asked.
+#[derive(Debug)]
+struct PageAsk {
+    method: String,
+    params: serde_json::Value,
+    caller: engine::Caller,
+}
+
 /// What a person filled in for an action with ways: which way, and its fields by id. Empty for a
 /// plain button.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -337,6 +345,9 @@ pub struct IncomingAction {
     /// Set when it's a page asking a camera for a picture, which travels the same way too.
     /// [`ProtocolContext::next`] hands those out as [`Incoming::Picture`].
     picture: Option<UniqueId>,
+    /// Set when it's the extension's own page asking it something, which travels the same way
+    /// too. [`ProtocolContext::next`] hands those out as [`Incoming::Page`].
+    page: Option<Box<PageAsk>>,
     /// Set when it's a page asking to watch a camera live, which travels the same way too.
     /// [`ProtocolContext::next`] hands those out as [`Incoming::Live`].
     live: Option<IncomingLive>,
@@ -482,24 +493,38 @@ impl IncomingAction {
             }
             (_, reply) => reply,
         };
-        match (self.unpair, self.picture, reply) {
-            (Some((unique_id, force)), _, ActionReply::Done(reply)) => {
+        match (self.unpair, self.picture, self.page, reply) {
+            (Some((unique_id, force)), _, _, ActionReply::Done(reply)) => {
                 Incoming::Unpair(IncomingUnpair {
                     unique_id,
                     force,
                     reply,
                 })
             }
-            (_, Some(unique_id), ActionReply::Picture(reply)) => {
+            (_, Some(unique_id), _, ActionReply::Picture(reply)) => {
                 Incoming::Picture(IncomingPicture { unique_id, reply })
             }
-            (unpair, picture, reply) => Incoming::Action(Self {
+            (_, _, Some(ask), ActionReply::Answer(reply)) => {
+                let PageAsk {
+                    method,
+                    params,
+                    caller,
+                } = *ask;
+                Incoming::Page(IncomingPage {
+                    method,
+                    params,
+                    caller,
+                    reply,
+                })
+            }
+            (unpair, picture, page, reply) => Incoming::Action(Self {
                 action_id: self.action_id,
                 stop: self.stop,
                 way: self.way,
                 fields: self.fields,
                 unpair,
                 picture,
+                page,
                 live: None,
                 talk: None,
                 ask: None,
@@ -559,6 +584,26 @@ impl IncomingPicture {
     }
 }
 
+/// A question from the extension's own page (its manifest's `contributes.app`;
+/// `docs/specs/automations.md` §B4): a method the page and the protocol agree on, and its
+/// parameters. Answer exactly once, quickly: the page waits. Dropping it without answering tells
+/// the page it failed.
+#[derive(Debug)]
+pub struct IncomingPage {
+    pub method: String,
+    pub params: serde_json::Value,
+    /// Who asked, as the core saw it. The page can't set this.
+    pub caller: engine::Caller,
+    reply: oneshot::Sender<Result<serde_json::Value, String>>,
+}
+
+impl IncomingPage {
+    /// `Err` is shown to the person, so say what went wrong in their terms.
+    pub fn answer(self, result: Result<serde_json::Value, String>) {
+        let _ = self.reply.send(result);
+    }
+}
+
 /// A request to take one of this protocol's devices off its network, not just out of the home
 /// (`docs/specs/protocols.md` §5, the manifest's `unpairs`). Only sent to a protocol that
 /// declares it. Reply once the network has let the device go, and call `remove_device` for it
@@ -588,6 +633,7 @@ pub enum Incoming {
     Action(IncomingAction),
     Unpair(IncomingUnpair),
     Picture(IncomingPicture),
+    Page(IncomingPage),
     Live(IncomingLive),
     Talk(IncomingTalk),
     Ask(IncomingAsk),
@@ -791,6 +837,9 @@ impl ProtocolContext {
                         }
                         Incoming::Picture(picture) => {
                             picture.reply(Err("this protocol has no pictures".into()));
+                        }
+                        Incoming::Page(page) => {
+                            page.answer(Err("this extension's page can't ask it anything".into()));
                         }
                         Incoming::Live(live) => {
                             live.feed.end(Some("this protocol has no live video".into()));
@@ -1226,6 +1275,7 @@ pub mod host {
             fields: BTreeMap::new(),
             unpair: None,
             picture: None,
+            page: None,
             live: None,
             talk: None,
             ask: None,
@@ -1287,11 +1337,44 @@ pub mod host {
             fields: BTreeMap::new(),
             unpair: None,
             picture: Some(unique_id),
+            page: None,
             live: None,
             talk: None,
             ask: None,
             removing: false,
             reply: ActionReply::Picture(reply),
+        };
+        (incoming, result)
+    }
+
+    /// Builds a question from the extension's page, as it travels: on the actions channel.
+    /// [`ProtocolContext::next`] hands it out as [`Incoming::Page`].
+    pub fn incoming_page(
+        method: String,
+        params: serde_json::Value,
+        caller: crate::engine::Caller,
+    ) -> (
+        IncomingAction,
+        oneshot::Receiver<Result<serde_json::Value, String>>,
+    ) {
+        let (reply, result) = oneshot::channel();
+        let incoming = IncomingAction {
+            action_id: String::new(),
+            stop: false,
+            way: None,
+            fields: BTreeMap::new(),
+            unpair: None,
+            picture: None,
+            page: Some(Box::new(PageAsk {
+                method,
+                params,
+                caller,
+            })),
+            live: None,
+            talk: None,
+            ask: None,
+            removing: false,
+            reply: ActionReply::Answer(reply),
         };
         (incoming, result)
     }
@@ -1314,6 +1397,7 @@ pub mod host {
             fields: BTreeMap::new(),
             unpair: None,
             picture: None,
+            page: None,
             live: Some(crate::IncomingLive {
                 unique_id,
                 quality,
@@ -1349,6 +1433,7 @@ pub mod host {
             fields: BTreeMap::new(),
             unpair: None,
             picture: None,
+            page: None,
             live: None,
             talk: Some(crate::IncomingTalk {
                 unique_id,
@@ -1381,6 +1466,7 @@ pub mod host {
             fields: BTreeMap::new(),
             unpair: None,
             picture: None,
+            page: None,
             live: None,
             talk: None,
             ask: Some(crate::Question {

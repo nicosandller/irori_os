@@ -516,6 +516,8 @@ pub fn plan_keeping(
                 "{over} more entities qualify than the {MAX_ENTITIES} this extension brings over. Leave some integrations or areas out in its settings."
             ),
             secret: None,
+            link: None,
+            copy: None,
         });
     }
 
