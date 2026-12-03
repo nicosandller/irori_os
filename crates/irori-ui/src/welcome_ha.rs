@@ -29,11 +29,18 @@ pub const ADDRESS_HINT: &str = "http://homeassistant.local:8123";
 /// Said under an `http://` address, as the extension's own settings page says it.
 const NOT_ENCRYPTED: &str = "Not encrypted: your Home Assistant administrator's access token travels unencrypted on your local network. Use https:// if your Home Assistant has a certificate.";
 
+/// How long the extension's install is waited for, when another try started it.
+const INSTALL_FOR: Duration = Duration::from_secs(600);
+/// How long the extension gets to start again with the new settings.
+const RESTART_FOR: Duration = Duration::from_secs(6);
+
 /// What came of it, for the last step to say back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Brought {
     pub devices: usize,
     pub rooms: usize,
+    /// What the extension said it left out, such as entities over its limit.
+    pub left_out: Option<String>,
 }
 
 /// What the extension is doing, read from the home.
@@ -43,10 +50,13 @@ pub enum Reading {
     Connecting { why: Option<String> },
     /// It can't go on until the owner does something: its message says what.
     Stuck(String),
-    /// It has read Home Assistant: how many devices it holds, and the rooms it proposes.
+    /// It is running: how many devices it holds, the rooms it proposes, and what it says it
+    /// left out. Until it has read Home Assistant it holds nothing, so "nothing yet" and "an
+    /// empty Home Assistant" look the same here; the step tells them apart by waiting.
     Running {
         held: usize,
         layout: Option<SuggestedLayout>,
+        left_out: Option<String>,
     },
 }
 
@@ -56,18 +66,27 @@ pub fn read(home: &Home) -> Reading {
         return Reading::Connecting { why: None };
     };
     // A token with too few rights signs in and then can't read the registries: the extension
-    // says what it needs, and nothing will change until the owner gives another.
-    if let Some(waiting) = extension.waiting.first() {
+    // asks for another token, and nothing changes until the owner gives one. What it waits
+    // for without asking for a secret (more entities than it brings over) doesn't stop it.
+    if let Some(waiting) = extension.waiting.iter().find(|w| w.secret.is_some()) {
         return Reading::Stuck(waiting.reason.clone());
     }
     match extension.state.as_str() {
-        "running" => Reading::Running {
-            held: home.held.iter().filter(|h| h.protocol == ID).count(),
-            layout: extension
-                .suggested_layout
-                .clone()
-                .filter(|layout| !layout.is_empty()),
-        },
+        "running" => {
+            let notes: Vec<&str> = extension
+                .waiting
+                .iter()
+                .map(|w| w.reason.as_str())
+                .collect();
+            Reading::Running {
+                held: home.held.iter().filter(|h| h.protocol == ID).count(),
+                layout: extension
+                    .suggested_layout
+                    .clone()
+                    .filter(|layout| !layout.is_empty()),
+                left_out: (!notes.is_empty()).then(|| notes.join(" ")),
+            }
+        }
         "failed" => Reading::Stuck(
             extension
                 .reason
@@ -80,8 +99,16 @@ pub fn read(home: &Home) -> Reading {
     }
 }
 
+/// Whether the extension is in the home, and how many times it has started.
+fn starts(home: &Home) -> Option<u64> {
+    home.extensions
+        .iter()
+        .find(|(id, _)| id.as_str() == ID)
+        .map(|(_, extension)| extension.starts)
+}
+
 /// The rooms the Home Assistant devices ended up in, after they were added.
-pub fn brought(home: &Home) -> Brought {
+pub fn brought(home: &Home, left_out: Option<String>) -> Brought {
     let mut rooms = std::collections::BTreeSet::new();
     let mut devices = 0;
     for device in home.devices.iter().filter(|d| d.protocol.as_str() == ID) {
@@ -93,6 +120,7 @@ pub fn brought(home: &Home) -> Brought {
     Brought {
         devices,
         rooms: rooms.len(),
+        left_out,
     }
 }
 
@@ -109,7 +137,9 @@ pub fn said(brought: &Brought) -> String {
     }
 }
 
-/// The settings to save: the address, the token and whether Irori may send commands.
+/// The settings to save: the address and the token, and commands off when "Only look" is
+/// ticked. Left unticked, `commands` isn't sent: a new extension has them on, and one whose
+/// owner turned them off keeps them off.
 pub fn settings(
     url: &str,
     token: &str,
@@ -118,7 +148,9 @@ pub fn settings(
     let mut settings = serde_json::Map::new();
     settings.insert("url".into(), url.trim().into());
     settings.insert("token".into(), token.trim().into());
-    settings.insert("commands".into(), (!only_look).into());
+    if only_look {
+        settings.insert("commands".into(), false.into());
+    }
     settings
 }
 
@@ -138,6 +170,8 @@ pub fn ConnectHomeAssistant(
     let trouble = RwSignal::new(None::<String>);
     // Counts tries, so one that was given up on stops when the next begins.
     let attempt = RwSignal::new(0u32);
+    // Whether this step installed the extension, so skipping takes it away again.
+    let installed_here = RwSignal::new(false);
 
     let connect = move || {
         if working.get_untracked().is_some() {
@@ -154,57 +188,110 @@ pub fn ConnectHomeAssistant(
         let only = only_look.get_untracked();
         trouble.set(None);
         waiting_for.set(None);
+        working.set(Some("Looking at your home…".to_owned()));
         spawn_local(async move {
+            // Checked after every wait: a try that was stopped, or replaced by the next one,
+            // writes nothing more to the form and adds nothing to the home.
             let still_here = move || attempt.try_get_untracked() == Some(this);
-            // A try that was stopped says nothing more: the form belongs to the next one.
+            let say = move |what: &str| {
+                if still_here() {
+                    let _ = working.try_set(Some(what.to_owned()));
+                }
+            };
             let stop = move |why: String| {
                 if still_here() {
                     let _ = trouble.try_set(Some(why));
                     let _ = working.try_set(None);
                 }
             };
-            let _ = working.try_set(Some("Looking at your home…".to_owned()));
-            let installed = match api::fetch_home().await {
-                Ok(home) => home.extensions.keys().any(|id| id.as_str() == ID),
-                Err(why) => return stop(why),
-            };
-            if !installed {
-                let _ = working.try_set(Some(
-                    "Installing the Home Assistant extension. The first time can take a few \
-                     minutes."
-                        .to_owned(),
-                ));
-                match api::install_extension(ID, false, false).await {
-                    Ok(()) => {}
-                    // Another tab or an earlier try is installing it: wait for it below.
-                    Err(refused) if refused.underway.is_some() => {}
-                    Err(refused) => return stop(refused.error),
+            let extension = irori_types::ExtensionId::try_from(ID).expect("a valid id");
+
+            // Installed, by this try or another (a try that was stopped keeps installing):
+            // wait until the home has it, since its settings can't be saved before.
+            let mut asked = false;
+            let mut waited = Duration::ZERO;
+            let before = loop {
+                let home = match api::fetch_home().await {
+                    Ok(home) => home,
+                    Err(why) => return stop(why),
+                };
+                if !still_here() {
+                    return;
                 }
-            }
-            if !still_here() {
-                return;
-            }
-            let _ = working.try_set(Some("Signing in to Home Assistant…".to_owned()));
+                if let Some(before) = starts(&home) {
+                    break before;
+                }
+                if waited >= INSTALL_FOR {
+                    return stop(
+                        "The Home Assistant extension didn't finish installing. Look at the \
+                         Extensions page for why, and try again."
+                            .to_owned(),
+                    );
+                }
+                if !asked {
+                    say(
+                        "Installing the Home Assistant extension. The first time can take a \
+                         few minutes.",
+                    );
+                    match api::install_extension(ID, false, false).await {
+                        Ok(()) => {
+                            let _ = installed_here.try_set(true);
+                            asked = true;
+                        }
+                        // Another try is installing it: ask again after a wait, in case
+                        // that one failed.
+                        Err(refused) if refused.underway.is_some() => {
+                            let _ = installed_here.try_set(true);
+                        }
+                        Err(refused) => {
+                            // "Already installed": the next look finds it.
+                            asked = true;
+                            if !refused.error.contains("already installed") {
+                                return stop(refused.error);
+                            }
+                        }
+                    }
+                    if !still_here() {
+                        return;
+                    }
+                }
+                gloo_timers::future::sleep(Duration::from_secs(2)).await;
+                waited += Duration::from_secs(2);
+            };
+
+            say("Signing in to Home Assistant…");
             if let Err(why) =
                 api::set_extension_settings(ID, &settings(&address, &secret, only)).await
             {
                 return stop(why);
             }
-            // The extension starts again with what was saved; what it said before is out of
-            // date until it has.
-            gloo_timers::future::sleep(Duration::from_secs(2)).await;
+            // What it said before it started again with these settings is out of date.
+            // Settings that didn't change don't restart it, so this waits only so long.
+            let mut waited = Duration::ZERO;
+            while waited < RESTART_FOR {
+                gloo_timers::future::sleep(Duration::from_millis(500)).await;
+                waited += Duration::from_millis(500);
+                if !still_here() {
+                    return;
+                }
+                if let Ok(home) = api::fetch_home().await
+                    && starts(&home).is_some_and(|now| now > before)
+                {
+                    break;
+                }
+            }
 
             let mut waited = Duration::ZERO;
             let mut settled = 0u32;
             let mut seen = None::<usize>;
             let found = loop {
-                if !still_here() {
-                    return;
-                }
                 let home = match api::fetch_home().await {
                     Ok(home) => home,
                     Err(why) => return stop(why),
                 };
+                if !still_here() {
+                    return;
+                }
                 match read(&home) {
                     Reading::Stuck(why) => return stop(why),
                     Reading::Connecting { why } => {
@@ -212,15 +299,21 @@ pub fn ConnectHomeAssistant(
                         settled = 0;
                         seen = None;
                     }
-                    Reading::Running { held, layout } => {
+                    Reading::Running {
+                        held,
+                        layout,
+                        left_out,
+                    } => {
                         let _ = waiting_for.try_set(None);
-                        let _ = working.try_set(Some("Reading your Home Assistant…".to_owned()));
+                        say("Reading your Home Assistant…");
                         // It describes its devices over a few moments: it's all there once
-                        // the count has stopped moving. An empty one is given a few seconds.
+                        // the count has stopped moving. It is "running" from the moment it
+                        // starts, before it has reached Home Assistant, so nothing found is
+                        // only believed once it has had all the time a connection gets.
                         settled = if seen == Some(held) { settled + 1 } else { 0 };
                         seen = Some(held);
-                        if settled >= 2 && (held > 0 || layout.is_some() || waited >= POLL * 6) {
-                            break (held, layout);
+                        if settled >= 2 && (held > 0 || layout.is_some() || waited >= CONNECT_FOR) {
+                            break (held, layout, left_out);
                         }
                     }
                 }
@@ -229,36 +322,47 @@ pub fn ConnectHomeAssistant(
                         .try_get_untracked()
                         .flatten()
                         .unwrap_or_else(|| "Home Assistant didn't answer in time.".to_owned());
+                    let stop_mark = if why.ends_with(['.', '!', '?']) {
+                        ""
+                    } else {
+                        "."
+                    };
                     return stop(format!(
-                        "Couldn't connect to Home Assistant: {why} Check the address and the \
-                         token, and that Home Assistant is on."
+                        "Couldn't connect to Home Assistant: {why}{stop_mark} Check the address \
+                         and the token, and that Home Assistant is on."
                     ));
                 }
                 gloo_timers::future::sleep(POLL).await;
                 waited += POLL;
             };
 
-            if !still_here() {
-                return;
-            }
-            let (held, layout) = found;
+            let (held, layout, left_out) = found;
             // The rooms first, so each device is added into its own.
             if let Some(layout) = layout {
-                let _ = working.try_set(Some("Bringing over your rooms and floors…".to_owned()));
-                let extension = irori_types::ExtensionId::try_from(ID).expect("a valid id");
-                if let Err(why) = api::accept_layout(&extension, &layout).await {
+                say("Bringing over your rooms and floors…");
+                let accepted = api::accept_layout(&extension, &layout).await;
+                if !still_here() {
+                    return;
+                }
+                if let Err(why) = accepted {
                     return stop(format!("Couldn't bring your rooms over: {why}"));
                 }
             }
             if held > 0 {
-                let _ = working.try_set(Some("Adding your devices…".to_owned()));
-                let extension = irori_types::ExtensionId::try_from(ID).expect("a valid id");
-                if let Err(why) = api::add_found_devices(&extension, None).await {
+                say("Adding your devices…");
+                let added = api::add_found_devices(&extension, None).await;
+                if !still_here() {
+                    return;
+                }
+                if let Err(why) = added {
                     return stop(format!("Couldn't add your devices: {why}"));
                 }
             }
             crate::reload(live).await;
-            let result = live.home.with_untracked(brought);
+            if !still_here() {
+                return;
+            }
+            let result = live.home.with_untracked(|home| brought(home, left_out));
             let _ = token.try_set(String::new());
             let _ = working.try_set(None);
             done.run(Some(result));
@@ -270,6 +374,38 @@ pub fn ConnectHomeAssistant(
         attempt.update(|n| *n += 1);
         working.set(None);
         waiting_for.set(None);
+    };
+
+    // Skipping after this step installed the extension takes it away again, with the address
+    // and the token: otherwise it would keep trying Home Assistant in a home that said no.
+    let skip = move |_| {
+        if !installed_here.get_untracked() {
+            return done.run(None);
+        }
+        attempt.update(|n| *n += 1);
+        trouble.set(None);
+        working.set(Some("Removing the Home Assistant extension…".to_owned()));
+        spawn_local(async move {
+            // A new address takes the token tied to the old one with it.
+            let mut forget = serde_json::Map::new();
+            forget.insert("url".into(), "".into());
+            let _ = api::set_extension_settings(ID, &forget).await;
+            match api::uninstall_extension(ID).await {
+                Ok(()) => {
+                    let _ = installed_here.try_set(false);
+                    let _ = working.try_set(None);
+                    done.run(None);
+                }
+                Err(refused) => {
+                    let _ = working.try_set(None);
+                    let _ = trouble.try_set(Some(format!(
+                        "Couldn't remove the Home Assistant extension: {}. It can be removed \
+                         from the Extensions page.",
+                        refused.error
+                    )));
+                }
+            }
+        });
     };
 
     view! {
@@ -331,7 +467,7 @@ pub fn ConnectHomeAssistant(
             {move || working.get().map(|what| view! {
                 <p class="muted small" role="status">
                     {what}
-                    {move || waiting_for.get().map(|why| format!(" Home Assistant says: {why}"))}
+                    {move || waiting_for.get().map(|why| format!(" ({why})"))}
                 </p>
             })}
             {move || trouble.get().map(|why| view! { <p class="why">{why}</p> })}
@@ -348,9 +484,13 @@ pub fn ConnectHomeAssistant(
                         <button
                             type="button"
                             class="welcome-later"
-                            on:click=move |_| done.run(None)
+                            on:click=skip
                         >
-                            "Skip for now"
+                            {move || if installed_here.get() {
+                                "Skip and remove it"
+                            } else {
+                                "Skip for now"
+                            }}
                         </button>
                         <button type="submit" class="welcome-next">"Connect"</button>
                     }
@@ -367,7 +507,13 @@ mod tests {
 
     #[test]
     fn it_says_what_came_over() {
-        let said = |devices, rooms| said(&Brought { devices, rooms });
+        let said = |devices, rooms| {
+            said(&Brought {
+                devices,
+                rooms,
+                left_out: None,
+            })
+        };
         assert_eq!(said(12, 4), "12 devices in 4 rooms");
         assert_eq!(said(1, 1), "1 device in 1 room");
         assert_eq!(said(3, 0), "3 devices");
@@ -379,11 +525,74 @@ mod tests {
         assert_eq!(saved["url"], "http://ha.local:8123");
         assert_eq!(saved["token"], "abc");
         assert_eq!(saved["commands"], false);
-        assert_eq!(settings("a", "b", false)["commands"], true);
+        // Unticked, it leaves commands as the extension has them.
+        assert!(!settings("a", "b", false).contains_key("commands"));
     }
 
     #[test]
     fn before_the_extension_is_there_it_is_connecting() {
         assert_eq!(read(&Home::default()), Reading::Connecting { why: None });
+    }
+
+    fn running_home(waiting: Vec<irori_types::Waiting>) -> Home {
+        let extension: api::Extension = serde_json::from_value(serde_json::json!({
+            "state": "running",
+            "starts": 1,
+        }))
+        .expect("an extension");
+        let mut home = Home::default();
+        home.extensions.insert(
+            irori_types::ExtensionId::try_from(ID).expect("an id"),
+            api::Extension {
+                waiting,
+                ..extension
+            },
+        );
+        home
+    }
+
+    fn waiting(id: &str, reason: &str, secret: bool) -> irori_types::Waiting {
+        serde_json::from_value(serde_json::json!({
+            "unique_id": id,
+            "name": "Home Assistant",
+            "reason": reason,
+            "secret": secret.then(|| serde_json::json!({"path": ["token"], "label": "Access token"})),
+        }))
+        .expect("a waiting item")
+    }
+
+    /// Over the entity limit, the bridge runs and says so; that isn't a reason to stop.
+    #[test]
+    fn more_entities_than_it_brings_is_not_stuck() {
+        let home = running_home(vec![waiting(
+            "homeassistant-over-limit",
+            "12 more entities qualify than the 2000 this extension brings over.",
+            false,
+        )]);
+        assert_eq!(
+            read(&home),
+            Reading::Running {
+                held: 0,
+                layout: None,
+                left_out: Some(
+                    "12 more entities qualify than the 2000 this extension brings over.".to_owned()
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn a_token_without_rights_is_stuck_with_the_reason() {
+        let home = running_home(vec![waiting(
+            "homeassistant-not-admin",
+            "This access token's user isn't an administrator.",
+            true,
+        )]);
+        assert_eq!(
+            read(&home),
+            Reading::Stuck("This access token's user isn't an administrator.".to_owned())
+        );
+        assert_eq!(starts(&home), Some(1));
+        assert_eq!(starts(&Home::default()), None);
     }
 }

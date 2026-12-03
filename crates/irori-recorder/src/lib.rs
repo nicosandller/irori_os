@@ -418,17 +418,19 @@ impl Recorder {
     /// Remembers one change. If the writer is behind, the change is dropped and a warning is
     /// logged (the first time, and every thousand after). `class` is set for a sensor that
     /// measures or counts, and those are the sensors that get five-minute and hourly summaries.
-    pub fn append(&self, state: EntityState) {
-        self.append_with(state, None);
+    ///
+    /// Says whether the change was taken: `false` is a change that won't be in history.
+    pub fn append(&self, state: EntityState) -> bool {
+        self.append_with(state, None)
     }
 
     /// [`Self::append`] for a sensor whose `state_class` says it is summarized.
-    pub fn append_with(&self, state: EntityState, class: Option<StateClass>) {
+    pub fn append_with(&self, state: EntityState, class: Option<StateClass>) -> bool {
         {
             let mut queue = lock(&self.shared.mailbox.queue);
             if !self.shared.mailbox.alive.load(Ordering::SeqCst) {
                 tracing::warn!("the recorder has stopped; a state change was not saved");
-                return;
+                return false;
             }
             if queue.appends >= QUEUE {
                 drop(queue);
@@ -439,7 +441,7 @@ impl Recorder {
                         "the recorder fell behind and dropped state changes"
                     );
                 }
-                return;
+                return false;
             }
             queue
                 .jobs
@@ -447,6 +449,7 @@ impl Recorder {
             queue.appends += 1;
         }
         self.shared.mailbox.wake.notify_one();
+        true
     }
 
     /// Records that `entity_id` is summarized as `class`, even before its next change. The
@@ -1343,10 +1346,13 @@ mod tests {
         assert_eq!(recorder.dropped(), 0);
         // The queue looks full: the writer isn't woken, so it stays that way for the append.
         lock(&recorder.shared.mailbox.queue).appends = QUEUE;
-        recorder.append(sample("switch.plug", true, now()));
+        assert!(
+            !recorder.append(sample("switch.plug", true, now())),
+            "says it was dropped"
+        );
         assert_eq!(recorder.dropped(), 1);
         lock(&recorder.shared.mailbox.queue).appends = 0;
-        recorder.append(sample("switch.plug", false, now()));
+        assert!(recorder.append(sample("switch.plug", false, now())));
         assert!(recorder.check());
         assert_eq!(recorder.dropped(), 1, "one that fits isn't counted");
     }

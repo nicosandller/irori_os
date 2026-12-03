@@ -157,7 +157,9 @@ smoke() {
     echo "error: irori isn't running; start it with dev/pi up" >&2
     exit 1
   fi
-  "$tooling_dir/smoke-test.sh" "http://127.0.0.1:$port"
+  # A home with no owner answers only to its setup code, which is in the container.
+  IRORI_SETUP_CODE="$("${compose[@]}" exec -T pi sh -c 'cat "${IRORI_DATA:-/var/lib/irori}/setup.code"' 2>/dev/null || true)" \
+    "$tooling_dir/smoke-test.sh" "http://127.0.0.1:$port"
 }
 
 # Docker Desktop on a Mac has no way to pass a USB device through to a container — there's no

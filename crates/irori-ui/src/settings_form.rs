@@ -76,10 +76,12 @@ fn blank_blocks_save(required: bool, is_secret: bool, saved: bool, text: &str) -
 }
 
 /// A plain warning beside a text field, shown only while its value starts with `starts_with`
-/// (ignoring case and leading spaces): an `http://` address, say.
+/// (ignoring case and leading spaces): an `http://` address, say. Not while it starts with one of
+/// `except_starts_with`: an `http://` address on this machine, where nothing crosses the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Warning {
     starts_with: String,
+    except_starts_with: Vec<String>,
     text: String,
 }
 
@@ -88,15 +90,25 @@ impl Warning {
         let warn = field_schema.get(WARN)?;
         Some(Self {
             starts_with: warn.get("starts_with")?.as_str()?.to_ascii_lowercase(),
+            except_starts_with: warn
+                .get("except_starts_with")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .collect(),
             text: warn.get("text")?.as_str()?.to_owned(),
         })
     }
 
     fn applies_to(&self, value: &str) -> bool {
-        value
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with(&self.starts_with)
+        let value = value.trim_start().to_ascii_lowercase();
+        value.starts_with(&self.starts_with)
+            && !self
+                .except_starts_with
+                .iter()
+                .any(|except| value.starts_with(except))
     }
 }
 
@@ -1139,6 +1151,28 @@ mod tests {
         assert!(warning.applies_to("  HTTP://192.168.1.20"));
         assert!(!warning.applies_to("https://homeassistant.local:8123"));
         assert!(!warning.applies_to(""));
+    }
+
+    #[test]
+    fn a_warning_leaves_out_what_its_exceptions_start_with() {
+        let schema = serde_json::json!({
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "x-irori-warn": {
+                        "starts_with": "http://",
+                        "except_starts_with": ["http://127.", "http://localhost"],
+                        "text": "Not encrypted.",
+                    },
+                },
+            },
+        });
+        let fields = fields_from_schema(&schema);
+        let warning = fields[0].warning.clone().expect("a warning");
+        assert!(warning.applies_to("http://192.168.1.20:8123"));
+        assert!(!warning.applies_to("http://127.0.0.1:8123"));
+        assert!(!warning.applies_to(" HTTP://LOCALHOST:8123"));
+        assert!(!warning.applies_to("https://192.168.1.20:8123"));
     }
 
     #[test]
