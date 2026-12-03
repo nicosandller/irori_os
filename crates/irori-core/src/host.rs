@@ -262,6 +262,24 @@ impl HostInner {
     }
 }
 
+/// Why an extension wasn't uninstalled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRemoved {
+    /// It couldn't undo what it changed outside Irori (its manifest says `tidies_up`), and says
+    /// why. Uninstalling it anyway leaves that as it is.
+    NotUndone(String),
+    /// Removing it failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotUndone(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 impl ExtensionHost {
     /// Starts every built-in, each supervised in its own task. Fails if two share an id.
     pub fn start(core: &Core, builtins: Vec<Builtin>, timing: Timing) -> Result<Self, String> {
@@ -439,10 +457,22 @@ impl ExtensionHost {
     }
 
     /// Stops the extension, removes its devices, forgets it, and deletes its package directory.
-    /// One whose manifest says `tidies_up` is asked to undo what it changed outside Irori first;
-    /// if it can't, nothing is removed and its reason is the error.
-    pub async fn uninstall(&self, id: &ExtensionId) -> Result<(), String> {
-        self.inner.core.tidy_up(id).await?;
+    /// One whose manifest says `tidies_up` is asked to undo what it changed outside Irori first.
+    /// If it can't, nothing is removed and [`NotRemoved::NotUndone`] says why, unless `anyway`:
+    /// then it's removed all the same, and what it couldn't undo stays as it is out there (the
+    /// owner was told what, by the refusal they chose to override).
+    pub async fn uninstall(&self, id: &ExtensionId, anyway: bool) -> Result<(), NotRemoved> {
+        if let Err(why) = self.inner.core.tidy_up(id).await {
+            if !anyway {
+                return Err(NotRemoved::NotUndone(why));
+            }
+            tracing::warn!(extension = %id, %why, "removed anyway, without undoing what it changed outside Irori");
+        }
+        self.remove(id).await.map_err(NotRemoved::Failed)
+    }
+
+    /// The removal itself, once tidying up is done or skipped.
+    async fn remove(&self, id: &ExtensionId) -> Result<(), String> {
         let task = {
             let mut running = self
                 .inner

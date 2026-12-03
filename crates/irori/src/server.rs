@@ -2946,7 +2946,17 @@ async fn install_url(State(state): State<AppState>, Json(body): Json<InstallUrl>
 
 /// Uninstalls an extension, and removes every device it brought in with it: installing it again
 /// starts from nothing in the home, with everything it finds listed under "+ Add device".
-async fn uninstall(State(state): State<AppState>, Path(id): Path<ExtensionId>) -> Response {
+///
+/// One that changed things outside Irori (its manifest says `tidies_up`) undoes them first. If
+/// it can't, nothing is removed, and the answer says `undo_failed` with its reason, so the page
+/// can offer `?force=true`: removed anyway, leaving those changes as they are. Uninstalling
+/// never becomes impossible because the other system is gone.
+async fn uninstall(
+    State(state): State<AppState>,
+    Path(id): Path<ExtensionId>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let force = query.as_deref() == Some("force=true");
     let claim = match state
         .0
         .host
@@ -2959,8 +2969,23 @@ async fn uninstall(State(state): State<AppState>, Path(id): Path<ExtensionId>) -
     // stopped but its devices still in the home.
     tokio::spawn(async move {
         let _claim = claim;
-        if let Err(why) = state.0.host.uninstall(&id).await {
-            return refused(StatusCode::BAD_REQUEST, why);
+        match state.0.host.uninstall(&id, force).await {
+            Ok(()) => {}
+            Err(irori_core::NotRemoved::NotUndone(why)) => {
+                #[derive(Debug, Serialize)]
+                struct UndoFailed {
+                    error: String,
+                    code: &'static str,
+                }
+                let failed = UndoFailed {
+                    error: why,
+                    code: "undo_failed",
+                };
+                return (StatusCode::CONFLICT, Json(failed)).into_response();
+            }
+            Err(irori_core::NotRemoved::Failed(why)) => {
+                return refused(StatusCode::BAD_REQUEST, why);
+            }
         }
         let Ok(protocol) = irori_types::ProtocolId::try_from(id.as_str()) else {
             return StatusCode::NO_CONTENT.into_response();

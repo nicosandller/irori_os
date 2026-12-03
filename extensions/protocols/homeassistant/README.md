@@ -128,8 +128,9 @@ reached, the flow stays off too and you're told why.
   Irori is back.** Switch it on in Home Assistant yourself if you stop Irori for good without
   removing this extension.
 - **Removing this extension** first switches back on everything it switched off. If Home
-  Assistant can't be reached then, the extension isn't removed, and Irori says which automations
-  are still off.
+  Assistant can't be reached then, Irori says which automations are still off and doesn't
+  remove it yet. **Uninstall anyway** removes it all the same, and those automations stay off in
+  Home Assistant until you switch them on there yourself.
 - With "Let Irori control devices" off, nothing is switched: the flow stays off, and you're told
   why.
 

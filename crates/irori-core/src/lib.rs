@@ -35,7 +35,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 pub use clock::{Clock, SystemClock};
 pub use events::Event;
-pub use host::{ExtensionHost, InboundLink, PackageClaim, PackageWork, Timing, Underway};
+pub use host::{
+    ExtensionHost, InboundLink, NotRemoved, PackageClaim, PackageWork, Timing, Underway,
+};
 pub use people::{NOTE_ACTIONS, Notes, Person};
 pub use reach::{Reach, Rooms, Seen};
 pub use services::{CallError, Command};
@@ -1356,11 +1358,12 @@ impl Core {
             .map_err(|why| match why {
                 CallActionError::NotRunning(_) => format!(
                     "`{extension}` has to be running to undo what it changed outside Irori \
-                     before it's removed: turn it on, then remove it"
+                     before it's removed: turn it on, then remove it. Removing it anyway leaves \
+                     those changes as they are"
                 ),
                 CallActionError::Timeout => format!(
                     "`{extension}` didn't finish undoing what it changed outside Irori in time, \
-                     so it wasn't removed"
+                     so it wasn't removed. Removing it anyway leaves what it didn't undo as it is"
                 ),
                 CallActionError::Failed(why) => why,
             })

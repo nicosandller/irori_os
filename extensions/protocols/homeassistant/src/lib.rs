@@ -288,8 +288,8 @@ struct Bridge {
 fn cant_remove(held: &[Held], why: &str) -> String {
     format!(
         "Irori switched off Home Assistant automations ({}) and couldn't switch them back on: \
-         {why}. Try again once Home Assistant is reachable, or switch them on in Home Assistant \
-         yourself and press Forget beside each in Automations → Bring over from Home Assistant",
+         {why}. Try again once Home Assistant is reachable. Uninstalling anyway leaves them off \
+         in Home Assistant until you switch them on there yourself",
         twins::names(held)
     )
 }
@@ -498,7 +498,8 @@ impl Bridge {
         self.twins_unreadable.as_ref().map(|why| {
             format!(
                 "the list of Home Assistant automations Irori switched off couldn't be read \
-                 ({why}); removing this extension now would leave them off, so it stays"
+                 ({why}), so they can't be switched back on. Uninstalling anyway leaves any it \
+                 switched off as they are in Home Assistant"
             )
         })
     }

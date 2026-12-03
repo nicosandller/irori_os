@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use irori_core::{
-    CallError, Command, Core, Event, ExtensionHost, ExtensionStatus, SystemClock, Timing,
+    CallError, Command, Core, Event, ExtensionHost, ExtensionStatus, NotRemoved, SystemClock,
+    Timing,
 };
 use irori_protocol::types::{
     Availability, Capabilities, Context, ContextId, DeviceDescription, EntityDescription, EntityId,
@@ -1781,7 +1782,7 @@ async fn uninstalling_deletes_the_old_versions_an_update_kept() {
     )
     .expect("written");
 
-    host.uninstall(&ExtensionId::try_from("lamp").expect("valid"))
+    host.uninstall(&ExtensionId::try_from("lamp").expect("valid"), false)
         .await
         .expect("uninstalled");
 
@@ -2409,7 +2410,8 @@ impl Protocol for Tidy {
 }
 
 /// An extension whose manifest says `tidies_up` is asked before it's removed, and stays
-/// installed and running when it can't tidy up; one that doesn't is never asked.
+/// installed and running when it can't tidy up, unless the owner removes it anyway; one that
+/// doesn't say `tidies_up` is never asked.
 #[tokio::test(start_paused = true)]
 async fn an_extension_that_tidies_up_is_asked_before_it_goes() {
     use std::sync::atomic::Ordering;
@@ -2421,13 +2423,17 @@ async fn an_extension_that_tidies_up_is_asked_before_it_goes() {
     .await;
     let id = ExtensionId::try_from("tidy").expect("valid");
 
-    let refused = host.uninstall(&id).await;
-    assert_eq!(refused, Err("the other system is away".to_owned()));
+    let refused = host.uninstall(&id, false).await;
+    assert_eq!(
+        refused,
+        Err(NotRemoved::NotUndone("the other system is away".to_owned()))
+    );
     assert_eq!(TIDIED.load(Ordering::SeqCst), 1);
     assert_eq!(status(&core, "tidy"), Some(ExtensionStatus::Running));
 
-    CANT_TIDY.store(false, Ordering::SeqCst);
-    host.uninstall(&id).await.expect("removed");
+    // The owner chose to remove it anyway: it's still asked, in case it can now, and then it
+    // goes whatever it answers.
+    host.uninstall(&id, true).await.expect("removed anyway");
     assert_eq!(TIDIED.load(Ordering::SeqCst), 2);
     assert_eq!(status(&core, "tidy"), None);
 

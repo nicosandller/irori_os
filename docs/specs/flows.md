@@ -341,8 +341,9 @@ answer (a read slower than 8 s switches nothing), so the page is never told "not
 about one that then goes off. When Automations first sees the Home Assistant extension, after a
 failed hand-over, and when the list is opened, any twin on the list whose flow is off or gone is
 asked back. A removal that can't switch every twin back on is refused, and the ones switched on
-for flows still on are switched off again. A stored list that can't be read is left as it is:
-nothing is switched off and the extension isn't removed until it can be.
+for flows still on are switched off again; the owner can uninstall it anyway, and the ones named
+stay off in Home Assistant. A stored list that can't be read is left as it is: nothing is
+switched off, and the extension is removed only if the owner uninstalls it anyway.
 
 **Bringing a Home Assistant automation over** (issue #198). All or nothing: half an automation
 would run differently from the whole one Home Assistant keeps running. What translates:

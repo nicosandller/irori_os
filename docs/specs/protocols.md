@@ -122,7 +122,7 @@ core's process.
 | Send a picture | receives a camera or image entity's `unique_id`; replies with a picture or why there's none | Only for its own `camera` and `image` entities. §5.2 |
 | Send live video | receives a camera entity's `unique_id`, a quality and the codecs the page plays; sends an init segment, then video, until told to stop | Only for its own `camera` entities that say `live`. §5.3 |
 | Answer another extension | receives a question (a method and its parameters) from an extension its manifest names in `answers`; replies with JSON or why not | Only with `answers` in its manifest. §5.5 |
-| Tidy up before removal | is told it's about to be removed; undoes what it changed outside Irori, replies with a result | Only with `tidies_up` in its manifest. An error keeps it installed. §5.6 |
+| Tidy up before removal | is told it's about to be removed; undoes what it changed outside Irori, replies with a result | Only with `tidies_up` in its manifest. An error keeps it installed unless the owner uninstalls it anyway. §5.6 |
 | Store small data | key (1–128 characters) → JSON value, up to 64 KB each; load, store, forget | Private to the protocol, kept across restarts of it and of Irori, in the data directory's database. E.g. pairing keys, a cloud token refresh, the value a helper was left at. Not for settings (a person's decisions go in the config directory) and not for history |
 | Log | leveled, structured log lines | Tagged with the protocol id |
 
@@ -298,9 +298,13 @@ switched off for flows that ran in their place (issue #199).
 - **On the wire** it is `removing { id }`, answered with `action_result { id, error? }`. In the
   SDK it is `Incoming::Removing`, answered with `reply`. A protocol with nothing to undo answers
   at once.
-- **An error keeps it installed.** The removal is refused with the protocol's words, which say
-  what's left and what to do. A protocol that isn't running, or doesn't answer within 30
-  seconds, isn't removed either: what it changed would otherwise be left with nobody to undo it.
+- **An error keeps it installed, until the owner says otherwise.** The removal is refused with
+  the protocol's words, which say what's left and what to do. A protocol that isn't running, or
+  doesn't answer within 30 seconds, isn't removed either. The refusal is `409` with `code:
+  "undo_failed"`, and the Extensions page then offers **Uninstall anyway**
+  (`DELETE /api/extensions/<id>?force=true`): the protocol is still asked, in case it can undo
+  it now, and is removed whatever it answers, leaving what it couldn't undo as it is. Uninstalling
+  never becomes impossible because the other system is gone for good.
 - **It is sent only when the extension is removed**, not when Irori stops or the extension is
   updated or restarted: then it is `stop`, and what it changed stays until it runs again.
 
