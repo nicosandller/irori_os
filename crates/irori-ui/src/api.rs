@@ -167,6 +167,9 @@ pub struct Extension {
     /// Whether it's an automation engine.
     #[serde(default)]
     pub engine: bool,
+    /// How many times it has started since Irori did: it goes up when new settings restart it.
+    #[serde(default)]
+    pub starts: u64,
 }
 
 /// An extension's page, as its manifest describes it.
