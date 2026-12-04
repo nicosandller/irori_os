@@ -19,17 +19,17 @@ pub struct Settings {
     /// The email address the PetKit app signs in with. Signing in here may sign out another app
     /// using the same account (Home Assistant, often); a second PetKit account with the devices
     /// shared to it avoids that.
-    #[schemars(title = "Email")]
+    #[schemars(title = "Email", with = "String", default = "blank")]
     pub email: Option<String>,
     /// The account's password.
     #[schemars(title = "Password")]
     pub password: Option<Secret>,
     /// The country or region the account was made in, as the PetKit app lists it: `JP`, `US`,
     /// `DE`… It picks which of PetKit's servers holds the account.
-    #[schemars(title = "Country or region")]
+    #[schemars(title = "Country or region", with = "String", default = "blank")]
     pub region: Option<String>,
     /// The home's time zone, e.g. `Asia/Tokyo`. PetKit counts a feeder's day in it.
-    #[schemars(title = "Time zone")]
+    #[schemars(title = "Time zone", with = "String", default = "blank")]
     pub time_zone: Option<String>,
     /// How many calls a day Irori may make to PetKit. PetKit publishes no limit; another app on
     /// the same account (Home Assistant) makes its own. Reading each device once takes one call.
@@ -64,6 +64,12 @@ impl Settings {
             time_zone_name,
         })
     }
+}
+
+/// Blank: what the form starts the account's fields at. They're in its body, not folded away
+/// under "Advanced" as a field that may be left unset would be: there's no use without them.
+fn blank() -> String {
+    String::new()
 }
 
 fn default_daily_calls() -> u32 {
@@ -152,6 +158,10 @@ mod tests {
     fn nothing_is_required_so_the_extension_starts_without_setup() {
         let schema = serde_json::to_value(schemars::schema_for!(Settings)).expect("a schema");
         assert_eq!(schema.get("required"), None, "{schema:#}");
+        // Not nullable, so the settings form shows them rather than folding them away.
+        for field in ["email", "region", "time_zone"] {
+            assert_eq!(schema["properties"][field]["type"], json!("string"), "{field}");
+        }
         let settings = load(json!({})).expect("valid");
         assert_eq!(settings.account(), None);
         assert_eq!(settings.daily_calls, 3_000);

@@ -15,10 +15,8 @@
     "email": {
       "title": "Email",
       "description": "The email address the PetKit app signs in with. Signing in here may sign out another app\nusing the same account (Home Assistant, often); a second PetKit account with the devices\nshared to it avoids that.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "type": "string",
+      "default": ""
     },
     "password": {
       "title": "Password",
@@ -35,18 +33,14 @@
     "region": {
       "title": "Country or region",
       "description": "The country or region the account was made in, as the PetKit app lists it: `JP`, `US`,\n`DE`… It picks which of PetKit's servers holds the account.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "type": "string",
+      "default": ""
     },
     "time_zone": {
       "title": "Time zone",
       "description": "The home's time zone, e.g. `Asia/Tokyo`. PetKit counts a feeder's day in it.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "type": "string",
+      "default": ""
     }
   },
   "$defs": {
