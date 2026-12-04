@@ -149,7 +149,15 @@ impl Cloud {
         }
     }
 
-    #[cfg(test)]
+    /// Another passport server: a stand-in, for tests and debug builds.
+    #[cfg(any(test, debug_assertions))]
+    pub fn with_passport(mut self, passport: String) -> Self {
+        self.passport = passport;
+        self
+    }
+
+    /// Trusts one more gateway host: a stand-in's, for tests and debug builds.
+    #[cfg(any(test, debug_assertions))]
     pub fn trusting(mut self, host: &str) -> Self {
         self.gateway_hosts.push(host.to_owned());
         self

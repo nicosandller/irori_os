@@ -60,7 +60,11 @@ impl Protocol for PetKit {
             Some(account) => {
                 let http = irori_cloud::client(concat!("irori-petkit/", env!("CARGO_PKG_VERSION")))
                     .map_err(|error| ProtocolError::new(format!("no HTTPS client: {error}")))?;
-                Some(Cloud::new(http, cloud::PASSPORT, account))
+                Some(passport_override(Cloud::new(
+                    http,
+                    cloud::PASSPORT,
+                    account,
+                )))
             }
             None => None,
         };
@@ -378,10 +382,17 @@ impl World {
 
     /// A call went through: whatever kept PetKit from answering is over.
     fn worked(&mut self) {
-        if matches!(
-            self.trouble,
-            Some(Trouble::Unreachable(_) | Trouble::Contested)
-        ) {
+        if matches!(self.trouble, Some(Trouble::Unreachable(_))) {
+            self.trouble = None;
+        }
+        // Another app ending the session is over once a session has outlived the window it was
+        // ended in; a call that works right after signing in again says nothing about that.
+        let now = self.now();
+        let lasted = self
+            .ledger
+            .signed_in_at
+            .is_some_and(|at| now.saturating_sub(at) >= self.timing.contested.as_secs());
+        if self.trouble == Some(Trouble::Contested) && lasted {
             self.trouble = None;
         }
     }
@@ -457,8 +468,13 @@ impl World {
                 ) {
                     self.trouble = None;
                 }
-                if !self.listed_once && !self.listing {
-                    self.next_list = Some(Instant::now());
+                // A failed listing that ended the session left no relist due.
+                if !self.listing && self.next_list.is_none() {
+                    self.next_list = Some(if self.listed_once {
+                        Instant::now() + self.timing.relist
+                    } else {
+                        Instant::now()
+                    });
                 }
                 for (call, again) in std::mem::take(&mut self.waiting) {
                     self.command(call, again).await;
@@ -1035,6 +1051,22 @@ impl World {
             self.readings_dirty = false;
         }
     }
+}
+
+/// In a debug build only, `IRORI_PETKIT_PASSPORT` points the extension at a stand-in for PetKit's
+/// cloud on this machine, for trying it in a scratch home without a real account. A release build
+/// never reads it, and an address that isn't this machine's is ignored.
+fn passport_override(cloud: Cloud) -> Cloud {
+    #[cfg(debug_assertions)]
+    if let Ok(passport) = std::env::var("IRORI_PETKIT_PASSPORT")
+        && let Some(local) = passport.strip_prefix("http://127.0.0.1:")
+        && local.trim_end_matches('/').parse::<u16>().is_ok()
+    {
+        tracing::warn!("using a stand-in for PetKit's cloud at {passport}");
+        let passport = format!("{}/", passport.trim_end_matches('/'));
+        return cloud.with_passport(passport).trusting("127.0.0.1");
+    }
+    cloud
 }
 
 /// Which account a session is for, without keeping its email in the clear.

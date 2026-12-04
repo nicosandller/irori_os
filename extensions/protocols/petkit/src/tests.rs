@@ -727,3 +727,34 @@ async fn polling_stops_at_the_days_share_and_feeds_still_go_out() {
         .expect("a feed goes out past the share");
     world.shutdown().await;
 }
+
+#[tokio::test]
+async fn the_device_list_is_still_fetched_again_after_signing_in_afresh() {
+    let fake = home().await;
+    let quick = Timing {
+        relist: Duration::from_millis(100),
+        ..FAST
+    };
+    let mut world = world(Some(&fake), BTreeMap::new(), quick).await;
+    world
+        .state(&format!("{FEEDER}:fed_today"), |r| number(r).is_some())
+        .await;
+    fake.sign_out();
+    world
+        .until("a second sign-in", |_| {
+            (fake.to("user/login").len() == 2).then_some(())
+        })
+        .await;
+    let listed = |fake: &Fake| {
+        fake.to("group/family/list")
+            .iter()
+            .filter(|r| r.headers.get("x-session").map(String::as_str) == Some("session-3"))
+            .count()
+    };
+    world
+        .until("a listing with the new session", |_| {
+            (listed(&fake) >= 1).then_some(())
+        })
+        .await;
+    world.shutdown().await;
+}
