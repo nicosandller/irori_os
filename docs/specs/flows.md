@@ -138,7 +138,7 @@ made earlier in the run:
    it with `error` ("too many steps"), a guard against fan-out, since cycles can't exist.
 6. `restart` supersedes a run (outcome `superseded`); disabling, editing or removing the flow
    aborts it (`aborted`, with `disabled`, `changed` or `removed`); `cancel` from the page aborts it
-   with `cancelled`.
+   with `cancelled`. A run that is waiting carries on across a restart (§6.1).
 
 Tokens run in a deterministic order: by time, then by the order they were created.
 
@@ -260,12 +260,45 @@ Ordinary non-matching changes (`on → off` for a `to: true` trigger) aren't nea
 the "why didn't it fire?" timeline, which the page builds from the watched entities' history.
 
 The extension keeps the last **200 runs** and **100 near-misses** per flow, as JSON Lines in its
-private state directory, plus the runs in progress in memory. A run still going when the extension
-stops is recorded as `aborted` with reason `shutdown`. The runs in progress are also kept in
-`running.json` there, rewritten whenever one starts or ends, so a stop that gives no warning (a
-crash, a kill, the power going) doesn't lose them: at the next start each is recorded as `aborted`
-with reason `interrupted`, as far as it had got when last kept. Neither kind is resumed; a run's
-waits and delays end with it.
+private state directory. The runs in progress are kept there too, in `running.json` (§6.1).
+
+### 6.1 Across a restart
+
+A run that is waiting (at a `delay`, a `wait` or a `join`) carries on after Irori or
+the extension restarts: an update, Settings → Restart, the supervisor bringing a crashed
+extension back, or the power coming back.
+
+- **Kept as it goes.** `running.json` holds each run in progress: its record so far, where each
+  path is, its variables, and the moments it waits for, as wall-clock times. It's rewritten
+  whenever a run starts, ends or takes a step, not when a wait only reads the home again, and
+  before a call goes out. It's synced to the disk only when a run in it is waiting, or waited
+  and is now calling, so flows that never wait never sync. No run in progress, no file. Nothing
+  is written to `irori.db`.
+- **A stop.** A stop with warning ends only the runs with a call under way (`aborted`,
+  `shutdown`); the rest stay in the file. A stop without warning leaves the file as last kept.
+- **The next start** takes the runs back after arming the flows and before `startup` triggers
+  fire. In this order:
+  1. The flow has to be there, on, armed and at the same version. Otherwise the run ends
+     `aborted` as `removed`, `disabled` or `changed` (or `interrupted`, naming why the flow can't
+     run), and the step it was on says the flow changed while Irori was stopped.
+  2. A run caught with a call under way ends `interrupted`. Whether the call happened can't be
+     known, and **a step that ran is never run again**.
+  3. A run whose earliest deadline passed more than **1 hour** before the start ends `aborted`
+     as `overdue`. Its step says what was due, when, and how late it would have been.
+  4. Every other run goes on with the same run id and record. Each step it was on says
+     "resumed after a restart". A delay ends at the moment it always would have. A `wait`'s
+     `for` counts again from the start, as a trigger's `for` does (§3): whether it held while
+     Irori was stopped can't be known.
+- **Late, but not into an empty home.** Irori brings the home back unavailable and the
+  extensions describe it again one by one (entities.md §4.6). A resumed run waits, at most
+  **2 minutes**, for every entity its flow names to be available. Then a `wait` looks at the
+  home once more, so what it waits for wins over a timeout that ran out while Irori was stopped,
+  and whatever fell due goes on, its step stamped with when it really did.
+- A file from before runs could be resumed holds the records alone: those runs end `interrupted`.
+  A file that doesn't read is set aside as `running.json.unreadable`, and the extension starts
+  without it.
+- Not kept: firings waiting their turn in a `queued` flow, and a trigger's `for` (it starts again
+  when its entity comes back, §3).
 
 ---
 

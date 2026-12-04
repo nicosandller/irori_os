@@ -283,6 +283,90 @@ async fn a_run_cut_off_without_warning_is_recorded_at_the_next_start() {
     assert!(!running.exists(), "nothing left in progress");
 }
 
+/// A run that is only waiting carries on across a stop, with warning or without: it's kept on
+/// disk as it goes, and taken back at the next start (issue #93).
+#[tokio::test]
+async fn a_waiting_run_carries_on_across_a_stop() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir_all(dir.path().join("flows")).expect("mkdir");
+    std::fs::write(
+        dir.path().join("flows/hallway_motion_light.json"),
+        include_str!("../../../fixtures/types/flow/valid/hallway.json"),
+    )
+    .expect("wrote the flow");
+    let flow: irori_types::RuleId = "hallway_motion_light".parse().expect("an id");
+    let running = dir.path().join("data/running.json");
+
+    let start = || async {
+        let (core_end, engine_end) = tokio::io::duplex(1 << 20);
+        let (calls_tx, calls) = mpsc::unbounded_channel();
+        tokio::spawn(fake_core(core_end, calls_tx));
+        let (read, write) = tokio::io::split(engine_end);
+        let (_, client, _incoming) = irori_protocol::engine::connect(read, write)
+            .await
+            .expect("connects");
+        let store = Store::open(dir.path().join("flows"), dir.path().join("data"));
+        let (service, answers) = Service::start(client, store).await.expect("starts");
+        (service, answers, calls)
+    };
+
+    let (mut service, mut answers, mut calls) = start().await;
+    let mut moved = binary(MOTION, true);
+    moved.last_updated =
+        Timestamp::from_jiff(stamp().as_jiff() + jiff::SignedDuration::from_secs(1));
+    moved.last_changed = moved.last_updated;
+    assert!(
+        service
+            .incoming(Incoming::StateChanged {
+                entity_id: id(MOTION),
+                old_state: Some(Box::new(binary(MOTION, false))),
+                new_state: Box::new(moved),
+            })
+            .await
+    );
+    calls.recv().await.expect("the light is asked to come on");
+    let (call_id, result) = answers.recv().await.expect("the call's answer");
+    service
+        .engine
+        .call_finished(call_id, result, irori_engine_automations::now());
+    service.apply_effects();
+    // The hall is still occupied: waiting for it to clear.
+    let run_id = service.engine.in_progress()[0].run_id.clone();
+    let kept = std::fs::read_to_string(&running).expect("kept on disk");
+    assert!(kept.contains("\"resume\""), "{kept}");
+
+    // Gone without warning, then back: the run goes on, and isn't on the record as ended.
+    drop(service);
+    let (mut service, _answers, mut calls) = start().await;
+    let active = service.engine.active(None);
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0].record.run_id, run_id);
+    assert_eq!(active[0].at[0].node.as_str(), "clear");
+    assert_eq!(active[0].at[0].doing, "waiting");
+    assert!(service.store.runs(&flow).is_empty());
+    assert!(calls.try_recv().is_err(), "the light isn't asked again");
+
+    // A stop with warning keeps it too.
+    service.engine.shutdown(irori_engine_automations::now());
+    service.apply_effects();
+    assert!(running.exists());
+    drop(service);
+    let (service, _answers, _calls) = start().await;
+    assert_eq!(service.engine.in_progress()[0].run_id, run_id);
+    assert!(service.store.runs(&flow).is_empty());
+
+    // Stopped after its end was recorded and before the file was written again: it isn't
+    // taken back a second time.
+    let mut ended = service.engine.in_progress()[0].clone();
+    ended.outcome = Some(irori_flow_types::trace::Outcome::Completed);
+    service.store.add_run(&ended);
+    drop(service);
+    let (service, _answers, _calls) = start().await;
+    assert!(service.engine.idle());
+    assert_eq!(service.store.runs(&flow).len(), 1);
+    assert!(!running.exists());
+}
+
 #[tokio::test]
 async fn it_arms_what_it_finds_calls_as_its_runs_and_answers_its_page() {
     let dir = tempfile::tempdir().expect("a temp dir");
