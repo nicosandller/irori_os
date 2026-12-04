@@ -273,9 +273,11 @@ the extension restarts: an update, Settings → Restart, the supervisor bringing
 extension back, or the power coming back.
 
 - **Kept as it goes.** `running.json` holds each run in progress: its record so far, where each
-  path is, its variables, and the moments it waits for, as wall-clock times. It's rewritten,
-  synced, whenever a run starts, ends or takes a step, not when a wait only reads the home again,
-  and before a call goes out. No run in progress, no file. Nothing is written to `irori.db`.
+  path is, its variables, and the moments it waits for, as wall-clock times. It's rewritten
+  whenever a run starts, ends or takes a step, not when a wait only reads the home again, and
+  before a call goes out. It's synced to the disk only when a run in it is waiting, or waited
+  and is now calling, so flows that never wait never sync. No run in progress, no file. Nothing
+  is written to `irori.db`.
 - **A stop.** A stop with warning ends only the runs with a call under way (`aborted`,
   `shutdown`); the rest stay in the file. A stop without warning leaves the file as last kept.
 - **The next start** takes the runs back after arming the flows and before `startup` triggers

@@ -71,6 +71,9 @@ pub struct Service {
     /// The engine's [`Engine::progress`] when the runs in progress were last kept on disk:
     /// `None` until they first are.
     kept: Option<u64>,
+    /// The runs in progress that have been kept waiting: what a restart could resume, so what
+    /// has to reach the disk before their next call goes out.
+    kept_waiting: BTreeSet<ContextId>,
     /// What Home Assistant answered about its automations, read beside the loop
     /// ([`home_assistant`]); the loop finishes with it.
     fetched_tx: mpsc::UnboundedSender<home_assistant::Fetched>,
@@ -262,6 +265,7 @@ impl Service {
             waiting: BTreeSet::new(),
             calls,
             kept: None,
+            kept_waiting: BTreeSet::new(),
             twins_underway: BTreeSet::new(),
             twins_reconciled: false,
             home_assistant_here: false,
@@ -501,7 +505,22 @@ impl Service {
         // Kept on each step a run takes, not each time a wait reads the home again.
         let progress = self.engine.progress();
         if self.kept != Some(progress) {
-            self.store.keep_running(&self.engine.saved());
+            let saved = self.engine.saved();
+            // Synced only when it protects something: a run that is waiting (the power going
+            // mustn't lose it), or one that waited and is now calling (an older copy would make
+            // the call again). A home whose flows never wait never syncs.
+            let ids: BTreeSet<&ContextId> = saved.iter().map(|run| &run.record.run_id).collect();
+            self.kept_waiting.retain(|id| ids.contains(id));
+            let sync = saved
+                .iter()
+                .any(|run| run.waiting() || self.kept_waiting.contains(&run.record.run_id));
+            self.kept_waiting.extend(
+                saved
+                    .iter()
+                    .filter(|run| run.waiting())
+                    .map(|run| run.record.run_id.clone()),
+            );
+            self.store.keep_running(&saved, sync);
             self.kept = Some(progress);
         }
         for (call_id, run_id, parent_id, entity, service, data) in calls {

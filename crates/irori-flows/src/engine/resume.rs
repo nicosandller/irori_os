@@ -66,6 +66,13 @@ impl SavedRun {
     pub fn resumable(&self) -> bool {
         self.resume.is_some()
     }
+
+    /// Whether a path of it is waiting: what a restart would resume.
+    pub fn waiting(&self) -> bool {
+        self.resume
+            .as_ref()
+            .is_some_and(|p| p.tokens.iter().any(|t| t.doing.can_resume()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
