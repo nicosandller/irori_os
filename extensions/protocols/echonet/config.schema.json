@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Settings",
+  "type": "object",
+  "properties": {
+    "interface": {
+      "description": "The address of this machine's network interface to search from, when it has more than one\n(Wi-Fi and a VPN, say). A private or link-local IPv4 address. Left out, the system picks.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "ipv4",
+      "default": null
+    },
+    "known_hosts": {
+      "description": "Devices to ask by address as well, at most 32: each a private, loopback or link-local IPv4\naddress. A multicast search doesn't cross into another network (an IoT VLAN), a request to\nthe address does. A port, a name, an IPv6 address or a public address is refused.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string",
+        "format": "ipv4"
+      },
+      "maxItems": 32
+    },
+    "poll_seconds": {
+      "description": "Seconds between readings of each device, 10 to 3600. 30 when left out.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "maximum": 3600,
+      "minimum": 10
+    },
+    "search": {
+      "description": "Search this network for devices with ECHONET Lite's multicast request. On unless turned\noff; with it off, only `known_hosts` are asked.",
+      "type": "boolean",
+      "default": true
+    }
+  },
+  "additionalProperties": false
+}
