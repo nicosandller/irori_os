@@ -410,6 +410,13 @@ impl Node {
         while let Some(batch) = queue.pop_front() {
             let tid = self.next_tid();
             let Some(reply) = self.request(Frame::get(tid, eoj, &batch), wait).await else {
+                // Not even one property answered, and nothing heard yet: it isn't there, and
+                // halving further would only wait longer.
+                if answer.silent && batch.len() == 1 {
+                    answer.missing.extend(batch);
+                    answer.missing.extend(queue.drain(..).flatten());
+                    break;
+                }
                 if learning && batch.len() > 1 {
                     let (first, second) = batch.split_at(batch.len().div_ceil(2));
                     queue.push_front(second.to_vec());
