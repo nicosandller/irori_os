@@ -256,9 +256,10 @@ impl Store {
 
     /// Keeps the runs in progress, as far as each has got, so the next start can resume them
     /// (or, for those it can't, record why) whether this stop gives warning or not: a crash, a
-    /// kill, the power going (issue #93). Written whole and synced each time, so a stop
-    /// part-way through leaves the last good copy. No runs, no file.
-    pub fn keep_running(&self, runs: &[SavedRun]) {
+    /// kill, the power going (issue #93). Written whole each time, so a stop part-way through
+    /// leaves the last good copy, and synced to the disk when `sync` says the power going
+    /// mustn't lose it. No runs, no file.
+    pub fn keep_running(&self, runs: &[SavedRun], sync: bool) {
         let path = self.running_file();
         if runs.is_empty() {
             match std::fs::remove_file(&path) {
@@ -274,7 +275,15 @@ impl Store {
             return;
         };
         let _ = std::fs::create_dir_all(&self.data_dir);
-        if let Err(error) = write_atomically(&path, text.as_bytes()) {
+        let written = if sync {
+            write_atomically(&path, text.as_bytes())
+        } else {
+            let part = path.with_extension("json.part");
+            std::fs::write(&part, text)
+                .and_then(|()| std::fs::rename(&part, &path))
+                .map_err(|e| e.to_string())
+        };
+        if let Err(error) = written {
             tracing::warn!(path = %path.display(), %error, "couldn't keep the runs in progress");
         }
     }
