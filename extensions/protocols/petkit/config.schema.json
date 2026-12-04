@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Settings",
+  "type": "object",
+  "properties": {
+    "daily_calls": {
+      "title": "Calls a day",
+      "description": "How many calls a day Irori may make to PetKit. PetKit publishes no limit; another app on\nthe same account (Home Assistant) makes its own. Reading each device once takes one call.",
+      "type": "integer",
+      "format": "uint32",
+      "default": 3000,
+      "maximum": 20000,
+      "minimum": 200
+    },
+    "email": {
+      "title": "Email",
+      "description": "The email address the PetKit app signs in with. Signing in here may sign out another app\nusing the same account (Home Assistant, often); a second PetKit account with the devices\nshared to it avoids that.",
+      "type": "string",
+      "default": ""
+    },
+    "password": {
+      "title": "Password",
+      "description": "The account's password.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Secret"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "region": {
+      "title": "Country or region",
+      "description": "The country or region the account was made in, as the PetKit app lists it: `JP`, `US`,\n`DE`… It picks which of PetKit's servers holds the account.",
+      "type": "string",
+      "default": ""
+    },
+    "time_zone": {
+      "title": "Time zone",
+      "description": "The home's time zone, e.g. `Asia/Tokyo`. PetKit counts a feeder's day in it.",
+      "type": "string",
+      "default": ""
+    }
+  },
+  "$defs": {
+    "Secret": {
+      "type": "string",
+      "writeOnly": true
+    }
+  }
+}
