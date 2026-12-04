@@ -173,7 +173,7 @@ impl Home {
             entities
                 .iter()
                 .find(|e| &e.id == entity)
-                .and_then(|e| e.capabilities.text_options().map(<[String]>::to_vec))
+                .and_then(|e| e.capabilities.text_options().map(|options| options.to_vec()))
         });
         if let Some(mut options) = declared {
             // A new "changes to" or "is" starts on the first of these. Playing is the one
