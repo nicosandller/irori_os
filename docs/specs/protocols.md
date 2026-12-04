@@ -110,8 +110,8 @@ core's process.
 |---|---|---|
 | Describe a device | `DeviceDescription` (§6.1) | Adds it, or updates the one with the same `unique_id` |
 | Describe an entity | `EntityDescription` (§6.2) | Same. Its device must be described first |
-| Remove a device | `unique_id` | Also removes its entities. The device is gone for good: Irori forgets it as it would one a person removed, its rows in the config files and its spot on the floorplan included ([config.md](config.md) §3.2) |
-| Remove an entity | `unique_id` | |
+| Remove a device | `unique_id` | Also removes its entities. After a person's unpair it is forgotten for good, as one a person removed. Said on the protocol's own, it is only *gone*: out of the home, with its names, room, floorplan spot and history kept and its entity ids held, back as it was if described again, forgotten after 30 days or when a person says so ([config.md](config.md) §3.2) |
+| Remove an entity | `unique_id` | Out of the home. Its name and history are kept, and its id is held for it until Irori restarts ([config.md](config.md) §3.2) |
 | Report state | `StateReport` (§6.3) | A new value for one of its entities |
 | Set availability | entity `unique_id`s, or a device `unique_id` for all its entities; `available` \| `unavailable` | §6.4 |
 | Set health | `running`, or `degraded` with a reason | §6.5 |
@@ -129,6 +129,16 @@ core's process.
 | Tidy up before removal | is told it's about to be removed; undoes what it changed outside Irori, replies with a result | Only with `tidies_up` in its manifest. An error keeps it installed unless the owner uninstalls it anyway. §5.6 |
 | Store small data | key (1–128 characters) → JSON value, up to 64 KB each; load, store, forget | Private to the protocol, kept across restarts of it and of Irori, in the data directory's database. E.g. pairing keys, a cloud token refresh, the value a helper was left at. Not for settings (a person's decisions go in the config directory) and not for history |
 | Log | leveled, structured log lines | Tagged with the protocol id |
+
+**A removal someone else can say (MQTT).** Home Assistant's MQTT discovery removes an entity
+by publishing an empty retained message on its config topic, and any client on the broker can
+publish one: Home Assistant or Zigbee2MQTT re-pairing, renaming or restarting with other
+settings, or a client spoofing it. The MQTT extension therefore never removes anything on such a
+message. It stops listening on that entity's state and availability topics and marks the entity
+`unavailable`, and that is all: the entity stays in the home with its name, room and history
+until a person removes its device, and a config published on the topic again brings it back
+under the same id. The Zigbee extension's own broker is reached by its own Zigbee2MQTT only; it
+reports a cleared config as *Remove an entity*, which keeps the entity's history (above).
 
 **Where an external protocol may keep files.** Its working directory is its own package
 directory, which uninstalling deletes whole — right for a manifest and a binary, wrong for

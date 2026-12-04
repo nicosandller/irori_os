@@ -80,6 +80,7 @@ pub struct Store {
     secrets: Part<ExtensionSettings>,
     home: Part<HomeSettings>,
     users: Part<Vec<User>>,
+    gone: Part<BTreeMap<DeviceId, irori_types::GoneDevice>>,
     /// `extensions/<id>.toml`, one per extension that has one.
     extensions: BTreeMap<ExtensionId, Part<serde_json::Map<String, serde_json::Value>>>,
     /// Keys set in both an extension's file and its secrets, as last reported: said once when
@@ -105,6 +106,7 @@ impl Store {
             secrets: Part::default(),
             home: Part::default(),
             users: Part::default(),
+            gone: Part::default(),
             extensions: BTreeMap::new(),
             clashes: std::collections::BTreeSet::new(),
             missing_floors: std::collections::BTreeSet::new(),
@@ -131,6 +133,7 @@ impl Store {
             // Always: what an extension finds is a proposal, and only a person adds it to the
             // home (`docs/specs/config.md` §3.2).
             ask_before_adding: true,
+            gone: self.gone.value.clone(),
         }
     }
 
@@ -499,6 +502,7 @@ impl Store {
             File::Secrets => self.secrets.value = files::read_secrets(&text)?,
             File::Home => self.home.value = files::read_home(&text)?,
             File::Users => self.users.value = files::read_users(&text)?,
+            File::Gone => self.gone.value = files::read_gone(&text)?,
         }
         // Only once it parsed: a file that is being edited and saved half-written should be
         // re-read on the next tick, not remembered as good.
@@ -516,6 +520,7 @@ impl Store {
             File::Secrets => self.secrets.seen.as_ref(),
             File::Home => self.home.seen.as_ref(),
             File::Users => self.users.seen.as_ref(),
+            File::Gone => self.gone.seen.as_ref(),
         }
     }
 
@@ -529,6 +534,7 @@ impl Store {
             File::Secrets => &mut self.secrets.seen,
             File::Home => &mut self.home.seen,
             File::Users => &mut self.users.seen,
+            File::Gone => &mut self.gone.seen,
         }
     }
 
@@ -548,6 +554,11 @@ impl Store {
             let text = files::write(file, settings);
             let path = self.path(file);
             if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
+                continue;
+            }
+            // Written only once there is something in it: a home where no device ever went
+            // has no such file.
+            if file == File::Gone && settings.gone.is_empty() && !path.exists() {
                 continue;
             }
             std::fs::create_dir_all(&self.dir)?;
@@ -590,6 +601,7 @@ impl Store {
         self.floorplan.value = settings.floorplan.clone();
         self.devices.value = settings.devices.clone();
         self.entities.value = settings.entities.clone();
+        self.gone.value = settings.gone.clone();
         // The files on disk are now these settings, so the next reload must not treat Irori's
         // own write as an outside edit and parse them again.
         for file in File::SETTINGS {
@@ -755,7 +767,18 @@ mod tests {
     #[test]
     fn what_is_saved_is_what_is_loaded_again() {
         let home = dir();
+        let gone = irori_types::GoneDevice {
+            protocol: "mqtt".parse().expect("valid"),
+            name: name("Hall sensor"),
+            removed: "2026-12-01T10:00:00Z".parse().expect("valid"),
+            entities: [(
+                "sensor.hall_temperature".parse().expect("valid"),
+                "0x00158d_temperature".parse().expect("valid"),
+            )]
+            .into(),
+        };
         let settings = Settings {
+            gone: [(device("mqtt_hall"), gone)].into(),
             // `[devices] new` lives in `irori.toml`, which `save` never writes — that file is
             // the person's. So this is what a reload reports, not something being saved here.
             ask_before_adding: true,
@@ -894,10 +917,12 @@ mod tests {
         std::fs::create_dir(home.path().join("entities.toml.writing")).expect("in the way");
         let before: Vec<String> = File::SETTINGS
             .iter()
-            .map(|file| std::fs::read_to_string(home.path().join(file.name())).expect("readable"))
+            // `gone.toml` isn't there: nothing has gone. Absent has to stay absent.
+            .map(|file| std::fs::read_to_string(home.path().join(file.name())).unwrap_or_default())
             .collect();
 
         let refused = store.save(&Settings {
+            gone: Default::default(),
             ask_before_adding: false,
             floors: Vec::new(),
             areas: vec![area("kitchen", "Kitchen")],
@@ -915,7 +940,7 @@ mod tests {
         assert!(refused.is_err(), "the save should have failed");
         for (file, was) in File::SETTINGS.iter().zip(before) {
             assert_eq!(
-                std::fs::read_to_string(home.path().join(file.name())).expect("readable"),
+                std::fs::read_to_string(home.path().join(file.name())).unwrap_or_default(),
                 was,
                 "{file} changed despite the save failing"
             );

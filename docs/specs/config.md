@@ -60,6 +60,7 @@ config/
   home.toml       where the home is, and its time zone
   backup.toml     when backups are made and where else they go (docs/specs/backup.md)
   users.toml      the people allowed in, and what each may do
+  gone.toml       devices their extension said were gone, kept until they come back (§3.2)
   extensions/
     <id>.toml     an extension's settings that aren't secret
 ```
@@ -148,10 +149,49 @@ can belong to several apps at once; unpairing takes only Irori off it, and the o
   then found again if its protocol still knows it. The network's own controller has nothing to
   unpair, so removing it is only ever removing it from the home.
 
-A device its own protocol removes for good is forgotten the same way: its row, its entities'
-rows and its spot on the floorplan leave these files, so nothing of it lingers to come back as a
-ghost. The demo does this to the devices it no longer has, and Zigbee to one its network let go
-([protocols.md](protocols.md) §5, *Remove a device*).
+A device its protocol removes because a person unpaired it (above) is forgotten the same way.
+
+A device its protocol removes **on its own**, with nobody asking, is not forgotten: it is
+**gone** (issue #95). A network letting it go, the Home Assistant bridge no longer offering it,
+the demo dropping a device it no longer has, a cloud account no longer listing it: none of these
+is a person deciding, and on an MQTT broker any other client can publish the message that says
+so ([protocols.md](protocols.md) §5, *Remove a device*). So:
+
+- It leaves the home: it isn't listed, can't be switched, and nothing new is recorded for it.
+- Its row here, its entities' rows in `entities.toml` and its spot on the floorplan are left as
+  they are, and so is the history of its readings.
+- `gone.toml` says when it went, what it was called and which entities it had, by id:
+
+  ```toml
+  [devices.zigbee_0x00158d0001a2b3c4]
+  protocol = "zigbee"
+  name = "Hall sensor"
+  removed = "2026-12-01T10:00:00Z"
+
+  [devices.zigbee_0x00158d0001a2b3c4.entities]
+  "sensor.hall_sensor_temperature" = "0x00158d0001a2b3c4_temperature"   # entity id = the protocol's id
+  ```
+
+- Its entities' ids are held for it. Another entity asking for one meanwhile is given another
+  (`_2`), so history kept for an id never joins a stranger's.
+- If its protocol describes it again, it is in the home again at once, as it was: its name,
+  room, floorplan spot, the same entity ids, and its history carrying on. Its table leaves
+  `gone.toml`.
+- The Devices page lists gone devices for the owner. **Forget now** (or `DELETE
+  /api/devices/{id}`) forgets one for good, as Remove does: its rows in every file and its
+  history.
+- After **30 days** gone, it is forgotten for good the same way. Irori checks hourly.
+
+`gone.toml` is a file of its own, written only once a device has gone, rather than a field in
+this file: an older Irori refuses unknown fields here, and reads past an unknown file. Deleting a
+table from it by hand forgets nothing: the device is no longer listed as gone or forgotten after
+30 days, and its rows and history stay until it comes back and a person removes it. Forget now is
+the way to forget one early.
+
+An entity its protocol removes on its own (a device that lost a sensor, a bridge no longer
+offering one) leaves the home the same way: its row in `entities.toml` and its history stay, and
+its id is held for it until Irori restarts. If it is never back, its history is aged out by the
+recorder's retention like any other (§3.5).
 
 `ignored = true` is from when a device could be ignored rather than removed. A row that says it
 still reads, so the rest of the file isn't refused, but that device is simply not in the home:
@@ -182,7 +222,8 @@ which of an extension's secrets belongs to which device is the extension's busin
 what an encrypted device needs to be added back.
 
 Uninstalling an extension removes every device it brought in the same way, including ones that
-aren't around at the time, so installing it again starts with nothing of it in the home.
+aren't around at the time and ones kept as gone, so installing it again starts with nothing of it
+in the home. (Asking whether to keep names and history through an uninstall is not built yet.)
 
 ### 3.3 `entities.toml`
 
