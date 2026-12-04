@@ -21,6 +21,11 @@ use irori_rules::clock::{self, Place};
 use irori_rules::cron::CronSpec;
 use irori_rules::eval::{self, Evaluator, Snapshot};
 use irori_types::{Availability, ContextId, EntityId, EntityState, RuleId, Timestamp, UserId};
+use serde::{Deserialize, Serialize};
+
+mod resume;
+
+pub use resume::{LATE_AT_MOST, SETTLE_AT_MOST, SavedRun};
 
 /// The most steps one run may take: fan-out can't loop, but it can multiply.
 pub const MAX_STEPS: u32 = 256;
@@ -112,7 +117,8 @@ struct Loaded {
     queue: VecDeque<Firing>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "doing", rename_all = "snake_case")]
 enum Doing {
     Ready,
     Delay {
@@ -121,7 +127,9 @@ enum Doing {
     Wait {
         since: Timestamp,
         timeout: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         holding_since: Option<Timestamp>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         watch: BTreeSet<EntityId>,
     },
     Call {
@@ -157,6 +165,11 @@ struct Run {
     joins: BTreeMap<NodeId, JoinState>,
     error: Option<(NodeId, String)>,
     stopped: Option<(NodeId, Option<String>)>,
+    /// Resumed after a restart and waiting for the home to come back before what fell due
+    /// while Irori was stopped goes on (`resume.rs`).
+    settle: Option<resume::Settle>,
+    /// Paths taken back after a restart: their step keeps saying so as its note changes.
+    resumed: BTreeSet<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -177,6 +190,10 @@ enum Timer {
     Clock {
         flow: RuleId,
         node: NodeId,
+    },
+    /// A resumed run has waited long enough for the home to come back.
+    Settle {
+        run: ContextId,
     },
 }
 
@@ -256,6 +273,7 @@ impl Engine {
         let waiting: Vec<(ContextId, u32)> = self
             .runs
             .iter()
+            .filter(|(_, run)| run.settle.is_none())
             .flat_map(|(run_id, run)| {
                 run.tokens
                     .iter()
@@ -265,6 +283,12 @@ impl Engine {
             .collect();
         for (run, token) in waiting {
             self.check_wait(&run, token, now);
+        }
+        if self.runs.values().any(|run| run.settle.is_some()) {
+            let entities: Vec<EntityId> = self.states.keys().cloned().collect();
+            for entity in &entities {
+                self.settle_heard(entity, now);
+            }
         }
         self.drive(now);
     }
@@ -560,10 +584,33 @@ impl Engine {
         self.runs.values().map(|run| run.record.clone()).collect()
     }
 
-    /// Stops everything: the engine is going away.
+    /// The engine is going away. A run that is only waiting (a delay, a wait, a join) stays,
+    /// for whoever drives the engine to keep with [`Engine::saved`] and hand back to
+    /// [`Engine::resume`] at the next start. A run with a call under way ends here, `aborted`
+    /// with `shutdown`: whether the call happened can't be known, and it mustn't be made twice.
     pub fn shutdown(&mut self, now: Timestamp) {
-        let runs: Vec<ContextId> = self.runs.keys().cloned().collect();
-        for run in runs {
+        let calling: Vec<(ContextId, Vec<u32>)> = self
+            .runs
+            .iter()
+            .filter_map(|(id, run)| {
+                let tokens: Vec<u32> = run
+                    .tokens
+                    .iter()
+                    .filter(|(_, token)| !token.doing.can_resume())
+                    .map(|(token_id, _)| *token_id)
+                    .collect();
+                (!tokens.is_empty()).then(|| (id.clone(), tokens))
+            })
+            .collect();
+        for (run, tokens) in calling {
+            for token in tokens {
+                self.with_step(&run, token, |step| {
+                    step.note = Some(resume::with_note(
+                        step.note.as_deref(),
+                        "Irori stopped while this was under way; it isn't done again",
+                    ));
+                });
+            }
             self.finish(
                 &run,
                 Some(Outcome::Aborted {
@@ -601,10 +648,12 @@ impl Engine {
             self.state_trigger(&flow, &node, &trigger, old.as_ref(), &new, now);
         }
 
-        // Waits that read it last time they looked.
+        // Waits that read it last time they looked. A resumed run still settling looks at its
+        // waits when it's done settling.
         let waiting: Vec<(ContextId, u32)> = self
             .runs
             .iter()
+            .filter(|(_, run)| run.settle.is_none())
             .flat_map(|(run_id, run)| {
                 run.tokens
                     .iter()
@@ -619,6 +668,7 @@ impl Engine {
         for (run, token) in waiting {
             self.check_wait(&run, token, now);
         }
+        self.settle_heard(entity, now);
         self.drive(now);
     }
 
@@ -1070,6 +1120,8 @@ impl Engine {
                 joins: BTreeMap::new(),
                 error: None,
                 stopped: None,
+                settle: None,
+                resumed: BTreeSet::new(),
             },
         );
         self.leave(&run_id, &firing.trigger, Port::Out);
@@ -1607,13 +1659,14 @@ impl Engine {
             }
         };
         let described = describe_wait(&until);
+        let mark = self.resumed_mark(run_id, token_id);
         self.with_step(run_id, token_id, |step| {
             step.reads = reads(outcome.reads.clone());
         });
         match (holds, hold_ms) {
             (true, None) => {
                 self.with_step(run_id, token_id, |step| {
-                    step.note = Some(format!("{described} → matched"));
+                    step.note = Some(format!("{described} → matched{mark}"));
                 });
                 self.pass(run_id, token_id, Port::Matched, now);
             }
@@ -1622,7 +1675,7 @@ impl Engine {
                 let done = plus(held_from, ms);
                 if done <= now {
                     self.with_step(run_id, token_id, |step| {
-                        step.note = Some(format!("{described} → matched"));
+                        step.note = Some(format!("{described} → matched{mark}"));
                     });
                     self.pass(run_id, token_id, Port::Matched, now);
                     return;
@@ -1640,7 +1693,7 @@ impl Engine {
                     };
                 }
                 self.with_step(run_id, token_id, |step| {
-                    step.note = Some(format!("{described}: holding"));
+                    step.note = Some(format!("{described}: holding{mark}"));
                 });
                 if holding_since.is_none() {
                     self.schedule(
@@ -1670,7 +1723,7 @@ impl Engine {
                     _ => String::new(),
                 };
                 self.with_step(run_id, token_id, |step| {
-                    step.note = Some(format!("{described}: waiting{why}"));
+                    step.note = Some(format!("{described}: waiting{why}{mark}"));
                 });
             }
         }
@@ -1948,8 +2001,9 @@ impl Engine {
                                 Some(Node::Wait { timeout, .. }) => timeout.as_str().to_owned(),
                                 _ => String::new(),
                             };
+                        let mark = self.resumed_mark(&run, token);
                         self.with_step(&run, token, |step| {
-                            step.note = Some(format!("gave up waiting after {timeout_text}"));
+                            step.note = Some(format!("gave up waiting after {timeout_text}{mark}"));
                         });
                         self.pass(&run, token, Port::Timeout, now);
                     }
@@ -1957,6 +2011,7 @@ impl Engine {
                     _ => {}
                 }
             }
+            Timer::Settle { run } => self.release(&run, now),
             Timer::Join { run, node } => {
                 let pending = self
                     .runs

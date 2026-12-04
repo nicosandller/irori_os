@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use irori_flow_types::Flow;
 use irori_flow_types::api::VersionEntry;
 use irori_flow_types::trace::{NearMiss, RunRecord};
+use irori_flows::SavedRun;
 use irori_types::{RuleId, Timestamp, UserId};
 use serde::de::DeserializeOwned;
 
@@ -253,10 +254,11 @@ impl Store {
         self.data_dir.join("running.json")
     }
 
-    /// Keeps the runs in progress, as far as each has got, so a stop that gives no warning (a
-    /// crash, a kill, the power going) doesn't leave them without a record (issue #93). Written
-    /// whole each time, so a stop part-way through leaves the last good copy.
-    pub fn keep_running(&self, runs: &[RunRecord]) {
+    /// Keeps the runs in progress, as far as each has got, so the next start can resume them
+    /// (or, for those it can't, record why) whether this stop gives warning or not: a crash, a
+    /// kill, the power going (issue #93). Written whole and synced each time, so a stop
+    /// part-way through leaves the last good copy. No runs, no file.
+    pub fn keep_running(&self, runs: &[SavedRun]) {
         let path = self.running_file();
         if runs.is_empty() {
             match std::fs::remove_file(&path) {
@@ -272,19 +274,27 @@ impl Store {
             return;
         };
         let _ = std::fs::create_dir_all(&self.data_dir);
-        let part = path.with_extension("json.part");
-        let written = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path));
-        if let Err(error) = written {
+        if let Err(error) = write_atomically(&path, text.as_bytes()) {
             tracing::warn!(path = %path.display(), %error, "couldn't keep the runs in progress");
         }
     }
 
-    /// The runs a stop with no warning left in progress, taken: each is answered once.
-    pub fn take_running(&self) -> Vec<RunRecord> {
+    /// The runs in progress at the last stop, as last kept. A file from before runs could be
+    /// resumed holds their records only; a file that doesn't read is set aside, so it can't
+    /// stop the extension starting.
+    pub fn running(&self) -> Vec<SavedRun> {
         let path = self.running_file();
-        let runs = read_json(&path).unwrap_or_default();
-        let _ = std::fs::remove_file(&path);
-        runs
+        if !path.exists() {
+            return Vec::new();
+        }
+        match read_json(&path) {
+            Ok(runs) => runs,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "couldn't read the runs in progress at the last stop");
+                let _ = std::fs::rename(&path, path.with_extension("json.unreadable"));
+                Vec::new()
+            }
+        }
     }
 
     pub fn add_run(&self, run: &RunRecord) {
