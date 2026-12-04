@@ -2019,3 +2019,318 @@ fn a_regular_users_flow_may_not_install_an_update_or_wait_for_an_event() {
         "an owner's may"
     );
 }
+
+// --- Across a restart (issue #93, flows.md §6.1) ---------------------------------------------
+
+/// Guests arrive: the light comes on, and goes off two hours later.
+fn two_hours() -> Flow {
+    flow(serde_json::json!({
+        "id": "two_hours", "name": "Two hours",
+        "nodes": {
+            "guests": { "type": "trigger", "trigger": { "type": "state", "entity": GUESTS, "to": true } },
+            "on": { "type": "call", "service": "light.turn_on", "entity": LIGHT },
+            "later": { "type": "delay", "for": "2h" },
+            "off": { "type": "call", "service": "light.turn_off", "entity": LIGHT }
+        },
+        "wires": [["guests", "on"], ["on", "later"], ["later", "off"]]
+    }))
+}
+
+const TWO_HOURS: i64 = 2 * 3600;
+
+/// The runs a stopped engine kept, through JSON as they're kept on disk.
+fn kept(engine: &mut Engine, now: Timestamp) -> Vec<irori_flows::SavedRun> {
+    engine.shutdown(now);
+    let text = serde_json::to_string(&engine.saved()).expect("serializes");
+    serde_json::from_str(&text).expect("reads back")
+}
+
+/// A new engine on `flow`, with the home as `states`, taking back `saved` at `now`.
+fn restarted(
+    flow: Option<Flow>,
+    states: Vec<EntityState>,
+    saved: Vec<irori_flows::SavedRun>,
+    now: Timestamp,
+) -> Engine {
+    let mut engine = Engine::new(Box::new(CountingIds::default()));
+    engine.load_states(states);
+    let arms = flow
+        .map(|flow| {
+            let problems = validate::check(&flow, &registry());
+            vec![Arm { flow, problems }]
+        })
+        .unwrap_or_default();
+    engine.set_flows(arms, now);
+    engine.resume(saved, now);
+    engine.start(now);
+    engine
+}
+
+fn home(light_available: bool) -> Vec<EntityState> {
+    let mut light = flag(LIGHT, true, 0);
+    if !light_available {
+        light.availability = Availability::Unavailable;
+    }
+    vec![
+        flag(MOTION, false, 0),
+        flag(OCCUPANCY, false, 0),
+        lux(8.0, 0),
+        light,
+        flag(GUESTS, true, 0),
+    ]
+}
+
+/// Guests arrived at 10 s; the light is on and the delay runs until 10 s + 2 h.
+fn two_hours_going() -> (Engine, ContextId) {
+    let mut engine = engine_with(two_hours());
+    change(&mut engine, flag(GUESTS, true, 10));
+    let (calls, done, _) = effects(&mut engine, at(10));
+    assert_eq!(calls, [(id(LIGHT), "light.turn_on".to_owned())]);
+    assert!(done.is_empty());
+    let run = engine.in_progress()[0].run_id.clone();
+    (engine, run)
+}
+
+#[test]
+fn a_delay_carries_on_across_a_restart_and_nothing_runs_twice() {
+    let (mut engine, run) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    assert!(
+        engine.take_effects().is_empty(),
+        "a run that is only waiting isn't ended by a stop"
+    );
+
+    // Back after 50 minutes: still delaying, until the same moment.
+    let mut engine = restarted(Some(two_hours()), home(true), saved, at(3000));
+    let (calls, done, _) = effects(&mut engine, at(3000));
+    assert!(calls.is_empty() && done.is_empty(), "{calls:?} {done:?}");
+    let active = engine.active(None);
+    assert_eq!(active[0].record.run_id, run);
+    assert_eq!(active[0].at[0].doing, "delaying");
+    assert_eq!(active[0].at[0].until, Some(at(10 + TWO_HOURS)));
+
+    engine.advance(at(10 + TWO_HOURS));
+    let (calls, done, _) = effects(&mut engine, at(10 + TWO_HOURS));
+    assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())]);
+    let record = &done[0];
+    assert_eq!(record.run_id, run);
+    assert_eq!(record.outcome, Some(Outcome::Completed));
+    let path: Vec<&str> = record.steps.iter().map(|s| s.node.as_str()).collect();
+    assert_eq!(
+        path,
+        ["guests", "on", "later", "off"],
+        "the light isn't turned on again"
+    );
+    assert!(
+        record.steps[2]
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("resumed after a restart")),
+        "{:?}",
+        record.steps[2].note
+    );
+    assert_eq!(record.steps[3].at, at(10 + TWO_HOURS));
+}
+
+#[test]
+fn a_delay_that_ended_while_stopped_goes_on_late_but_not_too_late() {
+    // 58 minutes late: goes on now, and the trace says when it really did.
+    let (mut engine, _) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    let back = at(10 + TWO_HOURS + 58 * 60);
+    let mut engine = restarted(Some(two_hours()), home(true), saved, back);
+    let (calls, done, _) = effects(&mut engine, back);
+    assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())]);
+    assert_eq!(done[0].outcome, Some(Outcome::Completed));
+    assert_eq!(done[0].steps[3].at, back);
+
+    // Just over an hour late: it ends there, and says why.
+    let (mut engine, _) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    let back = at(10 + TWO_HOURS + 3601);
+    let mut engine = restarted(Some(two_hours()), home(true), saved, back);
+    let (calls, done, _) = effects(&mut engine, back);
+    assert!(calls.is_empty(), "{calls:?}");
+    assert_eq!(
+        done[0].outcome,
+        Some(Outcome::Aborted {
+            reason: AbortReason::Overdue
+        })
+    );
+    let note = done[0].steps[2].note.clone().unwrap_or_default();
+    assert!(
+        note.contains("the delay ended") && note.contains("at most 1h late"),
+        "{note}"
+    );
+    assert!(engine.idle());
+}
+
+#[test]
+fn what_fell_due_waits_for_the_home_to_come_back() {
+    // The light's extension hasn't described it yet: the step that calls it waits.
+    let (mut engine, _) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    let back = at(10 + TWO_HOURS + 60);
+    let mut engine = restarted(Some(two_hours()), home(false), saved, back);
+    let (calls, _, _) = effects(&mut engine, back);
+    assert!(
+        calls.is_empty(),
+        "nothing is sent to a light that isn't back"
+    );
+    let mut light = flag(LIGHT, true, 0);
+    light.last_updated = at(10 + TWO_HOURS + 75);
+    change(&mut engine, light);
+    let (calls, done, _) = effects(&mut engine, at(10 + TWO_HOURS + 75));
+    assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())]);
+    assert_eq!(done[0].steps[3].at, at(10 + TWO_HOURS + 75));
+
+    // One that never comes back is waited for two minutes at most.
+    let (mut engine, _) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    let mut engine = restarted(Some(two_hours()), home(false), saved, back);
+    let _ = effects(&mut engine, back);
+    engine.advance(at(10 + TWO_HOURS + 60 + 119));
+    assert!(effects(&mut engine, back).0.is_empty());
+    engine.advance(at(10 + TWO_HOURS + 60 + 120));
+    let (calls, _, _) = effects(&mut engine, back);
+    assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())]);
+}
+
+#[test]
+fn a_run_isnt_resumed_on_a_flow_that_changed_was_turned_off_or_deleted() {
+    let mut edited = two_hours();
+    edited.name = Name::try_from("Two whole hours").expect("valid");
+    let mut off = two_hours();
+    off.enabled = false;
+    for (flow, reason, words) in [
+        (Some(edited), AbortReason::Changed, "changed"),
+        (Some(off), AbortReason::Disabled, "turned off"),
+        (None, AbortReason::Removed, "deleted"),
+    ] {
+        let (mut engine, _) = two_hours_going();
+        let saved = kept(&mut engine, at(100));
+        let mut engine = restarted(flow, home(true), saved, at(200));
+        let (calls, done, _) = effects(&mut engine, at(200));
+        assert!(calls.is_empty());
+        assert_eq!(done[0].outcome, Some(Outcome::Aborted { reason }));
+        let note = done[0].steps[2].note.clone().unwrap_or_default();
+        assert!(
+            note.contains(words) && note.contains("wasn't resumed"),
+            "{note}"
+        );
+    }
+}
+
+#[test]
+fn a_call_under_way_at_a_stop_is_never_made_again() {
+    let mut engine = engine_with(two_hours());
+    change(&mut engine, flag(GUESTS, true, 10));
+    // Asked for, never answered: the stop came first.
+    assert!(
+        engine
+            .take_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::Call { .. }))
+    );
+    let saved = engine.saved();
+    assert_eq!(saved.len(), 1);
+
+    // Gone without warning: the next start records it, without making the call.
+    let mut again = restarted(Some(two_hours()), home(true), saved, at(30));
+    let (calls, done, _) = effects(&mut again, at(30));
+    assert!(calls.is_empty(), "{calls:?}");
+    assert_eq!(
+        done[0].outcome,
+        Some(Outcome::Aborted {
+            reason: AbortReason::Interrupted
+        })
+    );
+    let note = done[0].steps[1].note.clone().unwrap_or_default();
+    assert!(note.contains("isn't done again"), "{note}");
+
+    // A stop with warning ends it as `shutdown`, and keeps nothing to resume.
+    engine.shutdown(at(20));
+    let (_, done, _) = effects(&mut engine, at(20));
+    assert_eq!(
+        done[0].outcome,
+        Some(Outcome::Aborted {
+            reason: AbortReason::Shutdown
+        })
+    );
+    assert!(engine.saved().is_empty());
+}
+
+#[test]
+fn a_wait_carries_on_and_hears_the_home_after_a_restart() {
+    let mut engine = engine_with(hallway());
+    change(&mut engine, flag(OCCUPANCY, true, 1));
+    change(&mut engine, flag(MOTION, true, 10));
+    let _ = effects(&mut engine, at(10));
+    // Only reading the home again isn't a step: nothing new to keep.
+    let before = engine.progress();
+    let mut still = flag(OCCUPANCY, true, 1);
+    still.last_updated = at(20);
+    change(&mut engine, still);
+    assert_eq!(engine.progress(), before);
+    let saved = kept(&mut engine, at(30));
+
+    let mut states = home(true);
+    states[1] = flag(OCCUPANCY, true, 1);
+    let mut engine = restarted(Some(hallway()), states, saved, at(60));
+    assert!(effects(&mut engine, at(60)).0.is_empty());
+    change(&mut engine, flag(OCCUPANCY, false, 70));
+    // The wait's note changes as it reads the home, and still says it was resumed.
+    let note = engine.active(None)[0].record.steps[3].note.clone();
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.ends_with("holding · resumed after a restart")),
+        "{note:?}"
+    );
+    engine.advance(at(70 + 119));
+    assert!(
+        effects(&mut engine, at(189)).0.is_empty(),
+        "it holds for 2m"
+    );
+    engine.advance(at(70 + 120));
+    let (calls, done, _) = effects(&mut engine, at(190));
+    assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())]);
+    assert_eq!(done[0].outcome, Some(Outcome::Completed));
+}
+
+#[test]
+fn a_wait_that_timed_out_while_stopped_looks_at_the_home_once_more() {
+    let mut engine = engine_with(hallway());
+    change(&mut engine, flag(OCCUPANCY, true, 1));
+    change(&mut engine, flag(MOTION, true, 10));
+    let _ = effects(&mut engine, at(10));
+    let saved = kept(&mut engine, at(30));
+    // Back 15 minutes later: the 10 minute timeout passed while Irori was stopped. The hall is
+    // empty now, but a `for` counts again from now, so the timeout wins, late.
+    let mut engine = restarted(Some(hallway()), home(true), saved, at(10 + 900));
+    let (calls, done, _) = effects(&mut engine, at(910));
+    assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())]);
+    let wait = &done[0].steps[3];
+    assert_eq!(wait.port, Some(irori_flow_types::Port::Timeout));
+    assert_eq!(wait.finished_at, Some(at(910)));
+}
+
+#[test]
+fn runs_kept_before_they_could_be_resumed_are_recorded_as_interrupted() {
+    let (mut engine, run) = two_hours_going();
+    // What `running.json` held until now: the records alone.
+    let old = serde_json::to_string(&engine.in_progress()).expect("serializes");
+    engine.shutdown(at(100));
+    let saved: Vec<irori_flows::SavedRun> = serde_json::from_str(&old).expect("still reads");
+    assert!(!saved[0].resumable());
+    let mut engine = restarted(Some(two_hours()), home(true), saved, at(200));
+    let (calls, done, _) = effects(&mut engine, at(200));
+    assert!(calls.is_empty());
+    assert_eq!(done[0].run_id, run);
+    assert_eq!(
+        done[0].outcome,
+        Some(Outcome::Aborted {
+            reason: AbortReason::Interrupted
+        })
+    );
+    assert_eq!(done[0].finished_at, Some(at(200)));
+}
