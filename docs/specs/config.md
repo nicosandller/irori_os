@@ -182,8 +182,9 @@ so ([protocols.md](protocols.md) §5, *Remove a device*). So:
 
 `gone.toml` is a file of its own, written only once a device has gone, rather than a field in
 this file: an older Irori refuses unknown fields here, and reads past an unknown file. Deleting a
-table from it by hand forgets nothing; the device is simply no longer listed as gone, and its
-rows stay until a person removes it.
+table from it by hand forgets nothing: the device is no longer listed as gone or forgotten after
+30 days, and its rows and history stay until it comes back and a person removes it. Forget now is
+the way to forget one early.
 
 An entity its protocol removes on its own (a device that lost a sensor, a bridge no longer
 offering one) leaves the home the same way: its row in `entities.toml` and its history stay, and

@@ -833,7 +833,8 @@ fn preamble(file: File) -> String {
         File::Gone => {
             "Devices their own extension said were gone, without you removing them. Each keeps\n\
              # its name, room, floorplan spot and history until it comes back, you forget it\n\
-             # (Remove on the Devices page), or 30 days pass. Delete a table to forget one now."
+             # (Forget now on the Devices page), or 30 days pass. Deleting a table by hand forgets\n\
+             # nothing: the device is only no longer listed, and its rows and history stay."
         }
         File::Secrets | File::Home | File::Users => {
             unreachable!("this file has its own preamble")

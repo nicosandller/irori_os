@@ -1350,6 +1350,14 @@ impl Core {
         unpairing.contains_key(id)
     }
 
+    /// [`Self::unpair_asked`], for the removal the person asked for: the mark is used up, so the
+    /// network dropping the device on its own after it's paired again keeps it as gone.
+    fn unpair_answered(&self, id: &DeviceId) -> bool {
+        let asked = self.unpair_asked(id);
+        lock(&self.0.unpairing).remove(id);
+        asked
+    }
+
     /// Whether an entity's history stays although it has left the home: its protocol took it
     /// away without a person asking (`docs/specs/config.md` §3.2).
     pub fn keeps_history(&self, entity: &EntityId) -> bool {
@@ -1639,7 +1647,7 @@ impl Core {
             Op::RemoveDevice(unique_id, reply) => {
                 let device = home::device_id_for(protocol, &unique_id);
                 let entities = self.device_entity_keys(&device).unwrap_or_default();
-                let removed = if self.unpair_asked(&device) {
+                let removed = if self.unpair_answered(&device) {
                     // A person asked: it goes for good, history and all.
                     self.change(|home, _| home.remove_device(protocol, &unique_id))
                         .map(|()| None)
@@ -1666,11 +1674,19 @@ impl Core {
                 });
                 (result, reply)
             }
-            // An entity its protocol takes away keeps its history and its id until it's back.
-            Op::RemoveEntity(unique_id, reply) => (
-                self.change(|home, _| home.remove_entity_keeping(protocol, &unique_id)),
-                reply,
-            ),
+            // An entity its protocol takes away keeps its history and its id until it's back,
+            // unless a person is unpairing its device: a protocol may drop the entities first.
+            Op::RemoveEntity(unique_id, reply) => {
+                let unpairing = read(&self.0.home)
+                    .entity_device(protocol, &unique_id)
+                    .is_some_and(|device| self.unpair_asked(&device));
+                let result = if unpairing {
+                    self.change(|home, _| home.remove_entity(protocol, &unique_id))
+                } else {
+                    self.change(|home, _| home.remove_entity_keeping(protocol, &unique_id))
+                };
+                (result, reply)
+            }
             Op::SetAvailability(target, availability, reply) => (
                 self.change(|home, stamp| {
                     home.set_availability(protocol, target, availability, stamp)

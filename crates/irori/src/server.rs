@@ -1370,7 +1370,12 @@ async fn remove_device(
     // Kept as gone: removing it is forgetting it, names, history and all.
     if !in_home && !found && core.gone_devices().contains_key(&id) {
         return match state.0.config.forget_gone(core, &id).await {
-            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Ok(true) => StatusCode::NO_CONTENT.into_response(),
+            // Back in the home meanwhile: nothing was forgotten, and Remove is how it goes now.
+            Ok(false) => refused(
+                StatusCode::CONFLICT,
+                format!("`{id}` is back in your home, so nothing was forgotten"),
+            ),
             Err(e) => edit_failed(e),
         };
     }
@@ -5913,7 +5918,11 @@ mod tests {
                     {
                         unpair.reply(Ok(()));
                     }
+                    // Its entity first, then the device, before answering: the order a
+                    // network may well take, and still the person's removal.
                     irori_protocol::Incoming::Unpair(unpair) => {
+                        ctx.remove_entity(format!("{}_switch", unpair.unique_id).parse()?)
+                            .await?;
                         ctx.remove_device(unpair.unique_id.clone()).await?;
                         unpair.reply(Ok(()));
                     }
@@ -6110,10 +6119,15 @@ mod tests {
             Self::describe(&ctx, "lamp").await?;
             while let Some(call) = ctx.next_call().await {
                 let done = match call.call.service {
-                    irori_types::Service::SwitchTurnOff => ctx
-                        .remove_device("lamp".parse()?)
-                        .await
-                        .map_err(|e| e.to_string()),
+                    // Its entity first, then the device, as the Home Assistant bridge and
+                    // Matter do.
+                    irori_types::Service::SwitchTurnOff => {
+                        match ctx.remove_entity("lamp_switch".parse()?).await {
+                            Ok(()) => ctx.remove_device("lamp".parse()?).await,
+                            Err(e) => Err(e),
+                        }
+                        .map_err(|e| e.to_string())
+                    }
                     _ => Self::describe(&ctx, "lamp")
                         .await
                         .map_err(|e| e.to_string()),
