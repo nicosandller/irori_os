@@ -46,6 +46,15 @@ pub struct Settings {
         extend("x-irori-group" = "Bluetooth")
     )]
     pub bluetooth_adapter: u8,
+    /// Also hear devices through the ESPHome Bluetooth proxies named in the ESPHome extension's
+    /// settings, for devices out of this machine's range. Works without Bluetooth on this
+    /// machine.
+    #[schemars(
+        title = "Hear through ESPHome Bluetooth proxies",
+        default = "yes",
+        extend("x-irori-group" = "Bluetooth")
+    )]
+    pub bluetooth_proxies: bool,
 }
 
 /// The token and secret key, together: there is no use for one without the other.
@@ -89,6 +98,8 @@ struct Raw {
     bluetooth: bool,
     #[serde(default)]
     bluetooth_adapter: u8,
+    #[serde(default = "yes")]
+    bluetooth_proxies: bool,
 }
 
 impl<'de> Deserialize<'de> for Settings {
@@ -112,6 +123,7 @@ impl<'de> Deserialize<'de> for Settings {
             daily_calls: raw.daily_calls,
             bluetooth: raw.bluetooth,
             bluetooth_adapter: raw.bluetooth_adapter,
+            bluetooth_proxies: raw.bluetooth_proxies,
         })
     }
 }
@@ -137,6 +149,7 @@ mod tests {
         assert_eq!(settings.daily_calls, 5_000);
         assert!(settings.bluetooth);
         assert_eq!(settings.bluetooth_adapter, 0);
+        assert!(settings.bluetooth_proxies);
     }
 
     #[test]

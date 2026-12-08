@@ -62,14 +62,18 @@ impl Protocol for SwitchBot {
             }
             None => None,
         };
-        let radio = settings.bluetooth.then(|| {
+        // This machine's radio, and the ESPHome Bluetooth proxies: either, both, or neither.
+        let radio = (settings.bluetooth || settings.bluetooth_proxies).then(|| {
             let (radio, heard) = mpsc::channel(256);
-            tokio::spawn(ble::keep_listening(
-                usize::from(settings.bluetooth_adapter),
-                radio.clone(),
-            ));
-            // And through the ESPHome Bluetooth proxies, when there are any.
-            tokio::spawn(ble::proxies::keep_asking(ctx.asker(), radio));
+            if settings.bluetooth {
+                tokio::spawn(ble::keep_listening(
+                    usize::from(settings.bluetooth_adapter),
+                    radio.clone(),
+                ));
+            }
+            if settings.bluetooth_proxies {
+                tokio::spawn(ble::proxies::keep_asking(ctx.asker(), radio));
+            }
             heard
         });
         drive(settings, ctx, cloud, radio, Timing::REAL).await
@@ -358,7 +362,7 @@ pub(crate) async fn drive(
         reported: None,
         readings_dirty: false,
         ledger_dirty: false,
-        radio: if radio.is_some() {
+        radio: if radio.is_some() && settings.bluetooth {
             RadioState::Listening
         } else {
             RadioState::Off
@@ -1310,7 +1314,7 @@ impl World {
                 RadioState::Listening => Health::Running,
                 _ if self.proxied() => Health::Running,
                 RadioState::Off => Health::Degraded(
-                    "Add the SwitchBot token and secret key in this extension's settings, or turn on Bluetooth, to see your devices.".into(),
+                    "Add the SwitchBot token and secret key in this extension's settings, turn on Bluetooth, or name an ESPHome Bluetooth proxy in the ESPHome extension's settings, to see your devices.".into(),
                 ),
                 RadioState::Failed(why) => Health::Degraded(format!(
                     "Bluetooth isn't working ({why}). Add the SwitchBot token and secret key in this extension's settings to reach your devices through SwitchBot's cloud."

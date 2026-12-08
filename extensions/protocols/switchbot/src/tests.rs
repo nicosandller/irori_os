@@ -73,6 +73,7 @@ fn settings() -> Settings {
         daily_calls: 5_000,
         bluetooth: false,
         bluetooth_adapter: 0,
+        bluetooth_proxies: false,
     }
 }
 
@@ -149,7 +150,13 @@ async fn world_hearing(
             daily_calls: 5_000,
             bluetooth: false,
             bluetooth_adapter: 0,
+            bluetooth_proxies: false,
         }
+    };
+    // The test is the radio: a world given one hears through it.
+    let settings = Settings {
+        bluetooth: radio.is_some(),
+        ..settings
     };
     let drive = tokio::spawn(drive(settings, ctx, cloud, radio, timing));
     World {
