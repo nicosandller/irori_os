@@ -1,0 +1,481 @@
+//! ESPHome boards as Bluetooth proxies (`docs/specs/protocols.md` §5.7): what the boards the
+//! owner named hear, kept here and handed to the extensions that ask (`bluetooth.adverts`).
+//!
+//! A proxy sends its adverts to one listener only, so this extension, already connected to the
+//! board, is that listener for every Bluetooth extension in Irori. It keeps the latest advert of
+//! each device each proxy hears, with the data of its adverts and scan responses merged, and a
+//! number that grows with every advert, so an asker gets only what's new since it last asked.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use irori_protocol::types::UniqueId;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+/// Proxy feature: sends adverts raw, the only way since ESPHome 2025.8.
+pub const RAW_ADVERTISEMENTS: u32 = 1 << 5;
+/// Subscription flag asking for raw adverts.
+pub const SUBSCRIBE_RAW: u32 = 1;
+
+/// Most devices kept across all proxies; the one heard longest ago goes first.
+const MAX_KEPT: usize = 2048;
+/// A device unheard this long is forgotten.
+const FORGET_AFTER: Duration = Duration::from_secs(300);
+/// Most adverts in one answer; the next ask gets the rest.
+const MAX_ANSWERED: usize = 1024;
+/// Most company ids and service UUIDs an asker may filter by.
+const MAX_FILTERS: usize = 64;
+
+/// The method the asking extensions use.
+pub const ADVERTS: &str = "bluetooth.adverts";
+
+/// The proxies the owner named, by board name, friendly name or MAC address, in any case.
+#[derive(Debug, Clone, Default)]
+pub struct Wanted(std::sync::Arc<[String]>);
+
+impl Wanted {
+    pub fn new(names: &[String]) -> Self {
+        Self(
+            names
+                .iter()
+                .map(|name| plain(name))
+                .filter(|name| !name.is_empty())
+                .collect(),
+        )
+    }
+
+    /// Whether the board with these names was named.
+    pub fn wants(&self, name: &str, friendly_name: &str, mac: &str) -> bool {
+        let (name, friendly, mac) = (plain(name), plain(friendly_name), plain(mac));
+        self.0
+            .iter()
+            .any(|wanted| *wanted == name || *wanted == friendly || *wanted == mac)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Lower case, and a MAC without its separators, so `AA:BB:..` and `aabb..` match.
+fn plain(name: &str) -> String {
+    let name = name.trim().to_ascii_lowercase();
+    let bare: String = name.chars().filter(|c| !matches!(c, ':' | '-')).collect();
+    if bare.len() == 12 && bare.chars().all(|c| c.is_ascii_hexdigit()) {
+        bare
+    } else {
+        name
+    }
+}
+
+/// One proxy, as the askers are told about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proxy {
+    pub name: String,
+    /// Its mDNS host, as the network map joins nodes by.
+    pub host: Option<String>,
+    pub online: bool,
+}
+
+/// One device as one proxy last heard it.
+#[derive(Debug)]
+struct Entry {
+    seq: u64,
+    at: Instant,
+    rssi: i32,
+    manufacturer: BTreeMap<u16, Vec<u8>>,
+    service: BTreeMap<String, Vec<u8>>,
+}
+
+/// What the proxies heard.
+#[derive(Debug)]
+pub struct Ears {
+    /// Tells askers this extension started again, so its numbering did too.
+    run: u64,
+    seq: u64,
+    proxies: BTreeMap<UniqueId, Proxy>,
+    heard: HashMap<(u64, UniqueId), Entry>,
+}
+
+impl Default for Ears {
+    fn default() -> Self {
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |since| u64::try_from(since.as_millis()).unwrap_or(1));
+        Self {
+            run,
+            seq: 0,
+            proxies: BTreeMap::new(),
+            heard: HashMap::new(),
+        }
+    }
+}
+
+impl Ears {
+    /// A proxy connected and listening, or gone (`online` false).
+    pub fn proxy(&mut self, device: UniqueId, proxy: Proxy) {
+        self.proxies.insert(device, proxy);
+    }
+
+    /// For a proxy listened through, its mDNS host (empty when it has none): the network map
+    /// joins it by that to the node the asking extension draws for it.
+    pub fn host(&self, device: &UniqueId) -> Option<String> {
+        self.proxies
+            .get(device)
+            .map(|proxy| proxy.host.clone().unwrap_or_default())
+    }
+
+    /// A proxy went away. What it heard stays until it's forgotten: the asker decides what
+    /// "lately" means.
+    pub fn gone(&mut self, device: &UniqueId) {
+        if let Some(proxy) = self.proxies.get_mut(device) {
+            proxy.online = false;
+        }
+    }
+
+    /// One advert, as `proxy` heard it.
+    pub fn hear(&mut self, proxy: &UniqueId, address: u64, rssi: i32, data: &[u8], now: Instant) {
+        let (manufacturer, service) = parse(data);
+        if manufacturer.is_empty() && service.is_empty() {
+            return; // nothing any asker can filter for
+        }
+        let key = (address, proxy.clone());
+        if !self.heard.contains_key(&key) && self.heard.len() >= MAX_KEPT {
+            self.forget(now);
+            if self.heard.len() >= MAX_KEPT {
+                let oldest = self
+                    .heard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.at)
+                    .map(|(key, _)| key.clone());
+                if let Some(oldest) = oldest {
+                    self.heard.remove(&oldest);
+                }
+            }
+        }
+        self.seq += 1;
+        let entry = self.heard.entry(key).or_insert_with(|| Entry {
+            seq: 0,
+            at: now,
+            rssi,
+            manufacturer: BTreeMap::new(),
+            service: BTreeMap::new(),
+        });
+        entry.seq = self.seq;
+        entry.at = now;
+        entry.rssi = rssi;
+        entry.manufacturer.extend(manufacturer);
+        entry.service.extend(service);
+    }
+
+    fn forget(&mut self, now: Instant) {
+        self.heard
+            .retain(|_, entry| now.duration_since(entry.at) < FORGET_AFTER);
+    }
+
+    /// The answer to `bluetooth.adverts`.
+    pub fn answer(&mut self, params: &Value, now: Instant) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Asked {
+            #[serde(default)]
+            since: u64,
+            #[serde(default)]
+            manufacturers: Vec<u16>,
+            #[serde(default)]
+            services: Vec<String>,
+        }
+        let asked: Asked = serde_json::from_value(params.clone())
+            .map_err(|e| format!("`{ADVERTS}` was asked wrongly: {e}"))?;
+        if asked.manufacturers.is_empty() && asked.services.is_empty() {
+            return Err(format!(
+                "`{ADVERTS}` needs `manufacturers` or `services` to filter by"
+            ));
+        }
+        if asked.manufacturers.len() + asked.services.len() > MAX_FILTERS {
+            return Err(format!("`{ADVERTS}` filters by at most {MAX_FILTERS} ids"));
+        }
+        let services: Vec<String> = asked
+            .services
+            .iter()
+            .map(|uuid| uuid.to_ascii_lowercase())
+            .collect();
+        self.forget(now);
+        // From a `since` this run never reached (the asker remembers an earlier run), all of it.
+        let since = if asked.since > self.seq {
+            0
+        } else {
+            asked.since
+        };
+        let mut news: Vec<(&(u64, UniqueId), &Entry)> = self
+            .heard
+            .iter()
+            .filter(|(_, entry)| entry.seq > since)
+            .filter(|(_, entry)| {
+                asked
+                    .manufacturers
+                    .iter()
+                    .any(|id| entry.manufacturer.contains_key(id))
+                    || services.iter().any(|uuid| entry.service.contains_key(uuid))
+            })
+            .collect();
+        news.sort_by_key(|(_, entry)| entry.seq);
+        news.truncate(MAX_ANSWERED);
+        // When cut short, carry on from the last one answered; else from everything heard.
+        let cursor = if news.len() == MAX_ANSWERED {
+            news.last().map_or(self.seq, |(_, entry)| entry.seq)
+        } else {
+            self.seq
+        };
+        let adverts: Vec<Value> = news
+            .into_iter()
+            .map(|((address, proxy), entry)| {
+                json!({
+                    "address": mac(*address),
+                    "proxy": proxy.as_str(),
+                    "rssi": entry.rssi,
+                    "age_ms": u64::try_from(now.duration_since(entry.at).as_millis()).unwrap_or(u64::MAX),
+                    "manufacturer": entry.manufacturer.iter()
+                        .map(|(id, data)| (id.to_string(), Value::String(hex(data))))
+                        .collect::<serde_json::Map<_, _>>(),
+                    "service": entry.service.iter()
+                        .map(|(uuid, data)| (uuid.clone(), Value::String(hex(data))))
+                        .collect::<serde_json::Map<_, _>>(),
+                })
+            })
+            .collect();
+        let proxies: Vec<Value> = self
+            .proxies
+            .iter()
+            .map(|(device, proxy)| {
+                json!({
+                    "device": device.as_str(),
+                    "name": proxy.name,
+                    "host": proxy.host,
+                    "online": proxy.online,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "run": self.run,
+            "cursor": cursor,
+            "proxies": proxies,
+            "adverts": adverts,
+        }))
+    }
+}
+
+/// A Bluetooth address as ESPHome sends it (the six bytes in the low 48 bits, first byte
+/// highest), written `AA:BB:CC:DD:EE:FF`.
+pub fn mac(address: u64) -> String {
+    let bytes = address.to_be_bytes();
+    bytes[2..]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A 16- or 32-bit UUID written in full, on the Bluetooth base UUID.
+fn short_uuid(short: u32) -> String {
+    format!("{short:08x}-0000-1000-8000-00805f9b34fb")
+}
+
+/// The manufacturer and service data in an advert's raw bytes: AD structures, each a length, a
+/// type and its data, the advert's and then its scan response's. Zeros after the last are
+/// padding. A structure that runs past the end is left out.
+#[allow(clippy::type_complexity)]
+pub fn parse(data: &[u8]) -> (BTreeMap<u16, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
+    let mut manufacturer = BTreeMap::new();
+    let mut service = BTreeMap::new();
+    let mut at = 0;
+    while at < data.len() {
+        let length = usize::from(data[at]);
+        if length == 0 {
+            // Padding; a scan response may still follow at the second half.
+            at += 1;
+            continue;
+        }
+        let Some(structure) = data.get(at + 1..at + 1 + length) else {
+            break;
+        };
+        at += 1 + length;
+        let (kind, body) = (structure[0], &structure[1..]);
+        match kind {
+            0xFF if body.len() >= 2 => {
+                manufacturer.insert(u16::from_le_bytes([body[0], body[1]]), body[2..].to_vec());
+            }
+            0x16 if body.len() >= 2 => {
+                let short = u32::from(u16::from_le_bytes([body[0], body[1]]));
+                service.insert(short_uuid(short), body[2..].to_vec());
+            }
+            0x20 if body.len() >= 4 => {
+                let short = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                service.insert(short_uuid(short), body[4..].to_vec());
+            }
+            0x21 if body.len() >= 16 => {
+                let mut uuid: Vec<u8> = body[..16].to_vec();
+                uuid.reverse();
+                let h = hex(&uuid);
+                service.insert(
+                    format!(
+                        "{}-{}-{}-{}-{}",
+                        &h[0..8],
+                        &h[8..12],
+                        &h[12..16],
+                        &h[16..20],
+                        &h[20..32]
+                    ),
+                    body[16..].to_vec(),
+                );
+            }
+            _ => {}
+        }
+    }
+    (manufacturer, service)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SWITCHBOT: &str = "0000fd3d-0000-1000-8000-00805f9b34fb";
+
+    fn meter() -> Vec<u8> {
+        crate::fake_device::meter_advert()
+    }
+
+    fn proxy(name: &str) -> UniqueId {
+        UniqueId::try_from(name).expect("valid")
+    }
+
+    #[test]
+    fn an_address_is_written_first_byte_first() {
+        assert_eq!(mac(0x0000_1122_3344_5566), "11:22:33:44:55:66");
+    }
+
+    #[test]
+    fn manufacturer_and_service_data_are_read_from_the_raw_bytes() {
+        let (manufacturer, service) = parse(&meter());
+        assert_eq!(
+            manufacturer.get(&2409).map(Vec::len),
+            Some(10),
+            "{manufacturer:?}"
+        );
+        assert_eq!(
+            service.get(SWITCHBOT),
+            Some(&vec![0x69, 0x00, 0xE4, 0x05, 0x96, 0x2A])
+        );
+        // A structure cut off by the end is left out, and nothing panics.
+        let (manufacturer, _) = parse(&[0x05, 0xFF, 0x69]);
+        assert!(manufacturer.is_empty());
+        // A 128-bit UUID is written the usual way round.
+        let mut long = vec![0x13, 0x21];
+        long.extend((0x00..0x10).rev());
+        long.extend([0xAB, 0xCD]);
+        let (_, service) = parse(&long);
+        assert_eq!(
+            service.get("00010203-0405-0607-0809-0a0b0c0d0e0f"),
+            Some(&vec![0xAB, 0xCD])
+        );
+    }
+
+    #[test]
+    fn an_asker_gets_what_it_filters_for_and_only_what_is_new() {
+        let now = Instant::now();
+        let mut ears = Ears::default();
+        ears.proxy(
+            proxy("11:22:33:44:55:66"),
+            Proxy {
+                name: "Hall proxy".into(),
+                host: Some("hall-proxy.local".into()),
+                online: true,
+            },
+        );
+        let hall = proxy("11:22:33:44:55:66");
+        ears.hear(&hall, 0x0000_0200_0000_0001, -70, &meter(), now);
+        // A phone: Apple's manufacturer data only.
+        ears.hear(
+            &hall,
+            0x0000_0700_0000_0002,
+            -50,
+            &[0x04, 0xFF, 0x4C, 0x00, 0x10],
+            now,
+        );
+
+        let asked = json!({ "manufacturers": [2409], "services": [SWITCHBOT] });
+        let first = ears.answer(&asked, now).expect("answered");
+        let adverts = first["adverts"].as_array().expect("a list");
+        assert_eq!(adverts.len(), 1, "the phone stays here: {adverts:?}");
+        assert_eq!(adverts[0]["address"], "02:00:00:00:00:01");
+        assert_eq!(adverts[0]["proxy"], "11:22:33:44:55:66");
+        assert_eq!(adverts[0]["rssi"], -70);
+        assert_eq!(adverts[0]["service"][SWITCHBOT], "6900e405962a");
+        assert_eq!(first["proxies"][0]["host"], "hall-proxy.local");
+
+        // Nothing new since: nothing again.
+        let again = ears
+            .answer(
+                &json!({ "since": first["cursor"], "manufacturers": [2409] }),
+                now,
+            )
+            .expect("answered");
+        assert_eq!(again["adverts"].as_array().map(Vec::len), Some(0));
+
+        // Heard again, louder: it's news, once.
+        ears.hear(&hall, 0x0000_0200_0000_0001, -60, &meter(), now);
+        let louder = ears
+            .answer(
+                &json!({ "since": first["cursor"], "manufacturers": [2409] }),
+                now,
+            )
+            .expect("answered");
+        assert_eq!(louder["adverts"][0]["rssi"], -60);
+
+        // A `since` from an earlier run is a fresh start.
+        let fresh = ears
+            .answer(&json!({ "since": 1_000_000, "manufacturers": [2409] }), now)
+            .expect("answered");
+        assert_eq!(fresh["adverts"].as_array().map(Vec::len), Some(1));
+
+        assert!(
+            ears.answer(&json!({}), now).is_err(),
+            "no filter, no answer"
+        );
+    }
+
+    #[test]
+    fn an_advert_and_its_scan_response_are_merged_and_old_ones_forgotten() {
+        let now = Instant::now();
+        let mut ears = Ears::default();
+        let hall = proxy("11:22:33:44:55:66");
+        let full = meter();
+        // The advert alone, then the scan response alone.
+        ears.hear(&hall, 1, -70, &full[..17], now);
+        ears.hear(&hall, 1, -70, &full[17..], now);
+        let answer = ears
+            .answer(&json!({ "manufacturers": [2409] }), now)
+            .expect("answered");
+        assert!(answer["adverts"][0]["service"][SWITCHBOT].is_string());
+
+        let later = now + FORGET_AFTER;
+        let answer = ears
+            .answer(&json!({ "manufacturers": [2409] }), later)
+            .expect("answered");
+        assert_eq!(answer["adverts"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn proxies_are_named_by_board_name_friendly_name_or_mac() {
+        let wanted = Wanted::new(&["Hall-Proxy".into(), "aa:bb:cc:dd:ee:ff".into()]);
+        assert!(wanted.wants("hall-proxy", "Hall", "00:00:00:00:00:01"));
+        assert!(wanted.wants("x", "y", "AA-BB-CC-DD-EE-FF"));
+        assert!(!wanted.wants("kitchen", "Kitchen", "00:00:00:00:00:02"));
+        assert!(Wanted::new(&[" ".into()]).is_empty());
+    }
+}

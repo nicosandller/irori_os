@@ -118,6 +118,7 @@ async fn world_hearing(
                 | host::Op::SuggestLayout(_)
                 | host::Op::SetNetworks(_)
                 | host::Op::SetActionOpen(_, _)
+                | host::Op::Ask(..)
                 | host::Op::SetAvailableActions(_) => {}
                 host::Op::Load(key, reply) => {
                     let _ = reply.send(Ok(stored.get(&key).cloned()));
