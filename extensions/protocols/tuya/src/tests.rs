@@ -577,3 +577,44 @@ fn the_key_isnt_in_settings_debug_output() {
     assert!(!shown.contains(&key()), "{shown}");
     let _ = BTreeMap::<(), ()>::new();
 }
+
+/// A stand-in device for trying the extension in a scratch Irori: a fake on 127.0.0.1:6668 until
+/// stopped. Not run with the others.
+///
+/// `TUYA_FAKE=plug` (or `presence`, the default) and `TUYA_FAKE_VERSION=3.3` (3.4 by default).
+/// A presence sensor's occupancy flips every 20 seconds. The id and key are [`ID`] and [`KEY`].
+///
+/// ```sh
+/// TUYA_FAKE=plug cargo test -p irori-protocol-tuya --lib -- --ignored --nocapture stand_in
+/// ```
+#[tokio::test]
+#[ignore = "runs until stopped, for a scratch Irori"]
+async fn stand_in_device() {
+    let plug = std::env::var("TUYA_FAKE").is_ok_and(|kind| kind == "plug");
+    let version = std::env::var("TUYA_FAKE_VERSION")
+        .ok()
+        .and_then(|v| Version::parse(&v))
+        .unwrap_or(Version::V34);
+    let fake = Fake::start_at(
+        "127.0.0.1:6668",
+        version,
+        KEY,
+        initial(if plug { PLUG } else { PRESENCE }),
+    )
+    .await;
+    println!(
+        "a fake Tuya {} on 127.0.0.1:6668, protocol {version}, id {ID}",
+        if plug { "plug" } else { "presence sensor" }
+    );
+    let mut here = true;
+    loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        if !plug {
+            here = !here;
+            fake.change(json!({ "1": if here { "presence" } else { "none" }, "9": if here { 140 } else { 0 } }));
+        }
+        if plug && fake.dp("1") == Some(json!(true)) {
+            fake.change(json!({ "19": 425, "18": 1890 }));
+        }
+    }
+}

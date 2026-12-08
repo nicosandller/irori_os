@@ -54,7 +54,12 @@ pub fn dps(value: Value) -> Dps {
 
 impl Fake {
     pub async fn start(version: Version, key: [u8; 16], initial: Value) -> Fake {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        Self::start_at("127.0.0.1:0", version, key, initial).await
+    }
+
+    /// At a given address: `127.0.0.1:6668` stands in for a device for a scratch Irori.
+    pub async fn start_at(at: &str, version: Version, key: [u8; 16], initial: Value) -> Fake {
+        let listener = TcpListener::bind(at).await.expect("a port");
         let address = listener.local_addr().expect("an address");
         let state = Arc::new(Mutex::new(State {
             dps: dps(initial),
