@@ -229,17 +229,14 @@ async fn connected(
     let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
     let mut poll = tokio::time::interval_at(Instant::now() + reader.poll, reader.poll);
     let mut heard = Instant::now();
-    // Sent, waiting for the device to take them.
-    let mut sent: VecDeque<(IncomingCall, Instant)> = VecDeque::new();
-    // Taken, waiting for the reading that shows them.
-    let mut taken: Vec<(UniqueId, ContextId)> = Vec::new();
-    // Whether this device acknowledges commands. One that does also pushes the relay after, and
-    // that push mustn't be taken as the next command's acknowledgement.
-    let mut acknowledges = false;
+    let mut pending = Pending::default();
     let far = Duration::from_secs(3600);
 
     let ended = loop {
-        let ack_by = sent.front().map_or(Instant::now() + far, |(_, by)| *by);
+        let ack_by = pending
+            .sent
+            .front()
+            .map_or(Instant::now() + far, |(_, by)| *by);
         tokio::select! {
             incoming = session.receive() => {
                 let incoming = match incoming {
@@ -247,7 +244,7 @@ async fn connected(
                     Err(error) => break error,
                 };
                 heard = Instant::now();
-                if let Err(error) = answer(&mut session, incoming, &mut sent, &mut taken, &mut acknowledges, generation, &reader.id, events).await {
+                if let Err(error) = answer(&mut session, incoming, &mut pending, generation, &reader.id, events).await {
                     break error;
                 }
                 if events.is_closed() {
@@ -270,10 +267,10 @@ async fn connected(
                     )));
                     break error;
                 }
-                sent.push_back((command.call, Instant::now() + EXCHANGE));
+                pending.sent.push_back((command.call, Instant::now() + EXCHANGE));
             }
             () = tokio::time::sleep_until(ack_by) => {
-                if let Some((call, _)) = sent.pop_front() {
+                if let Some((call, _)) = pending.sent.pop_front() {
                     call.reply(Err(ServiceError::unavailable(
                         "the Tuya device didn't acknowledge the command in time",
                     )));
@@ -294,7 +291,7 @@ async fn connected(
             }
         }
     };
-    for (call, _) in sent {
+    for (call, _) in pending.sent {
         call.reply(Err(ServiceError::unavailable(
             "the Tuya device's connection dropped before it acknowledged the command",
         )));
@@ -302,19 +299,29 @@ async fn connected(
     Some(ended)
 }
 
+/// The switch commands on one connection.
+#[derive(Default)]
+struct Pending {
+    /// Sent, waiting for the device to take them.
+    sent: VecDeque<(IncomingCall, Instant)>,
+    /// Taken, waiting for the reading that shows them.
+    taken: Vec<(UniqueId, ContextId)>,
+    /// Whether this device acknowledges commands. One that does also pushes the relay after, and
+    /// that push mustn't be taken as the next command's acknowledgement.
+    acknowledging: bool,
+}
+
 /// Handles one thing the device sent.
 async fn answer(
     session: &mut Session,
     incoming: Incoming,
-    sent: &mut VecDeque<(IncomingCall, Instant)>,
-    taken: &mut Vec<(UniqueId, ContextId)>,
-    acknowledging: &mut bool,
+    pending: &mut Pending,
     generation: u64,
     id: &DeviceId,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), SessionError> {
     let acknowledges = matches!(incoming.command, cmd::CONTROL | cmd::CONTROL_NEW);
-    *acknowledging |= acknowledges;
+    pending.acknowledging |= acknowledges;
     let reports_relay = incoming
         .dps
         .as_ref()
@@ -322,9 +329,9 @@ async fn answer(
     // Some devices skip the acknowledgement and push the relay straight away. Only a push counts
     // as taking the command: a full reading asked for earlier may predate it. On a device that
     // acknowledges, a push is never taken as one.
-    let pushed_relay = incoming.command == cmd::STATUS && reports_relay && !*acknowledging;
+    let pushed_relay = incoming.command == cmd::STATUS && reports_relay && !pending.acknowledging;
     if (acknowledges || pushed_relay)
-        && let Some((call, _)) = sent.pop_front()
+        && let Some((call, _)) = pending.sent.pop_front()
     {
         match incoming.retcode {
             Some(code) if code != 0 && acknowledges => {
@@ -333,7 +340,9 @@ async fn answer(
                 ))));
             }
             _ => {
-                taken.push((call.call.unique_id.clone(), call.call.context.id.clone()));
+                pending
+                    .taken
+                    .push((call.call.unique_id.clone(), call.call.context.id.clone()));
                 call.reply(Ok(()));
                 if !pushed_relay {
                     // Ask, rather than wait for a push that not every device sends.
@@ -346,7 +355,7 @@ async fn answer(
         // The first report of the relay after the device took the command: answers on one
         // connection come in the order they were asked for.
         let answers = if reports_relay {
-            std::mem::take(taken)
+            std::mem::take(&mut pending.taken)
         } else {
             Vec::new()
         };
