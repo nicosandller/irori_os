@@ -1,0 +1,356 @@
+//! One device's task: keep its connection open, pass on what it reports, and carry out
+//! commands over the same connection. A dropped connection is opened again, waiting longer each
+//! time it fails.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use irori_protocol::{IncomingCall, ServiceError};
+use irori_types::{ContextId, UniqueId};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::session::{Dps, EXCHANGE, Incoming, Session, SessionError};
+use crate::settings::{DeviceId, LocalKey};
+use crate::wire::{Version, cmd};
+
+/// How often a heartbeat goes out. A device drops a connection it hasn't heard from in about
+/// 30 seconds.
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
+/// A connection that has heard nothing for this long is dead, even if it hasn't closed.
+const SILENCE: Duration = Duration::from_secs(35);
+/// Waits between attempts to connect, doubling up to the last.
+const RETRY_FIRST: Duration = Duration::from_secs(2);
+const RETRY_LAST: Duration = Duration::from_secs(60);
+/// How long before trying again a device that refused its key: the key may have been fixed.
+const REFUSED_RETRY: Duration = Duration::from_secs(60);
+
+pub struct Reader {
+    pub id: DeviceId,
+    pub key: LocalKey,
+    /// An IPv4 address, or a local name looked up on each attempt.
+    pub host: String,
+    pub port: u16,
+    /// The versions to try, in order: the one it said or was set to, or all three.
+    pub versions: Vec<Version>,
+    pub poll: Duration,
+    pub generation: u64,
+}
+
+/// A switch command for the plug's relay.
+pub struct Command {
+    pub call: IncomingCall,
+    pub on: bool,
+    /// When the call must have been sent to the device, or answered that it couldn't be.
+    pub deadline: Instant,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Connected {
+        generation: u64,
+        id: DeviceId,
+        version: Version,
+    },
+    Read {
+        generation: u64,
+        id: DeviceId,
+        /// The data points this report carried: all of them, or only what changed.
+        dps: Dps,
+        /// The switch commands this report answers.
+        answers: Vec<(UniqueId, ContextId)>,
+    },
+    /// Couldn't be reached twice running.
+    Offline { generation: u64, id: DeviceId },
+    /// It answered and doesn't accept the local key.
+    Refused { generation: u64, id: DeviceId },
+}
+
+pub fn spawn(
+    reader: Reader,
+    events: mpsc::Sender<Event>,
+    commands: mpsc::Receiver<Command>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run(reader, events, commands))
+}
+
+async fn run(reader: Reader, events: mpsc::Sender<Event>, mut commands: mpsc::Receiver<Command>) {
+    let generation = reader.generation;
+    let mut failures = 0u32;
+    let mut wait = RETRY_FIRST;
+    loop {
+        let outcome = match connect(&reader).await {
+            Ok((session, first)) => {
+                failures = 0;
+                wait = RETRY_FIRST;
+                let version = session.version();
+                if events
+                    .send(Event::Connected {
+                        generation,
+                        id: reader.id.clone(),
+                        version,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let read = Event::Read {
+                    generation,
+                    id: reader.id.clone(),
+                    dps: first,
+                    answers: Vec::new(),
+                };
+                if events.send(read).await.is_err() {
+                    return;
+                }
+                let Some(ended) = connected(session, &reader, &events, &mut commands).await else {
+                    return;
+                };
+                tracing::debug!("a Tuya device's connection ended: {ended}");
+                // A connection that was up is opened again straight away, and only a second
+                // failure marks it unavailable: devices drop connections now and then.
+                ended
+            }
+            Err(error) => error,
+        };
+        let pause = match outcome {
+            SessionError::Key => {
+                let refused = Event::Refused {
+                    generation,
+                    id: reader.id.clone(),
+                };
+                if events.send(refused).await.is_err() {
+                    return;
+                }
+                REFUSED_RETRY
+            }
+            error => {
+                failures += 1;
+                if failures == 2 {
+                    tracing::info!("a Tuya {} device {error}", versions_label(&reader.versions));
+                    let offline = Event::Offline {
+                        generation,
+                        id: reader.id.clone(),
+                    };
+                    if events.send(offline).await.is_err() {
+                        return;
+                    }
+                }
+                let pause = if failures == 1 { Duration::ZERO } else { wait };
+                if failures > 1 {
+                    wait = (wait * 2).min(RETRY_LAST);
+                }
+                pause
+            }
+        };
+        // Commands that come while there's no connection are answered, not kept.
+        let until = Instant::now() + pause;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(until) => break,
+                command = commands.recv() => match command {
+                    Some(command) => command.call.reply(Err(ServiceError::unavailable(
+                        "the Tuya device isn't connected; nothing was sent to it",
+                    ))),
+                    None => return,
+                },
+            }
+        }
+    }
+}
+
+fn versions_label(versions: &[Version]) -> String {
+    match versions {
+        [one] => one.to_string(),
+        _ => "(version unknown)".to_owned(),
+    }
+}
+
+/// Opens a connection in the first version that works, and gives back its first reading. A
+/// device that proves the key is wrong ends the tries: no other version will do better.
+async fn connect(reader: &Reader) -> Result<(Session, Dps), SessionError> {
+    let mut last = SessionError::Unreachable("no version to try".into());
+    for &version in &reader.versions {
+        match first_reading(reader, version).await {
+            Ok(found) => return Ok(found),
+            Err(SessionError::Key) => return Err(SessionError::Key),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+async fn resolve(host: &str, port: u16) -> Result<SocketAddr, SessionError> {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Ok(SocketAddr::from((ip, port)));
+    }
+    let found = tokio::time::timeout(EXCHANGE, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| SessionError::Unreachable("its name didn't resolve in time".into()))?
+        .map_err(|_| SessionError::Unreachable("its name doesn't resolve".into()))?;
+    let mut found = found.filter(SocketAddr::is_ipv4);
+    found
+        .next()
+        .ok_or_else(|| SessionError::Unreachable("its name has no IPv4 address".into()))
+}
+
+async fn first_reading(reader: &Reader, version: Version) -> Result<(Session, Dps), SessionError> {
+    let address = resolve(&reader.host, reader.port).await?;
+    let mut session =
+        Session::open(address, reader.id.as_str(), reader.key.expose(), version).await?;
+    session.query().await?;
+    let deadline = Instant::now() + EXCHANGE;
+    loop {
+        let incoming = tokio::time::timeout_at(deadline, session.receive())
+            .await
+            .map_err(|_| SessionError::Unreachable(format!("no answer in protocol {version}")))??;
+        if let Some(dps) = incoming.dps {
+            return Ok((session, dps));
+        }
+        if let Some(text) = incoming.text {
+            // "data format error", "json obj data unvalid": it took the frame and not the
+            // request, which is what a device of another layout says.
+            return Err(SessionError::Protocol(text.chars().take(80).collect()));
+        }
+    }
+}
+
+/// Runs an open connection until it ends: `None` when the extension is stopping.
+async fn connected(
+    mut session: Session,
+    reader: &Reader,
+    events: &mpsc::Sender<Event>,
+    commands: &mut mpsc::Receiver<Command>,
+) -> Option<SessionError> {
+    let generation = reader.generation;
+    let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    let mut poll = tokio::time::interval_at(Instant::now() + reader.poll, reader.poll);
+    let mut heard = Instant::now();
+    // Sent, waiting for the device to take them.
+    let mut sent: VecDeque<(IncomingCall, Instant)> = VecDeque::new();
+    // Taken, waiting for the reading that shows them.
+    let mut taken: Vec<(UniqueId, ContextId)> = Vec::new();
+    let far = Duration::from_secs(3600);
+
+    let ended = loop {
+        let ack_by = sent.front().map_or(Instant::now() + far, |(_, by)| *by);
+        tokio::select! {
+            incoming = session.receive() => {
+                let incoming = match incoming {
+                    Ok(incoming) => incoming,
+                    Err(error) => break error,
+                };
+                heard = Instant::now();
+                if let Err(error) = answer(&mut session, incoming, &mut sent, &mut taken, generation, &reader.id, events).await {
+                    break error;
+                }
+                if events.is_closed() {
+                    return None;
+                }
+            }
+            command = commands.recv() => {
+                let command = command?;
+                if Instant::now() > command.deadline {
+                    command.call.reply(Err(ServiceError::unavailable(
+                        "the Tuya device was busy for too long; nothing was sent to it",
+                    )));
+                    continue;
+                }
+                let mut dps = Dps::new();
+                dps.insert("1".into(), Value::Bool(command.on));
+                if let Err(error) = session.set(&dps).await {
+                    command.call.reply(Err(ServiceError::unavailable(
+                        "the Tuya device's connection dropped; the command may not have arrived",
+                    )));
+                    break error;
+                }
+                sent.push_back((command.call, Instant::now() + EXCHANGE));
+            }
+            () = tokio::time::sleep_until(ack_by) => {
+                if let Some((call, _)) = sent.pop_front() {
+                    call.reply(Err(ServiceError::unavailable(
+                        "the Tuya device didn't acknowledge the command in time",
+                    )));
+                }
+            }
+            _ = heartbeat.tick() => {
+                if heard.elapsed() > SILENCE {
+                    break SessionError::Unreachable("it stopped answering".into());
+                }
+                if let Err(error) = session.heartbeat().await {
+                    break error;
+                }
+            }
+            _ = poll.tick() => {
+                if let Err(error) = session.query().await {
+                    break error;
+                }
+            }
+        }
+    };
+    for (call, _) in sent {
+        call.reply(Err(ServiceError::unavailable(
+            "the Tuya device's connection dropped before it acknowledged the command",
+        )));
+    }
+    Some(ended)
+}
+
+/// Handles one thing the device sent.
+async fn answer(
+    session: &mut Session,
+    incoming: Incoming,
+    sent: &mut VecDeque<(IncomingCall, Instant)>,
+    taken: &mut Vec<(UniqueId, ContextId)>,
+    generation: u64,
+    id: &DeviceId,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), SessionError> {
+    let acknowledges = matches!(incoming.command, cmd::CONTROL | cmd::CONTROL_NEW);
+    let reports_relay = incoming
+        .dps
+        .as_ref()
+        .is_some_and(|dps| dps.contains_key("1"));
+    // Some devices skip the acknowledgement and push the relay straight away. Only a push counts
+    // as taking the command: a full reading asked for earlier may predate it.
+    let pushed_relay = incoming.command == cmd::STATUS && reports_relay;
+    if (acknowledges || pushed_relay)
+        && let Some((call, _)) = sent.pop_front()
+    {
+        match incoming.retcode {
+            Some(code) if code != 0 && acknowledges => {
+                call.reply(Err(ServiceError::failed(format!(
+                    "the Tuya device refused the command (code {code})"
+                ))));
+            }
+            _ => {
+                taken.push((call.call.unique_id.clone(), call.call.context.id.clone()));
+                call.reply(Ok(()));
+                if !pushed_relay {
+                    // Ask, rather than wait for a push that not every device sends.
+                    session.query().await?;
+                }
+            }
+        }
+    }
+    if let Some(dps) = incoming.dps {
+        // The first report of the relay after the device took the command: answers on one
+        // connection come in the order they were asked for.
+        let answers = if reports_relay {
+            std::mem::take(taken)
+        } else {
+            Vec::new()
+        };
+        let read = Event::Read {
+            generation,
+            id: id.clone(),
+            dps,
+            answers,
+        };
+        let _ = events.send(read).await;
+    }
+    Ok(())
+}

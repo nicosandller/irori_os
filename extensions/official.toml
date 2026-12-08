@@ -73,6 +73,16 @@ crate = "irori-protocol-tplink"
 bin = "irori-ext-tplink"
 
 [[extension]]
+id = "tuya"
+name = "Tuya"
+category = "protocol"
+description = "Tuya Wi-Fi presence sensors and plugs, talked to on the local network with each device's local key. Never through Tuya's cloud."
+version = "0.1.0"
+source = "extensions/protocols/tuya"
+crate = "irori-protocol-tuya"
+bin = "irori-ext-tuya"
+
+[[extension]]
 id = "airgradient"
 name = "AirGradient"
 category = "protocol"
