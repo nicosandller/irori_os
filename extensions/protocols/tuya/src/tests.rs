@@ -228,6 +228,28 @@ fn switched(report: &StateReport, want: bool) -> bool {
 }
 
 #[tokio::test]
+async fn two_quick_commands_are_each_answered_by_their_own_reading() {
+    // The fake acknowledges, then pushes the relay: the first push mustn't be taken as the
+    // second command's acknowledgement.
+    for version in Version::ALL {
+        let fake = Fake::start(version, KEY, initial(PLUG)).await;
+        let world = world(settings(true, Some(version)), fake.address.port(), None).await;
+        world
+            .until_state(&id("switch"), |r| switched(r, false))
+            .await;
+        let switch = id("switch");
+        let ((on, _), (off, off_context)) =
+            tokio::join!(world.switch(&switch, true), world.switch(&switch, false));
+        assert_eq!((on, off), (Ok(()), Ok(())), "{version}");
+        // Reports of one entity are merged to the latest, so only the last is certain to be
+        // seen. Taking the first push as the second's acknowledgement left it without a cause.
+        let report = world.until_state(&switch, |r| switched(r, false)).await;
+        assert_eq!(report.caused_by, Some(off_context), "{version}");
+        world.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn a_presence_sensor_is_read_and_its_changes_arrive_as_they_happen() {
     for version in Version::ALL {
         let fake = Fake::start(version, KEY, initial(PRESENCE)).await;

@@ -233,6 +233,9 @@ async fn connected(
     let mut sent: VecDeque<(IncomingCall, Instant)> = VecDeque::new();
     // Taken, waiting for the reading that shows them.
     let mut taken: Vec<(UniqueId, ContextId)> = Vec::new();
+    // Whether this device acknowledges commands. One that does also pushes the relay after, and
+    // that push mustn't be taken as the next command's acknowledgement.
+    let mut acknowledges = false;
     let far = Duration::from_secs(3600);
 
     let ended = loop {
@@ -244,7 +247,7 @@ async fn connected(
                     Err(error) => break error,
                 };
                 heard = Instant::now();
-                if let Err(error) = answer(&mut session, incoming, &mut sent, &mut taken, generation, &reader.id, events).await {
+                if let Err(error) = answer(&mut session, incoming, &mut sent, &mut taken, &mut acknowledges, generation, &reader.id, events).await {
                     break error;
                 }
                 if events.is_closed() {
@@ -305,18 +308,21 @@ async fn answer(
     incoming: Incoming,
     sent: &mut VecDeque<(IncomingCall, Instant)>,
     taken: &mut Vec<(UniqueId, ContextId)>,
+    acknowledging: &mut bool,
     generation: u64,
     id: &DeviceId,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), SessionError> {
     let acknowledges = matches!(incoming.command, cmd::CONTROL | cmd::CONTROL_NEW);
+    *acknowledging |= acknowledges;
     let reports_relay = incoming
         .dps
         .as_ref()
         .is_some_and(|dps| dps.contains_key("1"));
     // Some devices skip the acknowledgement and push the relay straight away. Only a push counts
-    // as taking the command: a full reading asked for earlier may predate it.
-    let pushed_relay = incoming.command == cmd::STATUS && reports_relay;
+    // as taking the command: a full reading asked for earlier may predate it. On a device that
+    // acknowledges, a push is never taken as one.
+    let pushed_relay = incoming.command == cmd::STATUS && reports_relay && !*acknowledging;
     if (acknowledges || pushed_relay)
         && let Some((call, _)) = sent.pop_front()
     {

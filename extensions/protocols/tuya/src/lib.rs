@@ -64,8 +64,8 @@ const EVENTS: usize = 64;
 /// Commands one device can have waiting.
 const COMMANDS: usize = 8;
 /// How long a command has, from the call's arrival, to be sent to the device. The core stops
-/// waiting after ten seconds.
-const COMMAND: Duration = Duration::from_secs(8);
+/// waiting after ten seconds, and the device then has up to five to acknowledge it.
+const COMMAND: Duration = Duration::from_secs(4);
 /// Where what was learned about each device (its address and version) is kept between runs,
 /// so a device that only answers when asked is found again after a restart.
 const MEMORY: &str = "devices";

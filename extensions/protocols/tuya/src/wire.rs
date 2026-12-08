@@ -288,7 +288,7 @@ fn decode_55aa(
         });
     }
     let body = &buffer[16..body_end];
-    let (retcode, rest) = split_retcode(version, from, body);
+    let (mut retcode, rest) = split_retcode(version, from, body);
     let mut rest = rest;
     if version == Version::V33 && rest.starts_with(b"3.3") && rest.len() >= 15 {
         rest = &rest[15..];
@@ -296,7 +296,21 @@ fn decode_55aa(
     let mut payload = if rest.is_empty() {
         Vec::new()
     } else {
-        ecb_decrypt(key, rest).ok_or(WireError::Key)?
+        match ecb_decrypt(key, rest) {
+            Some(payload) => payload,
+            // Some 3.3 firmware complains in clear text ("json obj data unvalid"): that's an
+            // answer, not a sign of the wrong key.
+            None if version == Version::V33 && is_text(rest) => rest.to_vec(),
+            None if version == Version::V33
+                && rest.len() > 4
+                && rest[..2] == [0, 0]
+                && is_text(&rest[4..]) =>
+            {
+                retcode = Some(be32(&rest[..4]));
+                rest[4..].to_vec()
+            }
+            None => return Err(WireError::Key),
+        }
     };
     if version == Version::V34 && payload.starts_with(b"3.4") && payload.len() >= 15 {
         payload.drain(..15);
@@ -316,6 +330,10 @@ fn decode_55aa(
 /// ones: the code is a small number, so its first two bytes are zero, and what follows it is
 /// whole AES blocks (after the clear 3.3 header, if there is one). The two readings differ by
 /// four bytes, so only one of them can be whole blocks.
+fn is_text(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
+}
+
 fn split_retcode(version: Version, from: From, body: &[u8]) -> (Option<u32>, &[u8]) {
     if from == From::App {
         return (None, body);
@@ -611,6 +629,27 @@ mod tests {
                 Err(WireError::Garbled(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_clear_text_complaint_in_3_3_is_an_answer_not_a_wrong_key() {
+        let complaint = b"json obj data unvalid";
+        let mut body = 1u32.to_be_bytes().to_vec();
+        body.extend_from_slice(complaint);
+        let mut frame = PREFIX_55AA.to_vec();
+        frame.extend_from_slice(&1u32.to_be_bytes());
+        frame.extend_from_slice(&cmd::DP_QUERY.to_be_bytes());
+        frame.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        let crc = crc32(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        frame.extend_from_slice(&SUFFIX_55AA);
+        let (decoded, used) = decode(Version::V33, &KEY, From::Device, &frame)
+            .expect("an answer")
+            .expect("whole");
+        assert_eq!(used, frame.len());
+        assert_eq!(decoded.payload, complaint);
+        assert_eq!(decoded.retcode, Some(1));
     }
 
     #[test]
