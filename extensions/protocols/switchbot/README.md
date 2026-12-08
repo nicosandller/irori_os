@@ -59,6 +59,14 @@ also keeps the cloud from being asked about that device for 10 minutes. Home Ass
 SwitchBot Bluetooth integration reads them the same way. Commands aren't affected: they're
 signed, and go through the cloud. Turn `bluetooth` off to read only from the cloud.
 
+**Through ESPHome Bluetooth proxies.** Devices out of this machine's range are heard through the
+ESPHome boards around the house that are Bluetooth proxies, once they're named in the ESPHome
+extension's settings (`bluetooth_proxies`, see its README). The extension asks ESPHome every two
+seconds for the SwitchBot adverts its proxies heard, and reads them the same way. A device is
+heard through whichever proxies reach it, and the network map links it to each with its signal.
+It needs no setting here beyond `bluetooth`; without ESPHome or a named proxy it asks once a
+minute and carries on as before. It also works on a machine with no Bluetooth adapter of its own.
+
 It uses [btleplug](https://github.com/deviceplug/btleplug): CoreBluetooth on macOS, BlueZ over
 D-Bus on Linux. On Linux it needs `bluetoothd` running and the system D-Bus reachable (in Docker,
 mount `/run/dbus`); no extra capabilities. The Linux build links libdbus statically, which is
