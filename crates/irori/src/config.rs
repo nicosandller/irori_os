@@ -93,6 +93,15 @@ enum Gone {
     No,
 }
 
+/// A secret tied to an ordinary setting (`x-irori-secret-for`), and that setting's schema
+/// default, if it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tie {
+    pub secret: String,
+    pub setting: String,
+    pub default: Option<serde_json::Value>,
+}
+
 impl Config {
     /// Reads the directory and tells the core what it says, before any protocol starts — so a
     /// device that arrives in the first second already has the name its owner gave it.
@@ -592,17 +601,18 @@ impl Config {
     }
 
     /// [`Self::edit_extension_with_secrets`] for a save that touches a setting a secret is tied
-    /// to (`x-irori-secret-for`). `ties` is each `(secret, setting)`. A secret whose setting had
-    /// a value and now has another is removed, unless this same save gives it a new value, so it
-    /// is never handed to whatever the setting now points at. Compared under the lock, against
-    /// what's on disk.
+    /// to (`x-irori-secret-for`). A secret whose setting had a value and now has another is
+    /// removed, unless this same save gives it a new value, so it is never handed to whatever the
+    /// setting now points at. Compared under the lock, against what's on disk. A setting missing
+    /// from the file has its schema's default, when it has one: the extension runs with that
+    /// value, so the secret was meant for it.
     pub async fn edit_extension_clearing_tied_secrets(
         &self,
         core: &Core,
         extension: &irori_types::ExtensionId,
         change_file: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
         secrets_to_set: &[(String, String)],
-        ties: &[(String, String)],
+        ties: &[Tie],
     ) -> Result<(), EditError> {
         let mut store = self.0.lock().await;
         report(&store.reload());
@@ -611,10 +621,14 @@ impl Config {
         let before = file.clone();
         change_file(&mut file);
         let mut secrets = store.secrets();
-        for (secret, setting) in ties {
-            let changed = before.contains_key(setting) && before.get(setting) != file.get(setting);
-            if changed && !secrets_to_set.iter().any(|(key, _)| key == secret) {
-                secrets.remove(extension, std::slice::from_ref(secret));
+        for tie in ties {
+            let value = |file: &'_ serde_json::Map<String, serde_json::Value>| {
+                file.get(&tie.setting).or(tie.default.as_ref()).cloned()
+            };
+            let was = value(&before);
+            let changed = was.is_some() && was != value(&file);
+            if changed && !secrets_to_set.iter().any(|(key, _)| *key == tie.secret) {
+                secrets.remove(extension, std::slice::from_ref(&tie.secret));
             }
         }
         for (key, text) in secrets_to_set {

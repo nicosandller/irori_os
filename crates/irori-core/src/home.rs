@@ -2,7 +2,7 @@
 //! a time. Pure and synchronous, so every rule of the contract is easy to test. The spec's "what
 //! the core checks" (`docs/specs/protocols.md` §8) lives here.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use irori_protocol::{AvailabilityTarget, Rejected};
 use irori_types::{
@@ -238,6 +238,22 @@ impl Home {
                     provides,
                 }
             })
+            .collect()
+    }
+
+    /// The held devices of `protocol` that would bring any of `entities` (by the protocol's
+    /// `unique_id`s): what an extension asks to add when something it brought over needs them.
+    pub fn held_bringing(&self, protocol: &ProtocolId, entities: &[UniqueId]) -> Vec<HeldDevice> {
+        let ids: BTreeSet<&DeviceId> = self
+            .found
+            .iter()
+            .filter(|(_, found)| &found.protocol == protocol)
+            .filter(|(_, found)| entities.iter().any(|e| found.entities.contains_key(e)))
+            .map(|(id, _)| id)
+            .collect();
+        self.held_devices()
+            .into_iter()
+            .filter(|device| ids.contains(&device.id))
             .collect()
     }
 

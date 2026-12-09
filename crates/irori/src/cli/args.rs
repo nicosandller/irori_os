@@ -15,6 +15,11 @@ pub struct Remote {
     /// A program token (`irori_…`). Setup commands need `irori login` instead.
     #[arg(long, global = true, env = "IRORI_TOKEN")]
     pub token: Option<String>,
+    /// The setup code of a home with no owner yet, as `irori serve` printed it. Without
+    /// `--url` it is read from `setup.code` next to `cli.url`, so it is only needed for a
+    /// server elsewhere.
+    #[arg(long, global = true, env = "IRORI_SETUP_CODE", hide_env_values = true)]
+    pub setup_code: Option<String>,
     /// Data directory of a server on this machine, read for `cli.url` when `--url` is absent.
     /// Put it before the subcommand: `entities call` uses `--data` for the action's JSON.
     #[arg(long)]

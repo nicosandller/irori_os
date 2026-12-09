@@ -1905,7 +1905,7 @@ fn tried(draft: Draft, shown: HelperPreview) -> AnyView {
             {if waiting {
                 view! { <p class="muted small">{why}</p> }.into_any()
             } else {
-                crate::device::drawn_day(&entity, states, Signal::derive(|| None))
+                crate::device::drawn_day(&entity, states, Signal::derive(|| None), Vec::new())
             }}
             {group_try(draft)}
         </section>
