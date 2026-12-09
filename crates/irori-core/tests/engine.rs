@@ -612,7 +612,7 @@ async fn an_engine_that_limits_people_is_told_who_asks_and_the_others_are_not() 
     host.shutdown().await;
 }
 
-// --- History from before Irori, lent by a bridge (`docs/specs/protocols.md` §5.5) --------------
+// --- History from before Irori, lent by a bridge (`docs/specs/protocols.md` §5.7) --------------
 
 /// A lamp whose protocol keeps its history from before Irori: off two hours before Irori's own
 /// record of it begins.

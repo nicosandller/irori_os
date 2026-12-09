@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 /// history read; past it, the core is taken to have lost the request.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-use crate::process::{FromExt, ToExt, WireCommand, read_json, write_json};
+use crate::process::{FromExt, MAX_LINE, ToExt, WireCommand, read_json, write_json};
 
 /// What `get_registry` answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,17 +135,56 @@ pub struct AppRequest {
 
 impl AppRequest {
     /// Answers the page. `Err` is shown to the person, so say what went wrong in their terms.
+    ///
+    /// An answer longer than the core reads ([`MAX_LINE`]) would end the engine, and every flow
+    /// with it; it goes back as an error saying it was too large instead.
     pub fn answer(self, result: Result<serde_json::Value, String>) {
         let (value, error) = match result {
             Ok(value) => (Some(value), None),
             Err(error) => (None, Some(error)),
         };
-        self.out.send(FromExt::AppAnswer {
+        let mut message = FromExt::AppAnswer {
             id: self.id,
             value,
             error,
-        });
+        };
+        // The answer is serialized twice, once here to count its bytes and again when it's sent.
+        // Counting keeps no copy of the text, and the extra pass is small next to building it.
+        let size = encoded_len(&message);
+        if size > MAX_LINE {
+            const MIB: f64 = 1024.0 * 1024.0;
+            message = FromExt::AppAnswer {
+                id: self.id,
+                value: None,
+                error: Some(format!(
+                    "the answer to `{}` is too large to send ({:.1} MiB; an answer can be at most \
+                     {:.0} MiB), so it wasn't sent. Try asking for less at a time.",
+                    self.method,
+                    size as f64 / MIB,
+                    MAX_LINE as f64 / MIB,
+                )),
+            };
+        }
+        self.out.send(message);
     }
+}
+
+/// How many bytes `value` takes as JSON, without holding them.
+fn encoded_len(value: &impl Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Counting can't fail; a value that can't be written fails again, the same way, when sent.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 /// What the core pushes to the engine.
@@ -255,6 +294,24 @@ impl EngineClient {
         .await
     }
 
+    /// Asks another extension something it answers this engine: only one whose manifest names
+    /// this extension in `answers` is asked (`docs/specs/protocols.md` §5.5). Send it only to
+    /// one the home has: a core older than 1.9.0 doesn't know the message.
+    pub async fn ask_extension(
+        &self,
+        extension: irori_types::ExtensionId,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, EngineError> {
+        self.ask(|id| FromExt::AskExtension {
+            id,
+            extension,
+            method: method.to_owned(),
+            params,
+        })
+        .await
+    }
+
     /// Where a person stands in the home now. Only an extension that limits what people can do
     /// is answered (`docs/specs/access.md` §4.1).
     pub async fn get_reach(&self, user: UserId) -> Result<PersonReach, EngineError> {
@@ -336,7 +393,7 @@ where
 {
     let mut reader = BufReader::new(reader);
     let hello = read_json::<ToExt>(&mut reader).await.map_err(EngineError)?;
-    let ToExt::Hello { settings } = hello else {
+    let ToExt::Hello { settings, pings } = hello else {
         return Err(EngineError(
             "first message from the host must be hello".into(),
         ));
@@ -352,6 +409,10 @@ where
         }
     });
 
+    if pings {
+        // Tells the core this engine answers pings, so it may start sending them.
+        let _ = out_tx.send(FromExt::Pong {});
+    }
     let out = Outbox(out_tx);
     let client = EngineClient {
         out: out.clone(),
@@ -425,11 +486,15 @@ async fn read_incoming<R>(
                 }
                 Incoming::RegistryChanged
             }
+            // The core asks only protocols on another extension's behalf (`from`): that is the
+            // protocol side's to answer, not something the owner's page asked.
+            ToExt::AppRequest { from: Some(_), .. } => continue,
             ToExt::AppRequest {
                 id,
                 method,
                 params,
                 caller,
+                ..
             } => Incoming::App(AppRequest {
                 method,
                 params,
@@ -437,6 +502,12 @@ async fn read_incoming<R>(
                 id,
                 out: out.clone(),
             }),
+            ToExt::Ping {} => {
+                // From this reader, a task on the engine's runtime: the answer says the
+                // runtime still runs tasks.
+                out.send(FromExt::Pong {});
+                continue;
+            }
             ToExt::Stop => {
                 let _ = in_tx.send(Incoming::Stop);
                 return;
@@ -453,6 +524,7 @@ async fn read_incoming<R>(
             | ToExt::ServiceCall { .. }
             | ToExt::ActionCall { .. }
             | ToExt::UnpairDevice { .. }
+            | ToExt::Removing { .. }
             | ToExt::CameraPicture { .. }
             | ToExt::PastHistory { .. } => continue,
         };
@@ -467,8 +539,32 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
-    /// The client's requests go out as the spec's messages, and answers find their way back to
-    /// the request that asked.
+    /// Offered pings, an engine says it answers them, then answers each (issue #98). Not
+    /// offered, it says nothing: `a_request_is_answered_by_its_own_id` reads its first line.
+    #[tokio::test]
+    async fn an_engine_offered_pings_answers_them() {
+        let (core_side, engine_side) = tokio::io::duplex(64 * 1024);
+        let (engine_read, engine_write) = tokio::io::split(engine_side);
+        let (core_read, mut core_write) = tokio::io::split(core_side);
+
+        core_write
+            .write_all(b"{\"type\":\"hello\",\"settings\":{},\"pings\":true}\n")
+            .await
+            .expect("write hello");
+        let (_settings, _client, _incoming) =
+            connect(engine_read, engine_write).await.expect("connects");
+        let mut lines = tokio::io::BufReader::new(core_read).lines();
+        let line = lines.next_line().await.expect("read").expect("a line");
+        assert_eq!(line, r#"{"type":"pong"}"#, "it says it answers pings");
+
+        core_write
+            .write_all(b"{\"type\":\"ping\"}\n")
+            .await
+            .expect("write");
+        let line = lines.next_line().await.expect("read").expect("a line");
+        assert_eq!(line, r#"{"type":"pong"}"#, "it answers one");
+    }
+
     /// A nudge after falling behind says how much was missed, before the nudge itself; an
     /// ordinary one doesn't (issue #97).
     #[tokio::test]
@@ -503,6 +599,8 @@ mod tests {
         ));
     }
 
+    /// The client's requests go out as the spec's messages, and answers find their way back to
+    /// the request that asked.
     #[tokio::test]
     async fn a_request_is_answered_by_its_own_id() {
         let (core_side, engine_side) = tokio::io::duplex(64 * 1024);
@@ -541,6 +639,49 @@ mod tests {
         request.answer(Ok(serde_json::json!({"flows": []})));
         let line = lines.next_line().await.expect("read").expect("a line");
         assert_eq!(line, r#"{"type":"app_answer","id":7,"value":{"flows":[]}}"#);
+    }
+
+    /// An answer too long for the pipe goes back as an error to the same request, saying so,
+    /// rather than as a line the core refuses by ending the engine; one at the bound goes as is.
+    #[test]
+    fn an_answer_longer_than_the_pipe_takes_goes_back_as_an_error() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let request = |id| AppRequest {
+            method: "backtest".into(),
+            params: serde_json::Value::Null,
+            caller: Caller::owner(),
+            id,
+            out: Outbox(tx.clone()),
+        };
+        // A string answer whose message, newline not counted, is `len` bytes.
+        let answer_of = |id, len: usize| {
+            let empty = FromExt::AppAnswer {
+                id,
+                value: Some(serde_json::json!("")),
+                error: None,
+            };
+            let shell = serde_json::to_string(&empty).expect("ser").len();
+            serde_json::json!("x".repeat(len - shell))
+        };
+
+        request(1).answer(Ok(answer_of(1, MAX_LINE)));
+        let Some(FromExt::AppAnswer { id, value, error }) = rx.try_recv().ok() else {
+            panic!("an answer should go out");
+        };
+        assert_eq!((id, error), (1, None));
+        assert!(value.is_some());
+
+        request(2).answer(Ok(answer_of(2, MAX_LINE + 1)));
+        let Some(FromExt::AppAnswer { id, value, error }) = rx.try_recv().ok() else {
+            panic!("an answer should go out");
+        };
+        assert_eq!(id, 2);
+        assert!(value.is_none(), "the answer itself shouldn't be sent");
+        let error = error.expect("an error instead");
+        assert!(
+            error.contains("`backtest`") && error.contains("too large"),
+            "{error}"
+        );
     }
 
     /// Once the core says stop nothing more is read, so a request still waiting fails at once,

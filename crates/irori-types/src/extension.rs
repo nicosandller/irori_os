@@ -327,11 +327,23 @@ pub struct ProtocolContribution {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unpairs: bool,
     /// Whether it can read the history the system it bridges kept before Irori did
-    /// (`docs/specs/protocols.md` §5.5). With this set, a page or an engine asking for an
+    /// (`docs/specs/protocols.md` §5.7). With this set, a page or an engine asking for an
     /// entity's history from before Irori began recording it is sent `past_history`. Nothing
     /// asks a protocol that leaves it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history: bool,
+    /// The extensions that may ask it questions (`docs/specs/protocols.md` §5.5): Automations
+    /// asking a bridge for the other system's own automations, say. The one asked decides who
+    /// may ask; nobody may unless named here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
+    pub answers: Vec<ExtensionId>,
+    /// Whether it changed something outside Irori that it has to undo before it's removed
+    /// (`docs/specs/protocols.md` §5.6): a Home Assistant automation it switched off, say. With
+    /// this set, removing the extension first asks it to tidy up (`removing`), and an error it
+    /// answers keeps it installed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tidies_up: bool,
 }
 
 impl ProtocolContribution {
@@ -342,6 +354,7 @@ impl ProtocolContribution {
             ));
         }
         no_duplicates("entity_kinds", &self.entity_kinds)?;
+        no_duplicates("contributes.protocol.answers", &self.answers)?;
         let action_ids: Vec<&str> = self.actions.iter().map(|a| a.id.as_str()).collect();
         no_duplicates("contributes.protocol.actions ids", &action_ids)?;
         for action in &self.actions {

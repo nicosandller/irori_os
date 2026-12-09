@@ -1,5 +1,5 @@
 //! Home Assistant's history of an entity from before Irori recorded it
-//! (`docs/specs/protocols.md` §5.5). Read-only: `history/history_during_period` for changes and
+//! (`docs/specs/protocols.md` §5.7). Read-only: `history/history_during_period` for changes and
 //! `recorder/statistics_during_period` for hourly summaries, one entity at a time, one question
 //! at a time. Irori keeps none of it; it asks again when it wants it.
 

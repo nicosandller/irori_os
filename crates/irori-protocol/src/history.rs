@@ -1,4 +1,4 @@
-//! The history a bridged system kept before Irori did (`docs/specs/protocols.md` §5.5).
+//! The history a bridged system kept before Irori did (`docs/specs/protocols.md` §5.7).
 //!
 //! Only a protocol whose manifest says `history = true` is asked. The core asks for one entity
 //! at a time, for the stretch before Irori's own record of it begins, and keeps nothing of the

@@ -326,6 +326,10 @@ fn page(
             .unwrap_or_default()
     });
     let also_through = shape.also_through.clone();
+    let side = {
+        let protocol = device.protocol.to_string();
+        Memo::new(move |_| live.home.with(|home| crate::side::of(home, &protocol)))
+    };
     let twin = shape.twin.clone();
     let what = device.name.to_string();
     let name = device.name.to_string();
@@ -450,6 +454,11 @@ fn page(
                 <dd>{device.id.to_string()}</dd>
                 <dt>"Through"</dt>
                 <dd>{device.protocol.to_string()}</dd>
+                // Who runs it, said only in a home that has Home Assistant.
+                {move || side.get().map(|side| view! {
+                    <dt>"Run by"</dt>
+                    <dd>{side.words()}</dd>
+                })}
                 // The same hardware, found by another extension too: one line, until handing it
                 // over from one to the other is something this page offers.
                 {(!also_through.is_empty()).then(|| view! {
@@ -955,10 +964,20 @@ fn day_body(
     numeric: bool,
 ) -> AnyView {
     let kept = history.clone();
+    let holes = history.holes.clone();
     let borrowed = history.borrowed.clone();
     let history = history.day;
     view! {
         {move || borrowed.get().map(|borrowed| borrowed_note(&borrowed))}
+        // Only once the day has come, and only when it has holes: a home that kept up sees
+        // the drawer as it always was (issue #97).
+        {
+            let holes = holes.clone();
+            let day = history.clone();
+            move || day.with(|day| matches!(day, Some(Ok(_))))
+                .then(|| holes.with(crate::behind::hole_note))
+                .flatten()
+        }
         {move || match history.get().map(|day| day.map(|states| kept.with_later(states))) {
             // A number's chart will need the room: keep it, so the drawer doesn't jump
             // when the day arrives.
@@ -983,7 +1002,21 @@ fn day_body(
                 </p>
             }
             .into_any(),
-            Some(Ok(states)) => drawn_day(&entity, states, live),
+            Some(Ok(states)) => {
+                let holes = holes.with_untracked(|holes| {
+                    holes
+                        .gaps
+                        .iter()
+                        .map(|gap| {
+                            (
+                                gap.from.as_jiff().as_millisecond() as f64,
+                                gap.to.as_jiff().as_millisecond() as f64,
+                            )
+                        })
+                        .collect()
+                });
+                drawn_day(&entity, states, live, holes)
+            }
         }}
     }
     .into_any()
@@ -1107,6 +1140,8 @@ pub(crate) fn drawn_day(
     entity: &Entity,
     states: Vec<EntityState>,
     live: Signal<Option<EntityState>>,
+    // Where Irori fell behind and changes may be missing, as milliseconds from and to.
+    holes: Vec<(f64, f64)>,
 ) -> AnyView {
     if matches!(
         entity.capabilities,
@@ -1115,7 +1150,7 @@ pub(crate) fn drawn_day(
         return presses(&states);
     }
     match (readings(&states), spans(entity, &states)) {
-        (Some(numbers), _) => charted(entity, numbers, states, live),
+        (Some(numbers), _) => charted(entity, numbers, states, live, holes),
         (None, Some(spans)) => timelined(entity, spans, states, live),
         (None, None) => table(entity, states),
     }
@@ -1162,6 +1197,7 @@ fn charted(
     numbers: Vec<chart::Reading>,
     states: Vec<EntityState>,
     live: Signal<Option<EntityState>>,
+    holes: Vec<(f64, f64)>,
 ) -> AnyView {
     let as_table = RwSignal::new(false);
     let unit = devices::unit_of(&entity.capabilities);
@@ -1173,6 +1209,7 @@ fn charted(
             unit=unit
             name=name
             span="last 24 hours"
+            holes=holes
         />
     }
     .into_any();

@@ -34,6 +34,9 @@ pub(crate) struct EngineLink {
     registry: bool,
 }
 
+/// Where the ids of a page's requests start, clear of the questions the host numbers from 0.
+const PAGE_IDS: u64 = 1 << 62;
+
 impl EngineLink {
     pub(crate) fn new(manifest: &ExtensionManifest) -> Self {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
@@ -47,7 +50,13 @@ impl EngineLink {
             app_tx,
             app_rx,
             pending_app: HashMap::new(),
-            next_app: 0,
+            // An extension that is also a protocol answers other extensions' questions with
+            // `app_answer` too, numbered from 0 by the host: its page's are numbered apart.
+            next_app: if manifest.contributes.protocol.is_empty() {
+                0
+            } else {
+                PAGE_IDS
+            },
             events: None,
             states: false,
             registry: false,
@@ -61,7 +70,7 @@ impl EngineLink {
 
     /// The next message for the process: an answer, a subscribed event, or a page's question.
     /// Cancel-safe, so the host can `select!` on it.
-    pub(crate) async fn next_outgoing(&mut self, _core: &Core) -> Option<ToExt> {
+    pub(crate) async fn next_outgoing(&mut self, core: &Core) -> Option<ToExt> {
         loop {
             tokio::select! {
                 biased;
@@ -78,6 +87,7 @@ impl EngineLink {
                         method: call.method,
                         params: call.params,
                         caller: call.caller,
+                        from: None,
                     });
                 }
                 event = next_event(&mut self.events) => match event {
@@ -91,6 +101,9 @@ impl EngineLink {
                         // What it knows is out of date: the nudge makes it ask again for the
                         // registry and the states (`docs/specs/automations.md` §B2).
                         if self.states || self.registry {
+                            // Kept for the home page too: a flow may not have run (issue #97).
+                            let now = core.now();
+                            core.fell_behind(crate::behind::Lost::Automations, missed, now, now);
                             return Some(ToExt::RegistryChanged { missed: Some(missed) });
                         }
                     }
@@ -317,6 +330,32 @@ impl EngineLink {
                     });
                 });
             }
+            FromExt::AskExtension {
+                id,
+                extension: asked,
+                method,
+                params,
+            } => {
+                // Who may ask is the asked extension's to say (its manifest's `answers`), so no
+                // scope is needed; the core vouches for who is asking.
+                let core = core.clone();
+                let asker = extension.clone();
+                let out = self.out_tx.clone();
+                tokio::spawn(async move {
+                    let (value, error) =
+                        match core.ask_extension(&asker, &asked, method, params).await {
+                            Ok(value) => (Some(value), None),
+                            Err(error) => (None, Some(error)),
+                        };
+                    let _ = out.send(ToExt::Answer { id, value, error });
+                });
+            }
+            // A protocol's answers to another extension's questions go to the protocol path.
+            FromExt::AppAnswer { id, .. }
+                if self.is_protocol && !self.pending_app.contains_key(&id) =>
+            {
+                return Some(from);
+            }
             FromExt::AppAnswer { id, value, error } => {
                 if let Some(reply) = self.pending_app.remove(&id) {
                     let _ = reply.send(match error {
@@ -465,5 +504,10 @@ mod tests {
             link.next_outgoing(&core).await,
             Some(ToExt::RegistryChanged { missed: Some(3) })
         ));
+        // And the home page is told, so a person knows a flow may not have run.
+        let told = core.fell_behind_since(irori_types::Timestamp::from_second(0).expect("epoch"));
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].lost, crate::behind::Lost::Automations);
+        assert_eq!(told[0].spell.count, 3);
     }
 }

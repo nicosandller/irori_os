@@ -36,6 +36,8 @@ pub fn what(entry: &AuditEntry) -> String {
         "sign_out" => "signed out".to_owned(),
         "owner_set_up" if ok => "set the home up".to_owned(),
         "owner_set_up" => "tried to set the home up again".to_owned(),
+        "setup_code_given" if ok => "gave the setup code".to_owned(),
+        "setup_code_given" => "gave a wrong setup code".to_owned(),
         "person_added" => format!("added {detail}"),
         // What was changed is the point of the row: the role, the rooms, the name.
         "person_changed" if detail.is_empty() => named("changed"),

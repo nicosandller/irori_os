@@ -1,5 +1,5 @@
 //! History from before Irori recorded an entity, read from the system its protocol bridges
-//! (`docs/specs/protocols.md` §5.5).
+//! (`docs/specs/protocols.md` §5.7).
 //!
 //! Nothing here is written to Irori's history. A stretch is asked for when a page or an engine
 //! wants it, for one entity, and only ever before Irori's own record of that entity begins, so
