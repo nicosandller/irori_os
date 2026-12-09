@@ -412,6 +412,43 @@
       ]
     },
     {
+      "description": "The answer to `past_history` (`docs/specs/protocols.md` §5.7): the changes, or the hours\nwhen hours were asked for, oldest first; or why there's none. Empty lists when the\nsystem kept nothing for that stretch.",
+      "type": "object",
+      "properties": {
+        "changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PastChange"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hours": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PastHour"
+          }
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "past_history_result"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    {
       "description": "A live stream's init segment (`docs/specs/protocols.md` §5.3), base64.",
       "type": "object",
       "properties": {
@@ -727,7 +764,50 @@
       ]
     },
     {
-      "description": "The answer to an `app_request` from the extension's page.",
+      "description": "Ask another extension something it answers this one (its manifest names this one in\n`answers`): a protocol bridging another system, say. Answered with `ToExt::Answer`\n(`docs/specs/protocols.md` §5.5). Needs no scope: the one asked decides.",
+      "type": "object",
+      "properties": {
+        "extension": {
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": {
+          "default": null
+        },
+        "type": {
+          "type": "string",
+          "const": "ask_extension"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "extension",
+        "method"
+      ]
+    },
+    {
+      "description": "The answer to a `ping`, and, sent once after a `hello` that offers pings, word that this\nextension answers them. The core pings only an extension that has said so.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "pong"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "The answer to an `app_request`: from the extension's page, or from another extension.",
       "type": "object",
       "properties": {
         "error": {
@@ -2604,6 +2684,13 @@
         }
       ]
     },
+    "ExtensionId": {
+      "description": "Format of a slug (extension id): lowercase letters a-z and digits, in words separated by single `_`. 1-64 characters.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$"
+    },
     "FanDirection": {
       "type": "string",
       "enum": [
@@ -3058,6 +3145,68 @@
         "opening",
         "closed",
         "closing"
+      ]
+    },
+    "PastChange": {
+      "description": "One change the bridged system recorded: when, and what the entity was then.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "description": "When it changed.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "availability": {
+          "description": "`unavailable` when the system had lost the device then.",
+          "$ref": "#/$defs/Availability"
+        },
+        "state": {
+          "description": "The value, as the entity's kind has it; `null` when the system didn't know it. While\n`unavailable`, the last value the system had.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/State"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at"
+      ]
+    },
+    "PastHour": {
+      "description": "One hour of a sensor that measures or counts, as the bridged system summarized it: the\naverage for a measurement, how much a counter changed for one that counts.",
+      "type": "object",
+      "properties": {
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "min": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "start": {
+          "description": "The start of the hour.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "value": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "value"
       ]
     },
     "Playback": {

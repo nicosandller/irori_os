@@ -25,13 +25,17 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 pub use irori_types as types;
 
 pub mod engine;
+pub mod history;
 pub mod home;
 pub mod live;
 mod process;
 pub mod talk;
 pub use bytes::Bytes;
+pub use history::{IncomingHistory, Past, PastAsk, PastChange, PastHour};
 pub use live::{IncomingLive, LiveChunk, LiveClosed, LiveFeed, Sent};
-pub use process::{ExtProcess, FromExt, ProcessGroup, ToExt, WireCommand, schemas, serve, spawn};
+pub use process::{
+    ExtProcess, FromExt, MAX_LINE, ProcessGroup, ToExt, WireCommand, schemas, serve, spawn,
+};
 pub use talk::{IncomingTalk, TalkLine, TalkWord};
 
 /// A built-in protocol.
@@ -303,6 +307,8 @@ impl Picture {
 enum ActionReply {
     Done(oneshot::Sender<Result<(), String>>),
     Picture(oneshot::Sender<Result<Picture, String>>),
+    History(oneshot::Sender<Result<Past, String>>),
+    Answer(oneshot::Sender<Result<serde_json::Value, String>>),
 }
 
 /// What a person filled in for an action with ways: which way, and its fields by id. Empty for a
@@ -340,7 +346,26 @@ pub struct IncomingAction {
     /// Set when it's a page asking to talk through a camera, which travels the same way too.
     /// [`ProtocolContext::next`] hands those out as [`Incoming::Talk`].
     talk: Option<IncomingTalk>,
+    /// Set when it's the core asking for history from before Irori recorded an entity, which
+    /// travels the same way too. [`ProtocolContext::next`] hands those out as
+    /// [`Incoming::History`].
+    history: Option<Box<PastAsk>>,
+    /// Set when it's another extension asking this one something its manifest says it answers
+    /// (`answers`), which travels the same way too. [`ProtocolContext::next`] hands those out
+    /// as [`Incoming::Ask`].
+    ask: Option<Question>,
+    /// Set when the core is about to remove this extension and its manifest says it tidies up
+    /// first (`tidies_up`). [`ProtocolContext::next`] hands those out as [`Incoming::Removing`].
+    removing: bool,
     reply: ActionReply,
+}
+
+/// What another extension asked: a method and its parameters, and who asked.
+#[derive(Debug, Clone)]
+struct Question {
+    from: String,
+    method: String,
+    params: serde_json::Value,
 }
 
 impl IncomingAction {
@@ -357,7 +382,40 @@ impl IncomingAction {
             ActionReply::Picture(reply) => {
                 let _ = reply.send(result.and_then(|()| Err("it sent no picture".to_owned())));
             }
+            ActionReply::History(reply) => {
+                let _ = reply.send(result.and_then(|()| Err("it sent no history".to_owned())));
+            }
+            ActionReply::Answer(reply) => {
+                let _ = reply.send(result.map(|()| serde_json::Value::Null));
+            }
         }
+    }
+
+    /// Answers a question from another extension; for the host, which reads the answer off the
+    /// pipe.
+    pub fn reply_answer(self, result: Result<serde_json::Value, String>) {
+        match self.reply {
+            ActionReply::Answer(reply) => {
+                let _ = reply.send(result);
+            }
+            ActionReply::Done(reply) => {
+                let _ = reply.send(result.map(|_| ()));
+            }
+            ActionReply::Picture(reply) => {
+                let _ = reply.send(result.and_then(|_| Err("it sent no picture".to_owned())));
+            }
+            ActionReply::History(reply) => {
+                let _ = reply.send(result.and_then(|_| Err("it sent an answer".to_owned())));
+            }
+        }
+    }
+
+    /// The question, if that's what this is: who asked, the method and its parameters. For the
+    /// host, which sends it as an `app_request`.
+    pub fn asking(&self) -> Option<(&str, &str, &serde_json::Value)> {
+        self.ask
+            .as_ref()
+            .map(|q| (q.from.as_str(), q.method.as_str(), &q.params))
     }
 
     /// Answers a picture request; for the host, which reads the answer off the pipe.
@@ -369,7 +427,41 @@ impl IncomingAction {
             ActionReply::Done(reply) => {
                 let _ = reply.send(result.map(|_| ()));
             }
+            ActionReply::History(reply) => {
+                let _ = reply.send(result.and_then(|_| Err("it sent a picture".to_owned())));
+            }
+            ActionReply::Answer(reply) => {
+                let _ = reply.send(result.and_then(|_| Err("it sent a picture".to_owned())));
+            }
         }
+    }
+
+    /// Answers a history request; for the host, which reads the answer off the pipe.
+    pub fn reply_history(self, result: Result<Past, String>) {
+        match self.reply {
+            ActionReply::History(reply) => {
+                let _ = reply.send(result);
+            }
+            ActionReply::Done(reply) => {
+                let _ = reply.send(result.map(|_| ()));
+            }
+            ActionReply::Picture(reply) => {
+                let _ = reply.send(result.and_then(|_| Err("it sent history".to_owned())));
+            }
+            ActionReply::Answer(reply) => {
+                let _ = reply.send(result.and_then(|_| Err("it sent history".to_owned())));
+            }
+        }
+    }
+
+    /// The history wanted, if that's what this is. For the host.
+    pub fn remembering(&self) -> Option<&PastAsk> {
+        self.history.as_deref()
+    }
+
+    /// Whether it's the core saying the extension is about to be removed. For the host.
+    pub fn removing(&self) -> bool {
+        self.removing
     }
 
     /// The device to unpair and whether to force it, if that's what this is. For the host,
@@ -412,7 +504,36 @@ impl IncomingAction {
         if let Some(talk) = self.talk {
             return Incoming::Talk(talk);
         }
-        match (self.unpair, self.picture, self.reply) {
+        let reply = match (self.removing, self.reply) {
+            (true, ActionReply::Done(reply)) => {
+                return Incoming::Removing(IncomingRemoving { reply });
+            }
+            (_, reply) => reply,
+        };
+        let reply = match (self.history, reply) {
+            (Some(ask), ActionReply::History(reply)) => {
+                return Incoming::History(IncomingHistory {
+                    unique_id: ask.unique_id,
+                    since: ask.since,
+                    until: ask.until,
+                    hourly: ask.hourly,
+                    reply,
+                });
+            }
+            (_, reply) => reply,
+        };
+        let reply = match (self.ask, reply) {
+            (Some(question), ActionReply::Answer(reply)) => {
+                return Incoming::Ask(IncomingAsk {
+                    from: question.from,
+                    method: question.method,
+                    params: question.params,
+                    reply,
+                });
+            }
+            (_, reply) => reply,
+        };
+        match (self.unpair, self.picture, reply) {
             (Some((unique_id, force)), _, ActionReply::Done(reply)) => {
                 Incoming::Unpair(IncomingUnpair {
                     unique_id,
@@ -432,9 +553,45 @@ impl IncomingAction {
                 picture,
                 live: None,
                 talk: None,
+                history: None,
+                ask: None,
+                removing: false,
                 reply,
             }),
         }
+    }
+}
+
+/// The core is about to remove this extension (`docs/specs/protocols.md` §5.6): only sent to one
+/// whose manifest says `tidies_up`. Undo what it did outside Irori that only it can undo, then
+/// reply: an error keeps the extension installed, with the error as the reason. Reply exactly
+/// once; dropping it without replying refuses the removal too.
+#[derive(Debug)]
+pub struct IncomingRemoving {
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
+impl IncomingRemoving {
+    pub fn reply(self, result: Result<(), String>) {
+        let _ = self.reply.send(result);
+    }
+}
+
+/// Another extension asking this one something (`docs/specs/protocols.md` §5.5): only sent to a
+/// protocol whose manifest names the asker in `answers`. Reply exactly once; dropping it
+/// without replying reports a failure.
+#[derive(Debug)]
+pub struct IncomingAsk {
+    /// The extension that asked, as the core vouches for it.
+    pub from: String,
+    pub method: String,
+    pub params: serde_json::Value,
+    reply: oneshot::Sender<Result<serde_json::Value, String>>,
+}
+
+impl IncomingAsk {
+    pub fn reply(self, result: Result<serde_json::Value, String>) {
+        let _ = self.reply.send(result);
     }
 }
 
@@ -485,6 +642,9 @@ pub enum Incoming {
     Picture(IncomingPicture),
     Live(IncomingLive),
     Talk(IncomingTalk),
+    History(IncomingHistory),
+    Ask(IncomingAsk),
+    Removing(IncomingRemoving),
 }
 
 /// The protocol's handle to the core. Offers exactly the operations of the contract.
@@ -691,6 +851,14 @@ impl ProtocolContext {
                         Incoming::Talk(talk) => {
                             talk.line.end(Some("this protocol can't talk through a camera".into()));
                         }
+                        Incoming::History(history) => {
+                            history.reply(Err("this protocol keeps no history".into()));
+                        }
+                        Incoming::Ask(ask) => {
+                            ask.reply(Err("this protocol answers no questions".into()));
+                        }
+                        // Nothing outside Irori to undo.
+                        Incoming::Removing(removing) => removing.reply(Ok(())),
                         Incoming::Call(_) => {}
                     }
                 }
@@ -1116,6 +1284,9 @@ pub mod host {
             picture: None,
             live: None,
             talk: None,
+            history: None,
+            ask: None,
+            removing: false,
             reply: ActionReply::Done(reply),
         };
         (incoming, result)
@@ -1138,6 +1309,14 @@ pub mod host {
     ) -> (IncomingAction, oneshot::Receiver<Result<(), String>>) {
         let (mut incoming, result) = incoming_action(action_id);
         incoming.stop = true;
+        (incoming, result)
+    }
+
+    /// Builds the core's word that the extension is about to be removed, as it travels: on the
+    /// actions channel. [`ProtocolContext::next`] hands it out as [`Incoming::Removing`].
+    pub fn incoming_removing() -> (IncomingAction, oneshot::Receiver<Result<(), String>>) {
+        let (mut incoming, result) = incoming_action(String::new());
+        incoming.removing = true;
         (incoming, result)
     }
 
@@ -1167,7 +1346,36 @@ pub mod host {
             picture: Some(unique_id),
             live: None,
             talk: None,
+            history: None,
+            ask: None,
+            removing: false,
             reply: ActionReply::Picture(reply),
+        };
+        (incoming, result)
+    }
+
+    /// Builds a history request for the protocol, as it travels: on the actions channel.
+    /// [`ProtocolContext::next`] hands it out as [`Incoming::History`].
+    pub fn incoming_history(
+        ask: crate::PastAsk,
+    ) -> (
+        IncomingAction,
+        oneshot::Receiver<Result<crate::Past, String>>,
+    ) {
+        let (reply, result) = oneshot::channel();
+        let incoming = IncomingAction {
+            action_id: String::new(),
+            stop: false,
+            way: None,
+            fields: BTreeMap::new(),
+            unpair: None,
+            picture: None,
+            live: None,
+            talk: None,
+            history: Some(Box::new(ask)),
+            ask: None,
+            removing: false,
+            reply: ActionReply::History(reply),
         };
         (incoming, result)
     }
@@ -1197,6 +1405,9 @@ pub mod host {
                 feed,
             }),
             talk: None,
+            history: None,
+            ask: None,
+            removing: false,
             reply: ActionReply::Done(reply),
         };
         (incoming, chunks)
@@ -1229,9 +1440,45 @@ pub mod host {
                 audio,
                 line,
             }),
+            history: None,
+            ask: None,
+            removing: false,
             reply: ActionReply::Done(reply),
         };
         (incoming, audio_tx, words)
+    }
+
+    /// Builds another extension's question for the protocol, as it travels: on the actions
+    /// channel. [`ProtocolContext::next`] hands it out as [`Incoming::Ask`]. `from` is the
+    /// extension that asked, as the core knows it.
+    pub fn incoming_ask(
+        from: String,
+        method: String,
+        params: serde_json::Value,
+    ) -> (
+        IncomingAction,
+        oneshot::Receiver<Result<serde_json::Value, String>>,
+    ) {
+        let (reply, result) = oneshot::channel();
+        let incoming = IncomingAction {
+            action_id: String::new(),
+            stop: false,
+            way: None,
+            fields: BTreeMap::new(),
+            unpair: None,
+            picture: None,
+            live: None,
+            talk: None,
+            history: None,
+            ask: Some(crate::Question {
+                from,
+                method,
+                params,
+            }),
+            removing: false,
+            reply: ActionReply::Answer(reply),
+        };
+        (incoming, result)
     }
 }
 

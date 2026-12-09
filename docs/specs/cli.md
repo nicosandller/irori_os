@@ -37,6 +37,7 @@ irori devices --data /var/lib/irori list
 | | |
 |---|---|
 | `--token`, `IRORI_TOKEN` | A program token. Reads and service calls its scopes allow. Setup changes are refused, and the CLI adds: sign in with `irori login`. |
+| `--setup-code`, `IRORI_SETUP_CODE` | The setup code of a home with no owner yet (`api.md` §1.1), sent with every request. Without `--url` it is read from `setup.code` next to `cli.url`, so it is only needed for a server elsewhere. A file's code is never sent to a `--url`. |
 | `irori login` | The page's session. The password is asked (or read with `--password-stdin`) and is not saved. The cookie goes in `$XDG_CONFIG_HOME/irori/session`, or `~/.config/irori/session`, mode `0600`. It is used only when its origin matches this server. |
 
 A session is the owner (or whoever signed in) for the API's rules. The CLI sends
@@ -56,7 +57,7 @@ without a login. `restart` still sends `x-irori-ui`, which that route always req
 
 ## Flags on every remote command
 
-`--url`, `--token`, `--insecure`, `--ca`, `--json`, `--yes` can sit on the command or on
+`--url`, `--token`, `--setup-code`, `--insecure`, `--ca`, `--json`, `--yes` can sit on the command or on
 a subcommand, after the command's name: `irori status --url …`, not `irori --url … status`. `--data` sits on the command, before the subcommand.
 
 `--insecure` skips certificate checks, for the certificate Irori made itself.
