@@ -259,6 +259,12 @@ impl irori_core::HistorySource for History {
         off_the_runtime(move || recorder.since(&entity_id, since))
     }
 
+    fn began(&self, entity_id: &EntityId, hourly: bool) -> Option<Timestamp> {
+        let recorder = self.recorder.clone();
+        let entity_id = entity_id.clone();
+        off_the_runtime(move || recorder.began(&entity_id, hourly))
+    }
+
     fn forget(&self, entity_id: &EntityId) {
         self.recorder.forget(entity_id);
     }
@@ -427,6 +433,16 @@ mod tests {
 
     fn now() -> Timestamp {
         Timestamp::from_jiff(jiff::Timestamp::now())
+    }
+
+    /// The core tells Irori's own history was cut by its length: the recorder's cut and the
+    /// most a joined answer holds must be the same number.
+    #[test]
+    fn the_recorder_cuts_where_borrowed_history_does() {
+        assert_eq!(
+            irori_recorder::MAX_RETURNED,
+            irori_protocol::history::MAX_PAST_CHANGES
+        );
     }
 
     fn later(base: Timestamp, millis: i64) -> Timestamp {
