@@ -868,7 +868,7 @@ impl Core {
         let keys = match storage.keys(&system, home::known::PREFIX) {
             Ok(keys) => keys,
             Err(error) => {
-                tracing::warn!(%error, "couldn't read what the home kept; devices come back as their extensions describe them");
+                tracing::warn!(%error, "could not read the stored device records; devices will appear when their extensions describe them");
                 return;
             }
         };
@@ -882,7 +882,7 @@ impl Core {
             match storage.load(&system, &key) {
                 Ok(Some(value)) => kept.push((key, value)),
                 Ok(None) => {}
-                Err(error) => tracing::warn!(%key, %error, "couldn't read a kept device"),
+                Err(error) => tracing::warn!(%key, %error, "could not read a stored device record"),
             }
         }
         let waiting: BTreeSet<ProtocolId> = self
@@ -906,7 +906,7 @@ impl Core {
             devices = restored.devices,
             entities = restored.entities,
             dropped = restored.dropped.len(),
-            "put back the home as it was; each device is unavailable until its extension describes it"
+            "restored devices and entities from the previous run; each is unavailable until its extension describes it again"
         );
         let dropped: Vec<(String, Option<serde_json::Value>)> = restored
             .dropped
@@ -916,7 +916,7 @@ impl Core {
         if !dropped.is_empty()
             && let Err(error) = storage.store_many(&system, &dropped)
         {
-            tracing::warn!(%error, "couldn't drop what the home no longer keeps");
+            tracing::warn!(%error, "could not delete expired device records");
         }
         self.keep_known();
         self.publish(restored.events);
@@ -939,7 +939,7 @@ impl Core {
             core.0.keep_due.store(false, Ordering::SeqCst);
             let writing = tokio::task::spawn_blocking(move || core.flush_known());
             if let Err(error) = writing.await {
-                tracing::warn!(%error, "couldn't keep the home's devices for the next start");
+                tracing::warn!(%error, "could not save device records for the next start");
             }
         });
     }
@@ -963,7 +963,7 @@ impl Core {
                 .map_err(Rejected)
         });
         if let Err(error) = stored {
-            tracing::warn!(%error, "couldn't keep the home's devices for the next start");
+            tracing::warn!(%error, "could not save device records for the next start");
         }
     }
 

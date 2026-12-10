@@ -840,7 +840,7 @@ impl Engine {
         let note = if happening {
             format!("{entity}: {}", words(&new_value))
         } else if back {
-            format!("{watched} came back {}", words(&new_value))
+            format!("{watched} is available again: {}", words(&new_value))
         } else {
             format!(
                 "{watched} went {} → {}",

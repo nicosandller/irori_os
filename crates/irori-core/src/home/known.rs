@@ -227,7 +227,7 @@ impl Home {
                         devices.insert(id, (key, device));
                     }
                     (_, Err(error)) => {
-                        tracing::warn!(%key, %error, "dropped a kept device that doesn't read");
+                        tracing::warn!(%key, %error, "discarded a stored device record that could not be parsed");
                         restored.dropped.push(key);
                     }
                     _ => restored.dropped.push(key),
@@ -244,7 +244,7 @@ impl Home {
                         entities.push((key, id, entity));
                     }
                     (_, Err(error)) => {
-                        tracing::warn!(%key, %error, "dropped a kept entity that doesn't read");
+                        tracing::warn!(%key, %error, "discarded a stored entity record that could not be parsed");
                         restored.dropped.push(key);
                     }
                     _ => restored.dropped.push(key),
@@ -300,7 +300,7 @@ impl Home {
                         self.known.heard.insert(Record::Device(id), device.heard);
                     }
                     Err(rejected) => {
-                        tracing::warn!(%key, %rejected, "couldn't put back a kept device");
+                        tracing::warn!(%key, %rejected, "could not restore a stored device record");
                         restored.dropped.push(key);
                     }
                 }
@@ -337,7 +337,7 @@ impl Home {
             ) {
                 Ok(events) => events,
                 Err(rejected) => {
-                    tracing::warn!(%key, %rejected, "couldn't put back a kept entity");
+                    tracing::warn!(%key, %rejected, "could not restore a stored entity record");
                     restored.dropped.push(key);
                     continue;
                 }
