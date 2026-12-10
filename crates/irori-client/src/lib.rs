@@ -16,6 +16,8 @@ pub use types::*;
 
 const UI_HEADER: &str = "x-irori-ui";
 const SESSION_COOKIE: &str = "irori_session";
+/// What a home with no owner yet asks for (`irori serve` prints it, and `<data>/setup.code` holds it).
+pub const SETUP_CODE_HEADER: &str = "x-irori-setup-code";
 
 /// How a call is signed, if it is.
 #[derive(Debug, Clone)]
@@ -38,6 +40,8 @@ pub struct Client {
     ui_header: bool,
     /// Extra PEM roots from `--ca`. `watch` builds its own TLS config and cannot see reqwest's.
     ca_pem: Option<Vec<u8>>,
+    /// The code a home with no owner asks for, sent with every request when known.
+    setup_code: Option<String>,
 }
 
 impl std::fmt::Debug for Client {
@@ -83,6 +87,7 @@ pub struct Builder {
     insecure: bool,
     ca_pem: Option<Vec<u8>>,
     ui_header: bool,
+    setup_code: Option<String>,
 }
 
 impl std::fmt::Debug for Builder {
@@ -103,6 +108,7 @@ impl Builder {
             insecure: false,
             ca_pem: None,
             ui_header: false,
+            setup_code: None,
         })
     }
 
@@ -133,6 +139,13 @@ impl Builder {
         self
     }
 
+    /// Send a home's setup code (`x-irori-setup-code`) with every request: what a home with no
+    /// owner yet asks for before it answers.
+    pub fn setup_code(mut self, code: Option<String>) -> Self {
+        self.setup_code = code.filter(|code| !code.trim().is_empty());
+        self
+    }
+
     pub fn build(self) -> Result<Client, Error> {
         let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         if self.insecure {
@@ -154,6 +167,7 @@ impl Builder {
             insecure: self.insecure,
             ui_header: self.ui_header,
             ca_pem: self.ca_pem,
+            setup_code: self.setup_code,
         })
     }
 }
@@ -222,6 +236,9 @@ impl Client {
             Auth::None => {}
             Auth::Bearer(token) => headers.push(("authorization", format!("Bearer {token}"))),
             Auth::Session(cookie) => headers.push(("cookie", format!("{SESSION_COOKIE}={cookie}"))),
+        }
+        if let Some(code) = &self.setup_code {
+            headers.push((SETUP_CODE_HEADER, code.clone()));
         }
         (format!("{scheme}://{host}{path}"), headers)
     }
@@ -432,6 +449,9 @@ impl Client {
                     request = request.header(UI_HEADER, "1");
                 }
             }
+        }
+        if let Some(code) = &self.setup_code {
+            request = request.header(SETUP_CODE_HEADER, code);
         }
         if let Some(body) = body {
             request = request.json(body);

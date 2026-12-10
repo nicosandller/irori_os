@@ -183,6 +183,9 @@ pub struct Extension {
     /// Whether it's an automation engine.
     #[serde(default)]
     pub engine: bool,
+    /// How many times it has started since Irori did: it goes up when new settings restart it.
+    #[serde(default)]
+    pub starts: u64,
 }
 
 /// An extension's page, as its manifest describes it.
@@ -337,6 +340,28 @@ pub struct Health {
     pub uptime_ms: u128,
     pub features: Vec<String>,
     pub sqlite: Sqlite,
+    /// What was lost in the last day because Irori fell behind, oldest first. Absent when
+    /// nothing was, and from an older Irori.
+    #[serde(default)]
+    pub fell_behind: Vec<FellBehind>,
+}
+
+/// A spell in which Irori fell behind and lost something (issue #97).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FellBehind {
+    /// `history`, `automations` or `reports`. A word this page doesn't know is still said.
+    pub lost: String,
+    pub from: irori_types::Timestamp,
+    pub to: irori_types::Timestamp,
+    pub count: u64,
+}
+
+/// A stretch of an entity's day when Irori fell behind and changes may be missing.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Gap {
+    pub from: irori_types::Timestamp,
+    pub to: irori_types::Timestamp,
+    pub count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -690,6 +715,54 @@ pub async fn add_found_devices(
     })
 }
 
+/// A found device, named for the owner to say yes to.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FoundName {
+    pub id: DeviceId,
+    pub name: String,
+}
+
+/// The devices `extension` has found and is holding that would bring any of `entities` (by its
+/// `unique_id`s), added only once the owner says yes ([`add_found_devices`]).
+pub async fn found_bringing(
+    extension: &ExtensionId,
+    entities: &[String],
+) -> Result<Vec<FoundName>, String> {
+    #[derive(Serialize)]
+    struct Preview<'a> {
+        protocol: &'a str,
+        entities: &'a [String],
+        preview: bool,
+    }
+    #[derive(Deserialize)]
+    struct Previewed {
+        #[serde(default)]
+        would_add: Vec<FoundName>,
+    }
+    let response = post("/api/devices/add")
+        .json(&Preview {
+            protocol: extension.as_str(),
+            entities,
+            preview: true,
+        })
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(unreachable)?;
+    if response.ok() {
+        return response
+            .json::<Previewed>()
+            .await
+            .map(|previewed| previewed.would_add)
+            .map_err(|e| e.to_string());
+    }
+    let status = response.status();
+    Err(match response.json::<Refused>().await {
+        Ok(refused) => refused.error,
+        Err(_) => format!("Irori refused that ({status})"),
+    })
+}
+
 /// Why a device wasn't removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoveFailed {
@@ -726,6 +799,85 @@ pub async fn remove_device(device_id: &DeviceId, force: bool) -> Result<(), Remo
         Ok(failed) => RemoveFailed::Other(failed.error),
         Err(_) => RemoveFailed::Other(format!("Irori refused that ({status})")),
     })
+}
+
+/// One of the two devices in a handover, as Irori names it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HandoverSide {
+    pub id: DeviceId,
+    pub name: Name,
+    /// The extension that reaches it.
+    pub through: String,
+}
+
+/// An entity and the one that stands for it once the device is handed over.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HandoverPair {
+    pub from: EntityId,
+    pub to: EntityId,
+    pub name: Name,
+    /// What the one standing for it is called.
+    pub to_name: Name,
+}
+
+/// An entity with nothing to stand for it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HandoverLeft {
+    pub id: EntityId,
+    pub name: Name,
+}
+
+/// An automation or helper that names the device's entities.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HandoverUses {
+    pub id: String,
+    pub name: String,
+    pub entities: Vec<EntityId>,
+}
+
+/// What handing a device over would do (`GET /api/devices/{id}/handover`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HandoverPlan {
+    pub from: HandoverSide,
+    pub to: HandoverSide,
+    pub back: bool,
+    pub name: Name,
+    #[serde(default)]
+    pub area: Option<AreaId>,
+    pub entities: Vec<HandoverPair>,
+    pub left_behind: Vec<HandoverLeft>,
+    pub automations: Vec<HandoverUses>,
+    pub helpers: Vec<HandoverUses>,
+    /// Why it can't be done now.
+    #[serde(default)]
+    pub blocked: Option<String>,
+}
+
+/// What handing `device_id` over would do. `None` when there's nothing to hand it over to.
+pub async fn fetch_handover(device_id: &DeviceId) -> Result<Option<HandoverPlan>, String> {
+    let response = Request::get(&format!("/api/devices/{device_id}/handover"))
+        .send()
+        .await
+        .map_err(unreachable)?;
+    if response.status() == 404 {
+        return Ok(None);
+    }
+    read(response).await.map(Some)
+}
+
+/// Hands `device_id` over to `to`, as the plan the person saw said.
+pub async fn hand_over(device_id: &DeviceId, to: &DeviceId) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct HandOver<'a> {
+        to: &'a DeviceId,
+    }
+    let response = post(&format!("/api/devices/{device_id}/handover"))
+        .json(&HandOver { to })
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(unreachable)?;
+    checked(response).await
 }
 
 #[derive(Debug, Serialize)]
@@ -1142,6 +1294,9 @@ pub struct PackageRefused {
     /// Set when it was refused only because the server is already doing something to that
     /// extension (`installing`, `updating`, `uninstalling`), whoever asked for it.
     pub underway: Option<String>,
+    /// An Uninstall refused because the extension couldn't undo what it changed outside Irori:
+    /// it can be uninstalled anyway, leaving that as it is.
+    pub undo_failed: bool,
 }
 
 impl From<String> for PackageRefused {
@@ -1149,6 +1304,7 @@ impl From<String> for PackageRefused {
         Self {
             error,
             underway: None,
+            undo_failed: false,
         }
     }
 }
@@ -1159,6 +1315,8 @@ async fn package_checked(response: gloo_net::http::Response) -> Result<(), Packa
         error: String,
         #[serde(default)]
         underway: Option<String>,
+        #[serde(default)]
+        code: Option<String>,
     }
     if response.ok() {
         return Ok(());
@@ -1166,6 +1324,7 @@ async fn package_checked(response: gloo_net::http::Response) -> Result<(), Packa
     let status = response.status();
     Err(match response.json::<Refused>().await {
         Ok(refused) => PackageRefused {
+            undo_failed: refused.code.as_deref() == Some("undo_failed"),
             error: refused.error,
             underway: refused.underway,
         },
@@ -1190,8 +1349,10 @@ pub async fn install_extension(
     package_checked(response).await
 }
 
-pub async fn uninstall_extension(id: &str) -> Result<(), PackageRefused> {
-    let response = delete(&format!("/api/extensions/{id}"))
+/// `force` uninstalls it even though it couldn't undo what it changed outside Irori.
+pub async fn uninstall_extension(id: &str, force: bool) -> Result<(), PackageRefused> {
+    let query = if force { "?force=true" } else { "" };
+    let response = delete(&format!("/api/extensions/{id}{query}"))
         .send()
         .await
         .map_err(unreachable)?;
@@ -1299,11 +1460,29 @@ pub async fn stop_action(extension: &ExtensionId, action_id: &str) -> Result<(),
 pub struct EntityHistory {
     pub entity: EntityId,
     pub states: Vec<EntityState>,
+    /// The day had more changes than one answer holds, and the oldest were left out.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Where the day has holes because Irori fell behind. Absent when there are none.
+    #[serde(default)]
+    pub gaps: Vec<Gap>,
+    /// The changes before `until` came from the system the entity's protocol bridges.
+    #[serde(default)]
+    pub borrowed: Option<Borrowed>,
+}
+
+/// Where the start of an entity's history came from: a bridged system's own history, read for
+/// the page and not stored by Irori, up to when Irori's own record takes over.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Borrowed {
+    /// The extension that read it, by name: "Home Assistant".
+    pub from: String,
+    pub until: irori_types::Timestamp,
 }
 
 /// The last day of an entity's changes, for the page's expandable table. The server keeps that
 /// day in the database, so a restart does not blank it.
-pub async fn entity_history(entity_id: &EntityId) -> Result<Vec<EntityState>, String> {
+pub async fn entity_history(entity_id: &EntityId) -> Result<EntityHistory, String> {
     let response = Request::get(&format!("{HISTORY_URL}/{entity_id}"))
         .send()
         .await
@@ -1319,7 +1498,6 @@ pub async fn entity_history(entity_id: &EntityId) -> Result<Vec<EntityState>, St
     response
         .json::<EntityHistory>()
         .await
-        .map(|history| history.states)
         .map_err(|e| format!("Irori sent something this page can't read: {e}"))
 }
 
@@ -1705,13 +1883,15 @@ pub struct SummaryPoint {
 #[derive(Debug, Deserialize)]
 struct SummaryResponse {
     points: Vec<SummaryPoint>,
+    #[serde(default)]
+    borrowed: Option<Borrowed>,
 }
 
 /// Hourly summaries from `since`, an RFC 3339 timestamp. Oldest first.
 pub async fn entity_summary(
     entity_id: &EntityId,
     since: &str,
-) -> Result<Vec<SummaryPoint>, String> {
+) -> Result<(Vec<SummaryPoint>, Option<Borrowed>), String> {
     let since = web_sys::js_sys::encode_uri_component(since)
         .as_string()
         .unwrap_or_else(|| since.to_owned());
@@ -1729,7 +1909,7 @@ pub async fn entity_summary(
     response
         .json::<SummaryResponse>()
         .await
-        .map(|summary| summary.points)
+        .map(|summary| (summary.points, summary.borrowed))
         .map_err(|error| format!("Irori sent something this page can't read: {error}"))
 }
 
@@ -2376,6 +2556,10 @@ pub struct Session {
     /// Whether this browser may change how the home is set up.
     pub owner: bool,
     pub setup: Setup,
+    /// Whether the home has no owner and this browser has yet to give its setup code: until it
+    /// does, nothing but the welcome's first step is answered.
+    #[serde(default)]
+    pub code: bool,
 }
 
 impl Session {
@@ -2386,9 +2570,10 @@ impl Session {
         !self.owner && self.user.as_ref().is_some_and(|user| user.areas.is_some())
     }
 
-    /// Locked, and this browser is nobody yet: nothing it asks for will be answered.
+    /// Locked, and this browser is nobody yet, or the setup code is still to be given:
+    /// nothing it asks for will be answered.
     pub fn shut_out(&self) -> bool {
-        self.locked && self.user.is_none()
+        self.code || (self.locked && self.user.is_none())
     }
 
     /// Whether to show the sign-in page. Not while the home has no owner who could sign in
@@ -2451,6 +2636,24 @@ pub async fn sign_out() -> Result<(), String> {
 }
 
 /// Sets up the home's owner, with the password that locks it.
+/// Gives the setup code a home with no owner asks for. The answer is a cookie that carries it.
+pub async fn give_setup_code(code: &str) -> Result<(), String> {
+    let response = post("/api/setup/code")
+        .json(&serde_json::json!({ "code": code }))
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(unreachable)?;
+    if response.ok() {
+        return Ok(());
+    }
+    let status = response.status();
+    Err(match response.json::<Refused>().await {
+        Ok(refused) => refused.error,
+        Err(_) => format!("Irori refused that ({status})"),
+    })
+}
+
 pub async fn set_up(name: &Name, password: &str) -> Result<Session, String> {
     let response = post("/api/setup")
         .json(&serde_json::json!({ "name": name, "password": password }))

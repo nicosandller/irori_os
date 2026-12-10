@@ -12,7 +12,7 @@ use std::time::Duration;
 use irori_protocol::Builtin;
 use irori_protocol::host::{HostEnd, Op, Reports, connect};
 use irori_protocol::{
-    ExtProcess, FromExt, IncomingAction, IncomingCall, ProcessGroup, ToExt, spawn,
+    ExtProcess, FromExt, IncomingAction, IncomingCall, MAX_LINE, ProcessGroup, ToExt, spawn,
 };
 
 use crate::engine::EngineLink;
@@ -274,6 +274,24 @@ impl HostInner {
     }
 }
 
+/// Why an extension wasn't uninstalled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRemoved {
+    /// It couldn't undo what it changed outside Irori (its manifest says `tidies_up`), and says
+    /// why. Uninstalling it anyway leaves that as it is.
+    NotUndone(String),
+    /// Removing it failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotUndone(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 impl ExtensionHost {
     /// Starts every built-in, each supervised in its own task. Fails if two share an id.
     pub fn start(core: &Core, builtins: Vec<Builtin>, timing: Timing) -> Result<Self, String> {
@@ -451,7 +469,22 @@ impl ExtensionHost {
     }
 
     /// Stops the extension, removes its devices, forgets it, and deletes its package directory.
-    pub async fn uninstall(&self, id: &ExtensionId) -> Result<(), String> {
+    /// One whose manifest says `tidies_up` is asked to undo what it changed outside Irori first.
+    /// If it can't, nothing is removed and [`NotRemoved::NotUndone`] says why, unless `anyway`:
+    /// then it's removed all the same, and what it couldn't undo stays as it is out there (the
+    /// owner was told what, by the refusal they chose to override).
+    pub async fn uninstall(&self, id: &ExtensionId, anyway: bool) -> Result<(), NotRemoved> {
+        if let Err(why) = self.inner.core.tidy_up(id).await {
+            if !anyway {
+                return Err(NotRemoved::NotUndone(why));
+            }
+            tracing::warn!(extension = %id, %why, "removed anyway, without undoing what it changed outside Irori");
+        }
+        self.remove(id).await.map_err(NotRemoved::Failed)
+    }
+
+    /// The removal itself, once tidying up is done or skipped.
+    async fn remove(&self, id: &ExtensionId) -> Result<(), String> {
         let task = {
             let mut running = self
                 .inner
@@ -862,8 +895,11 @@ async fn supervise(
             config_schema: Some(builtin.config_schema.clone()),
             actions: contribution.actions.clone(),
             unpairs: contribution.unpairs,
+            history: contribution.history,
             app: None,
             engine: false,
+            answers: contribution.answers.clone(),
+            tidies_up: contribution.tidies_up,
         },
     );
 
@@ -1392,8 +1428,11 @@ async fn supervise_package(
                 config_schema: None,
                 actions: Vec::new(),
                 unpairs: false,
+                history: false,
                 app,
                 engine: false,
+                answers: Vec::new(),
+                tidies_up: false,
             },
         );
         if !has_app {
@@ -1468,8 +1507,13 @@ async fn supervise_package(
                 .map(|contribution| contribution.actions.clone())
                 .unwrap_or_default(),
             unpairs: contribution.is_some_and(|contribution| contribution.unpairs),
+            history: contribution.is_some_and(|contribution| contribution.history),
             app: app.clone(),
             engine: manifest.is_engine(),
+            answers: contribution
+                .map(|contribution| contribution.answers.clone())
+                .unwrap_or_default(),
+            tidies_up: contribution.is_some_and(|contribution| contribution.tidies_up),
         },
     );
 
@@ -1845,11 +1889,30 @@ impl Reader {
 const OUTPUT_CLOSED: &str = "the extension closed its output";
 
 /// Reads one line of an extension's stdout as a message, in the host's words when it fails.
-async fn read_message(stdout: &mut BufReader<ChildStdout>) -> Result<FromExt, String> {
-    let mut line = String::new();
-    match stdout.read_line(&mut line).await {
+///
+/// No further than [`MAX_LINE`], the same bound the extension's side reads to: a line longer
+/// than any message ends the extension rather than being held whole in the core's memory.
+async fn read_message(
+    stdout: &mut BufReader<impl tokio::io::AsyncRead + Unpin>,
+) -> Result<FromExt, String> {
+    use tokio::io::AsyncReadExt as _;
+    // Bytes, so a line cut at the bound inside a character is too long rather than bad UTF-8;
+    // the JSON reader checks the UTF-8 of a line that fits.
+    let mut line = Vec::new();
+    // One byte past the bound: the newline after a line of exactly the bound, or the first byte
+    // that makes a line too long.
+    match (&mut *stdout)
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .await
+    {
         Ok(0) => Err(OUTPUT_CLOSED.to_owned()),
-        Ok(_) => serde_json::from_str(line.trim()).map_err(|e| format!("invalid message: {e}")),
+        Ok(n) if n > MAX_LINE && line.last() != Some(&b'\n') => {
+            Err(format!("a message longer than {MAX_LINE} bytes"))
+        }
+        Ok(_) => {
+            serde_json::from_slice(line.trim_ascii()).map_err(|e| format!("invalid message: {e}"))
+        }
         Err(error) => Err(error.to_string()),
     }
 }
@@ -2092,6 +2155,27 @@ async fn pass_talk(stream: u64, mut audio: mpsc::Receiver<Vec<u8>>, out: mpsc::S
 }
 
 fn action_message(id: u64, incoming: &IncomingAction) -> ToExt {
+    if incoming.removing() {
+        return ToExt::Removing { id };
+    }
+    if let Some((from, method, params)) = incoming.asking() {
+        return ToExt::AppRequest {
+            id,
+            method: method.to_owned(),
+            params: params.clone(),
+            caller: None,
+            from: Some(from.to_owned()),
+        };
+    }
+    if let Some(ask) = incoming.remembering() {
+        return ToExt::PastHistory {
+            id,
+            unique_id: ask.unique_id.clone(),
+            since: ask.since,
+            until: ask.until,
+            hourly: ask.hourly,
+        };
+    }
     if let Some(unique_id) = incoming.picturing() {
         return ToExt::CameraPicture {
             id,
@@ -2599,6 +2683,20 @@ async fn apply_from_ext(
             }
             Ok(None)
         }
+        FromExt::PastHistoryResult {
+            id,
+            changes,
+            hours,
+            error,
+        } => {
+            if let Some(incoming) = pending_actions.remove(&id) {
+                incoming.reply_history(match error {
+                    Some(error) => Err(error),
+                    None => Ok(irori_protocol::Past { changes, hours }),
+                });
+            }
+            Ok(None)
+        }
         FromExt::LiveInit { stream, mime, data } => Ok(live_chunk(
             live_feeds,
             stream,
@@ -2633,6 +2731,17 @@ async fn apply_from_ext(
             }
             Ok(None)
         }
+        // A protocol's answer to another extension's question; an engine's page's answers are
+        // taken by `EngineLink::handle` before they get here.
+        FromExt::AppAnswer { id, value, error } => {
+            if let Some(incoming) = pending_actions.remove(&id) {
+                incoming.reply_answer(match error {
+                    None => Ok(value.unwrap_or(serde_json::Value::Null)),
+                    Some(error) => Err(error),
+                });
+            }
+            Ok(None)
+        }
         // Answered by `EngineLink::handle` before they get here.
         FromExt::GetRegistry { .. }
         | FromExt::GetStates { .. }
@@ -2641,7 +2750,7 @@ async fn apply_from_ext(
         | FromExt::Note { .. }
         | FromExt::Subscribe { .. }
         | FromExt::CallService { .. }
-        | FromExt::AppAnswer { .. } => Ok(None),
+        | FromExt::AskExtension { .. } => Ok(None),
         // Counted by `drive` before it gets here; one that arrives late has nothing to answer.
         FromExt::Pong {} => Ok(None),
     }
@@ -2674,6 +2783,76 @@ async fn reply_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line longer than any message is refused as too long, not read whole and then found
+    /// not to be a message; what comes before it and the pipe's end read as they did.
+    #[tokio::test]
+    async fn a_line_longer_than_any_message_is_refused_without_being_held() {
+        let mut said = br#"{"type":"remove_device","id":1,"unique_id":"lamp"}"#.to_vec();
+        said.push(b'\n');
+        said.extend(vec![b'x'; MAX_LINE + 10]);
+        let mut stdout = BufReader::new(said.as_slice());
+        assert!(matches!(
+            read_message(&mut stdout).await,
+            Ok(FromExt::RemoveDevice { .. })
+        ));
+        let error = read_message(&mut stdout).await.expect_err("too long");
+        assert!(error.contains("longer than"), "{error}");
+
+        let mut ended = BufReader::new(&b""[..]);
+        assert_eq!(
+            read_message(&mut ended).await.expect_err("closed"),
+            OUTPUT_CLOSED
+        );
+    }
+
+    /// A message of exactly `MAX_LINE` bytes, its newline not counted, is read; one byte more
+    /// is refused as too long.
+    #[tokio::test]
+    async fn a_message_of_exactly_max_line_is_read_and_one_byte_more_is_not() {
+        fn line_of(len: usize) -> Vec<u8> {
+            let (start, end) = (r#"{"type":"app_answer","id":1,"error":""#, r#""}"#);
+            let mut line = start.as_bytes().to_vec();
+            line.resize(len - end.len(), b'x');
+            line.extend_from_slice(end.as_bytes());
+            line.push(b'\n');
+            line
+        }
+        let at_limit = line_of(MAX_LINE);
+        let mut stdout = BufReader::new(at_limit.as_slice());
+        let read = read_message(&mut stdout).await;
+        assert!(
+            matches!(read, Ok(FromExt::AppAnswer { .. })),
+            "{:.200}",
+            format!("{read:?}")
+        );
+
+        let over = line_of(MAX_LINE + 1);
+        let mut stdout = BufReader::new(over.as_slice());
+        let error = read_message(&mut stdout).await.expect_err("too long");
+        assert!(error.contains("longer than"), "{error}");
+    }
+
+    /// A line cut at the bound in the middle of a character is too long, not bad UTF-8.
+    #[tokio::test]
+    async fn a_line_cut_inside_a_character_is_too_long() {
+        let mut line = br#"{"type":"app_answer","id":1,"error":""#.to_vec();
+        line.resize(MAX_LINE, b'x');
+        // `é` is two bytes; the bound falls between them.
+        line.extend_from_slice("é\"}\n".as_bytes());
+        let mut stdout = BufReader::new(line.as_slice());
+        let error = read_message(&mut stdout).await.expect_err("too long");
+        assert!(error.contains("longer than"), "{error}");
+    }
+
+    /// A line that fits but isn't UTF-8 is refused as an invalid message.
+    #[tokio::test]
+    async fn a_line_that_fits_but_isnt_utf8_is_an_invalid_message() {
+        let mut stdout =
+            BufReader::new(&b"{\"type\":\"app_answer\",\"id\":1,\"error\":\"\xff\"}\n"[..]);
+        let error = read_message(&mut stdout).await.expect_err("not UTF-8");
+        assert!(error.starts_with("invalid message"), "{error}");
+    }
 
     /// However long a process that answers pings has been quiet, a write to it gets at least
     /// `ping_every` before it's taken for hung: being quiet is the ping's to judge, and a write

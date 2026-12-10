@@ -2,7 +2,7 @@
 //! a time. Pure and synchronous, so every rule of the contract is easy to test. The spec's "what
 //! the core checks" (`docs/specs/protocols.md` §8) lives here.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use irori_protocol::{AvailabilityTarget, Rejected};
 use irori_types::{
@@ -105,6 +105,10 @@ pub(crate) struct Home {
     /// only once a device arrives that names its connections: until then, `None`, and nothing
     /// is compared (`identity`).
     identities: Option<identity::Identities>,
+    /// Entities of a device that was just handed over to another way of reaching it
+    /// (`Settings::handovers`), taken out of the registry without losing their history: kept
+    /// until they're in the registry again. Empty in a home that never handed one over.
+    kept_history: std::collections::HashSet<EntityId>,
     /// Entities their own protocol took away without a person asking, by what the protocol
     /// calls them, with the id each had (`docs/specs/config.md` §3.2). Their history is kept,
     /// and the id is theirs again if they come back: nobody else is given it meanwhile.
@@ -210,6 +214,22 @@ impl Home {
         &self.settings
     }
 
+    /// Whether this entity's history is to be kept although it left the registry: its device
+    /// was handed over (`Settings::handovers`).
+    /// The protocol of a device found but not in the home: one nobody added yet, one that was
+    /// removed, or one that stepped aside for another way of reaching it.
+    pub fn found_protocol(&self, device: &DeviceId) -> Option<ProtocolId> {
+        self.found.get(device).map(|found| found.protocol.clone())
+    }
+
+    /// Whether two devices are one piece of hardware reached by two extensions, as their
+    /// connections, addresses and serial numbers say (`identity`), in the home or not.
+    pub fn same_hardware(&self, one: &DeviceId, other: &DeviceId) -> bool {
+        self.identities
+            .as_ref()
+            .is_some_and(|identities| identities.matches(one).contains(other))
+    }
+
     /// Whether a device is kept out of the home: while Irori asks before adding — always, outside
     /// tests — anything a person hasn't said a word about. Any `devices.toml` entry is a word
     /// about it: a name or a room is as much a decision as `added = true`, and removing a device
@@ -222,10 +242,12 @@ impl Home {
             && !self.settings.devices.contains_key(id)
     }
 
-    /// Whether an entity's history stays although it has left the home: its protocol took it
-    /// away without a person asking (`docs/specs/config.md` §3.2).
+    /// Whether an entity's history stays although it has left the home: its device was handed
+    /// over to another way of reaching it (§3.11), or its protocol took it away without a person
+    /// asking (`docs/specs/config.md` §3.2).
     pub fn keeps_history(&self, entity: &EntityId) -> bool {
-        self.kept.values().any(|kept| kept.id == *entity)
+        self.kept_history.contains(entity)
+            || self.kept.values().any(|kept| kept.id == *entity)
             || self
                 .settings
                 .gone
@@ -268,7 +290,8 @@ impl Home {
     }
 
     /// Every device found but not in the home, in id order.
-    /// A copy of a device another extension already reaches isn't offered.
+    /// A copy of a device another extension already reaches isn't offered, nor one that was
+    /// handed over to another way of reaching it.
     pub fn held_devices(&self) -> Vec<HeldDevice> {
         self.found
             .iter()
@@ -277,6 +300,7 @@ impl Home {
                     .identities
                     .as_ref()
                     .is_some_and(|identities| identities.is_duplicate(id))
+                    && !self.settings.handovers.contains_key(*id)
             })
             .map(|(id, found)| {
                 let mut provides = BTreeMap::new();
@@ -292,6 +316,22 @@ impl Home {
                     provides,
                 }
             })
+            .collect()
+    }
+
+    /// The held devices of `protocol` that would bring any of `entities` (by the protocol's
+    /// `unique_id`s): what an extension asks to add when something it brought over needs them.
+    pub fn held_bringing(&self, protocol: &ProtocolId, entities: &[UniqueId]) -> Vec<HeldDevice> {
+        let ids: BTreeSet<&DeviceId> = self
+            .found
+            .iter()
+            .filter(|(_, found)| &found.protocol == protocol)
+            .filter(|(_, found)| entities.iter().any(|e| found.entities.contains_key(e)))
+            .map(|(id, _)| id)
+            .collect();
+        self.held_devices()
+            .into_iter()
+            .filter(|device| ids.contains(&device.id))
             .collect()
     }
 
@@ -320,6 +360,12 @@ impl Home {
             .filter(|entity| entity.device_id.as_ref() == Some(id))
             .cloned()
             .collect();
+        // Handed over, it steps aside rather than leaving: what it recorded stays, for the device
+        // that took over to show and for handing it back.
+        if self.settings.handovers.contains_key(id) {
+            self.kept_history
+                .extend(owned.iter().map(|entity| entity.id.clone()));
+        }
         for entity in &owned {
             if let Some(described) = self.entity_descriptions.get(&entity.id) {
                 found
@@ -985,6 +1031,9 @@ impl Home {
         self.entity_keys
             .insert((protocol.clone(), description.unique_id), id.clone());
         self.entities.insert(id.clone(), entity.clone());
+        if !self.kept_history.is_empty() {
+            self.kept_history.remove(&id);
+        }
         self.states.insert(id.clone(), state.clone());
         Ok(vec![
             Event::EntityAdded { entity },
@@ -3190,6 +3239,7 @@ mod tests {
         home.settle(Settings {
             gone: Default::default(),
             ask_before_adding: false,
+            handovers: std::collections::BTreeMap::new(),
             floors: Vec::new(),
             areas: vec![area("study", "Study")],
             floorplan: irori_types::Floorplan::default(),

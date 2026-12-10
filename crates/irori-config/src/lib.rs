@@ -81,6 +81,7 @@ pub struct Store {
     home: Part<HomeSettings>,
     users: Part<Vec<User>>,
     gone: Part<BTreeMap<DeviceId, irori_types::GoneDevice>>,
+    handovers: Part<BTreeMap<DeviceId, irori_types::Handover>>,
     /// `extensions/<id>.toml`, one per extension that has one.
     extensions: BTreeMap<ExtensionId, Part<serde_json::Map<String, serde_json::Value>>>,
     /// Keys set in both an extension's file and its secrets, as last reported: said once when
@@ -107,6 +108,7 @@ impl Store {
             home: Part::default(),
             users: Part::default(),
             gone: Part::default(),
+            handovers: Part::default(),
             extensions: BTreeMap::new(),
             clashes: std::collections::BTreeSet::new(),
             missing_floors: std::collections::BTreeSet::new(),
@@ -134,6 +136,7 @@ impl Store {
             // home (`docs/specs/config.md` §3.2).
             ask_before_adding: true,
             gone: self.gone.value.clone(),
+            handovers: self.handovers.value.clone(),
         }
     }
 
@@ -503,6 +506,7 @@ impl Store {
             File::Home => self.home.value = files::read_home(&text)?,
             File::Users => self.users.value = files::read_users(&text)?,
             File::Gone => self.gone.value = files::read_gone(&text)?,
+            File::Handovers => self.handovers.value = files::read_handovers(&text)?,
         }
         // Only once it parsed: a file that is being edited and saved half-written should be
         // re-read on the next tick, not remembered as good.
@@ -521,6 +525,7 @@ impl Store {
             File::Home => self.home.seen.as_ref(),
             File::Users => self.users.seen.as_ref(),
             File::Gone => self.gone.seen.as_ref(),
+            File::Handovers => self.handovers.seen.as_ref(),
         }
     }
 
@@ -535,6 +540,7 @@ impl Store {
             File::Home => &mut self.home.seen,
             File::Users => &mut self.users.seen,
             File::Gone => &mut self.gone.seen,
+            File::Handovers => &mut self.handovers.seen,
         }
     }
 
@@ -551,14 +557,17 @@ impl Store {
     pub fn save(&mut self, settings: &Settings) -> std::io::Result<Vec<File>> {
         let mut prepared = Vec::new();
         for file in File::SETTINGS {
-            let text = files::write(file, settings);
             let path = self.path(file);
-            if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
+            let empty = match file {
+                File::Gone => settings.gone.is_empty(),
+                File::Handovers => settings.handovers.is_empty(),
+                _ => false,
+            };
+            if file.only_when_needed() && empty && !path.exists() {
                 continue;
             }
-            // Written only once there is something in it: a home where no device ever went
-            // has no such file.
-            if file == File::Gone && settings.gone.is_empty() && !path.exists() {
+            let text = files::write(file, settings);
+            if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
                 continue;
             }
             std::fs::create_dir_all(&self.dir)?;
@@ -602,6 +611,7 @@ impl Store {
         self.devices.value = settings.devices.clone();
         self.entities.value = settings.entities.clone();
         self.gone.value = settings.gone.clone();
+        self.handovers.value = settings.handovers.clone();
         // The files on disk are now these settings, so the next reload must not treat Irori's
         // own write as an outside edit and parse them again.
         for file in File::SETTINGS {
@@ -787,6 +797,17 @@ mod tests {
             floorplan: irori_types::Floorplan::default(),
             devices: [(device("demo_lamp"), named("Reading lamp"))].into(),
             entities: BTreeMap::new(),
+            handovers: [(
+                device("homeassistant_lamp"),
+                irori_types::Handover {
+                    to: device("demo_lamp"),
+                    entities: BTreeMap::new(),
+                    at: "2026-11-20T09:30:00Z".parse().expect("valid"),
+                    since: None,
+                    unique_ids: BTreeMap::new(),
+                },
+            )]
+            .into(),
         };
 
         let mut store = Store::new(home.path());
@@ -814,6 +835,37 @@ mod tests {
             [File::Areas, File::Floorplan, File::Devices, File::Entities]
         );
         assert_eq!(store.save(&settings).expect("saved"), Vec::<File>::new());
+        assert!(!home.path().join("handovers.toml").exists());
+    }
+
+    /// Once a device has been handed over, the file stays, even when the last handover goes:
+    /// emptied rather than deleted, like every other file Irori writes.
+    #[test]
+    fn handovers_are_written_once_there_is_one() {
+        let home = dir();
+        let mut store = Store::new(home.path());
+        let mut settings = Settings::default();
+        settings.handovers.insert(
+            device("homeassistant_lamp"),
+            irori_types::Handover {
+                to: device("demo_lamp"),
+                entities: BTreeMap::new(),
+                at: "2026-11-20T09:30:00Z".parse().expect("valid"),
+                since: None,
+                unique_ids: BTreeMap::new(),
+            },
+        );
+        assert!(
+            store
+                .save(&settings)
+                .expect("saved")
+                .contains(&File::Handovers)
+        );
+        settings.handovers.clear();
+        assert_eq!(store.save(&settings).expect("saved"), [File::Handovers]);
+        let mut fresh = Store::new(home.path());
+        assert!(fresh.reload().is_empty());
+        assert!(fresh.settings().handovers.is_empty());
     }
 
     /// The point of the whole crate: an edit made in a text editor reaches the running server.
@@ -917,8 +969,8 @@ mod tests {
         std::fs::create_dir(home.path().join("entities.toml.writing")).expect("in the way");
         let before: Vec<String> = File::SETTINGS
             .iter()
-            // `gone.toml` isn't there: nothing has gone. Absent has to stay absent.
-            .map(|file| std::fs::read_to_string(home.path().join(file.name())).unwrap_or_default())
+            .filter(|file| !file.only_when_needed())
+            .map(|file| std::fs::read_to_string(home.path().join(file.name())).expect("readable"))
             .collect();
 
         let refused = store.save(&Settings {
@@ -935,10 +987,15 @@ mod tests {
                 },
             )]
             .into(),
+            handovers: BTreeMap::new(),
         });
 
         assert!(refused.is_err(), "the save should have failed");
-        for (file, was) in File::SETTINGS.iter().zip(before) {
+        for (file, was) in File::SETTINGS
+            .iter()
+            .filter(|file| !file.only_when_needed())
+            .zip(before)
+        {
             assert_eq!(
                 std::fs::read_to_string(home.path().join(file.name())).unwrap_or_default(),
                 was,
