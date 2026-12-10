@@ -54,7 +54,7 @@ impl Protocol for Echonet {
     async fn run(settings: Settings, ctx: ProtocolContext) -> Result<(), ProtocolError> {
         let socket = bind(settings.interface, settings.search).map_err(|error| {
             ProtocolError::new(format!(
-                "UDP port {} couldn't be opened ({error}); is another ECHONET Lite controller running on this machine?",
+                "Cannot open UDP port {} ({error}). Another ECHONET Lite controller may be running on this host.",
                 frame::PORT
             ))
         })?;
@@ -92,9 +92,10 @@ const COMMANDS: usize = 8;
 /// ten seconds.
 const COMMAND: Duration = Duration::from_secs(9);
 
-const NO_SUCH_ENTITY: &str = "no ECHONET Lite device has that entity";
-const BUSY: &str = "the ECHONET Lite device has too many commands waiting; nothing was sent to it";
-const NOT_READY: &str = "the ECHONET Lite device isn't answering";
+const NO_SUCH_ENTITY: &str = "No ECHONET Lite device has this entity.";
+const BUSY: &str =
+    "The ECHONET Lite device has too many pending commands. The command was not sent.";
+const NOT_READY: &str = "The ECHONET Lite device is not responding.";
 
 /// Port 3610 on every interface, in the multicast group, searching from `interface`.
 /// The ECHONET Lite port. With `search` off it never joins the multicast group, so only known
@@ -111,7 +112,7 @@ fn bind(interface: Option<Ipv4Addr>, search: bool) -> std::io::Result<UdpSocket>
     }
     if let Err(error) = socket.join_multicast_v4(&frame::MULTICAST, &on) {
         tracing::warn!(
-            "ECHONET Lite announcements can't be heard ({error}); devices are still searched for and read"
+            "Cannot join the ECHONET Lite multicast group ({error}). Device announcements will not be received; search and polling continue."
         );
     }
     if let Some(interface) = interface {
@@ -169,8 +170,8 @@ impl Nodes {
         let offline = self.by_addr.values().filter(|entry| entry.offline).count();
         match offline {
             0 => {}
-            1 => problems.push("1 ECHONET Lite device isn't answering".to_owned()),
-            n => problems.push(format!("{n} ECHONET Lite devices aren't answering")),
+            1 => problems.push("1 ECHONET Lite device is not responding".to_owned()),
+            n => problems.push(format!("{n} ECHONET Lite devices are not responding")),
         }
         // Said once the search has gone out twice, so a slow first answer isn't a problem.
         if self.searches >= 2 {
@@ -180,8 +181,8 @@ impl Nodes {
                 .count();
             match silent {
                 0 => {}
-                1 => problems.push("1 known host hasn't answered".to_owned()),
-                n => problems.push(format!("{n} known hosts haven't answered")),
+                1 => problems.push("1 known host has not responded".to_owned()),
+                n => problems.push(format!("{n} known hosts have not responded")),
             }
         }
         if problems.is_empty() {

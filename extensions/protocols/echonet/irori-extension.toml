@@ -5,7 +5,7 @@ version = "0.1.0"
 # 1.9.0 lets a water heater name its own modes (entity format 29): an ECHONET Lite heater is set
 # to `auto`, `manual_heating` or `manual_no_heating`, none of which an older core accepts.
 irori = ">=1.9.0"
-description = "ECHONET Lite home energy equipment on the local network, found without an account: electric water heaters, distribution board meters and solar power meters."
+description = "ECHONET Lite home energy equipment on the local network, discovered without an account: electric water heaters, distribution board meters and solar power meters."
 icon = "icon.svg"
 config_schema = "config.schema.json"
 

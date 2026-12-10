@@ -104,7 +104,7 @@ impl<'de> Deserialize<'de> for WaterHeaterMode {
         let text = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
         Self::named(&text).ok_or_else(|| {
             serde::de::Error::custom(format!(
-                "a water heater mode is lowercase letters, digits and `_`, starting with a letter, at most {} characters",
+                "a water heater mode must start with a letter, contain only lowercase letters, digits and `_`, and be at most {} characters long",
                 OwnMode::MAX_LEN
             ))
         })
@@ -119,7 +119,7 @@ impl JsonSchema for WaterHeaterMode {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "One of Home Assistant's modes (off, eco, electric, gas, heat_pump, high_demand, performance), or one the device names itself: lowercase letters, digits and `_`, starting with a letter.",
+            "description": "One of Home Assistant's modes (off, eco, electric, gas, heat_pump, high_demand, performance), or a device-specific mode: lowercase letters, digits and `_`, starting with a letter.",
             "pattern": "^[a-z][a-z0-9_]*$",
             "maxLength": OwnMode::MAX_LEN,
         })

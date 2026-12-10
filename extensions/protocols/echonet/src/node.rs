@@ -262,13 +262,13 @@ impl Node {
             )
             .await;
         if profile.silent {
-            return Err("it didn't answer".into());
+            return Err("no response".into());
         }
         let listed = profile
             .values
             .get(&epc::SELF_NODE_INSTANCES)
             .and_then(|edt| frame::instance_list(edt))
-            .ok_or("it didn't list its objects")?;
+            .ok_or("no object list (0xD6)")?;
         let node_manufacturer = profile
             .values
             .get(&epc::MANUFACTURER)
@@ -290,12 +290,12 @@ impl Node {
                     objects.push(object);
                 }
                 Err(why) => tracing::info!(
-                    "the ECHONET Lite object {eoj:?} at {} is left out: {why}",
+                    "ECHONET Lite object {eoj:?} at {} skipped: {why}",
                     self.link.addr.ip()
                 ),
             }
         }
-        let id = id.ok_or("it has no identification number to know it by")?;
+        let id = id.ok_or("no identification number (0x83)")?;
         Ok(Setup {
             id,
             manufacturer: node_manufacturer,
@@ -314,7 +314,7 @@ impl Node {
         ];
         let answer = self.get(eoj, &asked, self.timing.setup, true).await;
         if answer.silent {
-            return Err("it didn't answer".into());
+            return Err("no response".into());
         }
         let map = |code: u8| {
             answer
@@ -322,7 +322,7 @@ impl Node {
                 .get(&code)
                 .and_then(|edt| frame::property_map(edt))
         };
-        let get_map = map(epc::GET_MAP).ok_or("it gave no Get property map")?;
+        let get_map = map(epc::GET_MAP).ok_or("no Get property map (0x9F)")?;
         let mut object = Object {
             eoj,
             manufacturer: answer
@@ -465,7 +465,7 @@ impl Node {
         let left = command.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             command.call.reply(Err(ServiceError::unavailable(
-                "the ECHONET Lite device was busy; nothing was sent to it",
+                "The ECHONET Lite device was busy. The command was not sent.",
             )));
             return true;
         }
@@ -474,7 +474,7 @@ impl Node {
         let wait = left.min(self.timing.set);
         let Some(reply) = self.request(frame, wait).await else {
             command.call.reply(Err(ServiceError::unavailable(
-                "the ECHONET Lite device didn't answer",
+                "The ECHONET Lite device did not respond.",
             )));
             return true;
         };
@@ -487,7 +487,7 @@ impl Node {
                 .any(|property| !property.edt.is_empty());
         if refused {
             command.call.reply(Err(ServiceError::failed(
-                "the ECHONET Lite device refused the setting",
+                "The ECHONET Lite device refused the setting.",
             )));
             return true;
         }

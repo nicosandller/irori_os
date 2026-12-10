@@ -273,9 +273,10 @@ pub fn command(object: &Object, service: &Service) -> Result<Vec<Property>, Stri
     let power = |on: bool| -> Result<Property, String> {
         if !settable(epc::OPERATION_STATUS) {
             return Err(if on {
-                "this water heater has no switch of its own; choose its heating mode instead".into()
+                "This water heater does not support on/off control. Set its heating mode instead."
+                    .into()
             } else {
-                "this water heater can't be switched off; set it to manual_no_heating to stop heating".into()
+                "This water heater does not support on/off control. Set the mode to manual_no_heating to stop heating.".into()
             });
         }
         Ok(Property {
@@ -290,9 +291,16 @@ pub fn command(object: &Object, service: &Service) -> Result<Vec<Property>, Stri
         let (code, _) = HEATING_MODES
             .iter()
             .find(|(_, name)| *name == mode.as_str())
-            .ok_or_else(|| format!("this water heater has no mode {}", mode.as_str()))?;
+            .ok_or_else(|| {
+                format!(
+                    "This water heater does not support the mode {}.",
+                    mode.as_str()
+                )
+            })?;
         if !settable(heater::HEATING) {
-            return Err("this water heater doesn't take its heating mode over ECHONET Lite".into());
+            return Err(
+                "This water heater does not accept a heating mode over ECHONET Lite.".into(),
+            );
         }
         let mut out = vec![Property {
             epc: heater::HEATING,
@@ -311,10 +319,13 @@ pub fn command(object: &Object, service: &Service) -> Result<Vec<Property>, Stri
         Service::WaterHeaterSetOperationMode(data) => mode(&data.operation_mode),
         Service::WaterHeaterSetTemperature(data) => {
             if !settable(heater::TARGET) {
-                return Err("this water heater's temperature is set on the heater".into());
+                return Err(
+                    "This water heater does not accept a target temperature over ECHONET Lite."
+                        .into(),
+                );
             }
             if !(0.0..=100.0).contains(&data.temperature) {
-                return Err("a water heater's target is 0 to 100 °C".into());
+                return Err("The target temperature must be between 0 and 100 °C.".into());
             }
             // In range, so the cast keeps the value.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -330,7 +341,7 @@ pub fn command(object: &Object, service: &Service) -> Result<Vec<Property>, Stri
         }
         Service::WaterHeaterTurnOn => Ok(vec![power(true)?]),
         Service::WaterHeaterTurnOff => Ok(vec![power(false)?]),
-        _ => Err("an ECHONET Lite water heater takes its mode, target, and on and off".into()),
+        _ => Err("Supported commands: set mode, set temperature, turn on, turn off.".into()),
     }
 }
 

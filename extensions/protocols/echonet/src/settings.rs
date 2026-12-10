@@ -16,20 +16,22 @@ pub const MAX_HOSTS: usize = 32;
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Settings {
-    /// Search this network for devices with ECHONET Lite's multicast request. On unless turned
-    /// off; with it off, only `known_hosts` are asked.
+    /// Discover devices on the local network with an ECHONET Lite multicast search. Default:
+    /// on. When off, only `known_hosts` are queried.
     pub search: bool,
-    /// Devices to ask by address as well, at most 32: each a private, loopback or link-local IPv4
-    /// address. A multicast search doesn't cross into another network (an IoT VLAN), a request to
-    /// the address does. A port, a name, an IPv6 address or a public address is refused.
+    /// IPv4 addresses of devices to query directly, in addition to the search. Maximum 32. Each
+    /// must be a private, loopback or link-local address. Use this for devices on another subnet
+    /// or VLAN, which the multicast search does not reach. Ports, host names, IPv6 addresses and
+    /// public addresses are rejected.
     #[serde(deserialize_with = "known_hosts")]
     #[schemars(length(max = 32))]
     pub known_hosts: Vec<Ipv4Addr>,
-    /// The address of this machine's network interface to search from, when it has more than one
-    /// (Wi-Fi and a VPN, say). A private or link-local IPv4 address. Left out, the system picks.
+    /// IPv4 address of the local network interface used for the multicast search, for hosts with
+    /// several interfaces. Must be a private or link-local address. Default: chosen by the
+    /// operating system.
     #[serde(deserialize_with = "interface")]
     pub interface: Option<Ipv4Addr>,
-    /// Seconds between readings of each device, 10 to 3600. 30 when left out.
+    /// Polling interval for each device, in seconds. Range 10–3600. Default: 30.
     #[serde(deserialize_with = "poll_seconds")]
     #[schemars(range(min = 10, max = 3600))]
     pub poll_seconds: Option<u32>,
@@ -55,7 +57,7 @@ impl Settings {
 fn poll_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
     match Option::<u32>::deserialize(deserializer)? {
         Some(seconds) if !(10..=3600).contains(&seconds) => Err(serde::de::Error::custom(
-            "poll_seconds is between 10 and 3600",
+            "poll_seconds must be between 10 and 3600",
         )),
         other => Ok(other),
     }
@@ -65,13 +67,13 @@ fn known_hosts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Ipv4Add
     let hosts = Vec::<String>::deserialize(deserializer)?;
     if hosts.len() > MAX_HOSTS {
         return Err(serde::de::Error::custom(format!(
-            "at most {MAX_HOSTS} known hosts"
+            "known_hosts accepts at most {MAX_HOSTS} addresses"
         )));
     }
     let mut out = Vec::with_capacity(hosts.len());
     for host in hosts {
         let ip = lan_ipv4(&host)
-            .map_err(|why| serde::de::Error::custom(format!("a known host {why}")))?;
+            .map_err(|why| serde::de::Error::custom(format!("known host: {why}")))?;
         if !out.contains(&ip) {
             out.push(ip);
         }
@@ -85,25 +87,25 @@ fn interface<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Ipv4Ad
         Some(text) if text.trim().is_empty() => Ok(None),
         Some(text) => match lan_ipv4(&text) {
             Ok(ip) if ip.is_loopback() => Err(serde::de::Error::custom(
-                "the interface is this machine's address on the home network, not loopback",
+                "interface must be an address on the local network, not a loopback address",
             )),
             Ok(ip) => Ok(Some(ip)),
-            Err(why) => Err(serde::de::Error::custom(format!("the interface {why}"))),
+            Err(why) => Err(serde::de::Error::custom(format!("interface: {why}"))),
         },
     }
 }
 
-/// The address, or why it can't be one: what follows "a known host".
+/// The address, or the reason it is rejected.
 fn lan_ipv4(text: &str) -> Result<Ipv4Addr, &'static str> {
     let text = text.trim();
     match text.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) if is_lan_ip(IpAddr::V4(ip)) => Ok(ip),
-        Ok(IpAddr::V4(_)) => Err("is not on the local network"),
+        Ok(IpAddr::V4(_)) => Err("not a local network address"),
         Ok(IpAddr::V6(_)) => {
-            Err("has to be an IPv4 address: ECHONET Lite devices are asked over IPv4")
+            Err("must be an IPv4 address; ECHONET Lite devices are queried over IPv4")
         }
-        Err(_) if text.contains(':') => Err("can't include a port"),
-        Err(_) => Err("has to be an IPv4 address"),
+        Err(_) if text.contains(':') => Err("must not include a port"),
+        Err(_) => Err("must be an IPv4 address"),
     }
 }
 

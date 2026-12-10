@@ -2701,7 +2701,7 @@
       ]
     },
     "WaterHeaterMode": {
-      "description": "One of Home Assistant's modes (off, eco, electric, gas, heat_pump, high_demand, performance), or one the device names itself: lowercase letters, digits and `_`, starting with a letter.",
+      "description": "One of Home Assistant's modes (off, eco, electric, gas, heat_pump, high_demand, performance), or a device-specific mode: lowercase letters, digits and `_`, starting with a letter.",
       "type": "string",
       "maxLength": 48,
       "pattern": "^[a-z][a-z0-9_]*$"
