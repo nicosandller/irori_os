@@ -16,6 +16,12 @@
       "description": "IPv4 addresses of devices to query directly, in addition to the search. Maximum 32. Each\nmust be a private, loopback or link-local address. Use this for devices on another subnet\nor VLAN, which the multicast search does not reach. Ports, host names, IPv6 addresses and\npublic addresses are rejected.",
       "type": "array",
       "default": [],
+      "examples": [
+        [
+          "192.168.1.40",
+          "192.168.1.41"
+        ]
+      ],
       "items": {
         "type": "string",
         "format": "ipv4"

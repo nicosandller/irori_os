@@ -24,7 +24,7 @@ pub struct Settings {
     /// or VLAN, which the multicast search does not reach. Ports, host names, IPv6 addresses and
     /// public addresses are rejected.
     #[serde(deserialize_with = "known_hosts")]
-    #[schemars(length(max = 32))]
+    #[schemars(length(max = 32), extend("examples" = [["192.168.1.40", "192.168.1.41"]]))]
     pub known_hosts: Vec<Ipv4Addr>,
     /// IPv4 address of the local network interface used for the multicast search, for hosts with
     /// several interfaces. Must be a private or link-local address. Default: chosen by the

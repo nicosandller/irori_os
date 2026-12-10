@@ -426,7 +426,11 @@ async fn a_device_that_answers_everything_is_read_in_one_request() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     // A one-property setup request answered in full doesn't shrink what a poll asks.
     let gets = board.gets();
-    let (_, last) = gets.last().expect("polled");
+    let (_, last) = gets
+        .iter()
+        .rev()
+        .find(|(eoj, _)| *eoj == home::BOARD)
+        .expect("polled");
     assert!(last.len() > 2, "{gets:?}");
     world.shutdown().await;
 }

@@ -83,6 +83,8 @@ impl Protocol for Echonet {
 
 /// How often the network is searched again for devices that weren't there before.
 const SEARCH: Duration = Duration::from_secs(300);
+/// The waits after the first and second searches, before `SEARCH` takes over.
+const EARLY_SEARCHES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
 /// The most nodes read in one run.
 const MAX_NODES: usize = 64;
 /// Frames waiting for a node's task. More, and it isn't keeping up: the rest are dropped.
@@ -188,8 +190,9 @@ impl Nodes {
             1 => problems.push("1 ECHONET Lite device is not responding".to_owned()),
             n => problems.push(format!("{n} ECHONET Lite devices are not responding")),
         }
-        // Said once the search has gone out twice, so a slow first answer isn't a problem.
-        if self.searches >= 2 {
+        // Said once the search has gone out three times (over a minute), so a slow first
+        // answer isn't reported as a problem.
+        if self.searches >= 3 {
             let silent = known
                 .iter()
                 .filter(|addr| !self.heard.contains(&addr.ip()))
@@ -221,8 +224,9 @@ pub(crate) async fn drive(
     let mut nodes = Nodes::default();
     let mut health = nodes.health(&options.known);
     ctx.set_health(health.clone()).await;
-    let mut search = tokio::time::interval(options.search_every);
-    search.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first searches come quickly (now, after 10 s, after a minute), so a lost answer or a
+    // device still starting doesn't mean a five-minute wait; then every `search_every`.
+    let mut next_search = tokio::time::Instant::now();
     let mut tid: u16 = 0x8000;
 
     let outcome = loop {
@@ -231,15 +235,20 @@ pub(crate) async fn drive(
                 let Some(call) = call else { break Ok(()) };
                 command(call, &nodes);
             }
-            _ = search.tick() => {
+            () = tokio::time::sleep_until(next_search) => {
                 tid = tid.wrapping_add(1) | 0x8000;
                 let ask = Frame::get(tid, NODE_PROFILE, &[frame::epc::SELF_NODE_INSTANCES]).encode();
                 for target in &options.search {
                     if let Err(error) = socket.send_to(&ask, target).await {
-                        tracing::debug!("an ECHONET Lite search couldn't be sent: {error}");
+                        tracing::warn!("ECHONET Lite search to {target} not sent: {error}");
                     }
                 }
                 nodes.searches = nodes.searches.saturating_add(1);
+                let wait = EARLY_SEARCHES
+                    .get(usize::try_from(nodes.searches - 1).unwrap_or(usize::MAX))
+                    .copied()
+                    .unwrap_or(options.search_every);
+                next_search = tokio::time::Instant::now() + wait.min(options.search_every);
             }
             received = frames.recv() => {
                 let Some((from, frame)) = received else {
