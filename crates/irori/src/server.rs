@@ -3158,7 +3158,13 @@ async fn uninstall(
             .forget_protocol(&state.0.core, &protocol)
             .await
         {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Ok(kept) => {
+                // A device handed over to another extension's leaves its history with it.
+                for handover in &kept {
+                    state.0.history.keep_handed_over(handover);
+                }
+                StatusCode::NO_CONTENT.into_response()
+            }
             Err(e) => edit_failed(e),
         }
     })

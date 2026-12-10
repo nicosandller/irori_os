@@ -847,6 +847,13 @@ device is then a found device again, offered under **+ Add device** with no name
 own. Automations that named the removed device's entities go on naming them, as with any removed
 device ([§4](#4-what-a-decision-is-attached-to)).
 
+Uninstalling the extension of the device that stepped aside is how a move ends: tried through Home
+Assistant, handed over to Irori's own extensions, then Home Assistant uninstalled. The device that
+took over keeps everything it had. What the one that stepped aside recorded while the other stood
+for it (from `since`, or the start, until `at`) becomes the history of the entities standing for
+its own, changes and hourly summaries both, in place of what those recorded meanwhile. So their
+charts look as they did before the uninstall. Nothing can be handed back after that.
+
 ## 4. What a decision is attached to
 
 **A device** is attached to its id. A device's id is made from its protocol and the

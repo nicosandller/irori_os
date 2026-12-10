@@ -219,6 +219,17 @@ impl History {
         off_the_runtime(move || recorder.summaries(&entity_id, since))
     }
 
+    /// Keeps what a device that stepped aside recorded, while another stood for it, as the
+    /// other's: for when the first leaves for good (its extension is uninstalled). Each of its
+    /// entities that had one standing for it gives that one its history from the handover's
+    /// span (`docs/specs/config.md` §3.11).
+    pub fn keep_handed_over(&self, handover: &irori_types::Handover) {
+        for (from, to) in &handover.entities {
+            self.recorder
+                .hand_over(from, to, handover.since, handover.at);
+        }
+    }
+
     /// Drops everything recorded for an entity: it has left the home, and a device removed from
     /// the home takes its history with it (`docs/specs/config.md` §3.2). Were it added again, its
     /// table starts from then.

@@ -242,6 +242,14 @@ enum Job {
         offset: f64,
         before: Timestamp,
     },
+    /// What `from` recorded between `since` (or always) and `until` becomes `to`'s, in place
+    /// of what `to` recorded then.
+    Move {
+        from: EntityId,
+        to: EntityId,
+        since: Option<Timestamp>,
+        until: Timestamp,
+    },
 }
 
 struct Queue {
@@ -330,7 +338,11 @@ fn abandon(job: Job) {
         Job::Configure { reply, .. } => {
             let _ = reply.send(());
         }
-        Job::Append(_) | Job::Forget(_) | Job::Notice { .. } | Job::Convert { .. } => {}
+        Job::Append(_)
+        | Job::Forget(_)
+        | Job::Notice { .. }
+        | Job::Convert { .. }
+        | Job::Move { .. } => {}
     }
 }
 
@@ -517,6 +529,28 @@ impl Recorder {
                 before,
             },
             "a sensor's stored readings were not converted",
+        );
+    }
+
+    /// Gives `to` what `from` recorded from `since` (or the start) until `until`, changes and
+    /// summaries both, in place of what `to` recorded in that time. For a device that stood
+    /// in for another and is now leaving for good: what it recorded is kept as the other's
+    /// (`docs/specs/config.md` §3.11). Queued like [`Self::forget`].
+    pub fn hand_over(
+        &self,
+        from: &EntityId,
+        to: &EntityId,
+        since: Option<Timestamp>,
+        until: Timestamp,
+    ) {
+        self.enqueue(
+            Job::Move {
+                from: from.clone(),
+                to: to.clone(),
+                since,
+                until,
+            },
+            "a handed-over entity's history was not kept",
         );
     }
 
@@ -825,6 +859,18 @@ fn apply(
                 convert_once(connection, &entity_id, &from_unit, (scale, offset), before),
             );
         }
+        Job::Move {
+            from,
+            to,
+            since,
+            until,
+        } => {
+            write_batch(connection, batch, last_write_ok);
+            note_write(
+                last_write_ok,
+                move_history(connection, &from, &to, since, until),
+            );
+        }
         Job::Query {
             entity_id,
             since,
@@ -1007,6 +1053,54 @@ fn forget(connection: &Connection, entity_id: &EntityId) -> Result<(), String> {
         delete_entity(connection, table, entity_id)?;
     }
     Ok(())
+}
+
+/// See [`Recorder::hand_over`]. All of it or none.
+fn move_history(
+    connection: &mut Connection,
+    from: &EntityId,
+    to: &EntityId,
+    since: Option<Timestamp>,
+    until: Timestamp,
+) -> Result<(), String> {
+    let text = |error: rusqlite::Error| error.to_string();
+    let since = match since {
+        Some(since) => nanos(since).ok_or("a timestamp this recorder cannot store")?,
+        None => i64::MIN,
+    };
+    let until = nanos(until).ok_or("a timestamp this recorder cannot store")?;
+    let (from, to) = (from.as_str(), to.as_str());
+    let transaction = connection.transaction().map_err(text)?;
+    // What `to` recorded meanwhile goes; then `from`'s becomes `to`'s. Each change's state names
+    // its entity too, and that is what a read gives back.
+    for (table, time, rename) in [
+        (
+            "state_history",
+            "updated_ns",
+            ", state = json_set(state, '$.entity_id', ?1)",
+        ),
+        ("statistics_short_term", "start_ns", ""),
+        ("statistics", "start_ns", ""),
+    ] {
+        transaction
+            .execute(
+                &format!(
+                    "DELETE FROM {table} WHERE entity_id = ?1 AND {time} >= ?2 AND {time} < ?3"
+                ),
+                rusqlite::params![to, since, until],
+            )
+            .map_err(text)?;
+        transaction
+            .execute(
+                &format!(
+                    "UPDATE {table} SET entity_id = ?1{rename} \
+                     WHERE entity_id = ?4 AND {time} >= ?2 AND {time} < ?3"
+                ),
+                rusqlite::params![to, since, until, from],
+            )
+            .map_err(text)?;
+    }
+    transaction.commit().map_err(text)
 }
 
 /// See [`Recorder::convert_once`]. All of it or none: a half-converted chart would be worse
@@ -1379,6 +1473,30 @@ mod tests {
         assert_eq!(kept, [20.0, 100.0, 21.0]);
         let other: Vec<f64> = recorder.since(&hall, since).iter().map(value).collect();
         assert_eq!(other, [68.0]);
+    }
+
+    #[test]
+    fn a_handed_over_span_becomes_the_other_entitys_history() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let recorder = open(&dir);
+        let (bridged, native) = (entity("sensor.bridged"), entity("sensor.native"));
+        let then = now();
+        recorder.append(reading("sensor.bridged", 1.0, then));
+        recorder.append(reading("sensor.native", 9.0, later(then, 1)));
+        recorder.append(reading("sensor.bridged", 2.0, later(then, 1)));
+        // Handed over at 2: from then on the native one is what's kept.
+        recorder.append(reading("sensor.native", 3.0, later(then, 2)));
+        recorder.append(reading("sensor.bridged", 8.0, later(then, 3)));
+        recorder.hand_over(&bridged, &native, None, later(then, 2));
+
+        let since = at("1970-01-01T00:00:00Z");
+        let kept = recorder.since(&native, since);
+        let values: Vec<f64> = kept.iter().map(value).collect();
+        assert_eq!(values, [1.0, 2.0, 3.0]);
+        assert!(kept.iter().all(|change| change.entity_id == native));
+        // What the bridged one recorded after the span is still its own.
+        let left: Vec<f64> = recorder.since(&bridged, since).iter().map(value).collect();
+        assert_eq!(left, [8.0]);
     }
 
     #[test]
