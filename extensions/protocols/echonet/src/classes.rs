@@ -144,6 +144,65 @@ impl Setting {
     }
 }
 
+/// What a number setting takes when set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    /// When not empty, the only values it takes between `min` and `max`.
+    pub only: &'static [u16],
+}
+
+impl Limits {
+    pub fn takes(&self, value: f64) -> bool {
+        (self.min..=self.max).contains(&value)
+            && ((value - self.min) % self.step).abs() < f64::EPSILON
+            && (self.only.is_empty() || self.only.iter().any(|only| f64::from(*only) == value))
+    }
+}
+
+const MITSUBISHI: u32 = 0x00_0006;
+
+/// What a number setting of a `maker`'s device takes when set. The specification allows more
+/// than many heaters take: Mitsubishi's EcoCute owner's manual (the 2022 S, P, W, B, C and N
+/// series, the SK376U among them) gives the ranges its remote controls offer.
+pub fn limits(class: u16, setting: &Setting, maker: Option<u32>) -> Option<Limits> {
+    let Control::Number { min, max, .. } = setting.control else {
+        return None;
+    };
+    let spec = Limits {
+        min,
+        max,
+        step: 1.0,
+        only: &[],
+    };
+    Some(match (maker, class, setting.epc) {
+        // 35 to 48 °C, 50 °C and 60 °C. Its remote also offers cold water only, whose code
+        // isn't known.
+        (Some(MITSUBISHI), WATER_HEATER, 0xD1) => Limits {
+            min: 35.0,
+            max: 60.0,
+            step: 1.0,
+            only: &[
+                35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 60,
+            ],
+        },
+        (Some(MITSUBISHI), WATER_HEATER, 0xD3) => Limits {
+            min: 35.0,
+            max: 48.0,
+            ..spec
+        },
+        (Some(MITSUBISHI), WATER_HEATER, 0xEE) => Limits {
+            min: 100.0,
+            max: 400.0,
+            step: 20.0,
+            only: &[],
+        },
+        _ => spec,
+    })
+}
+
 /// A setting's value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingValue {

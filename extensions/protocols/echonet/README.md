@@ -93,6 +93,12 @@ integration gives them.
 On the SK376U, `0xB6`, `0xC0`, `0xC7`, `0xCA`, `0xD1`, `0xD3`, `0xE3` and `0xEE` are controls;
 `0xC9`, `0xE5`, `0xE6` and `0xEA` are read-only. A command sets that one property alone.
 
+A Mitsubishi heater's numbers take what its remote control offers, from Mitsubishi's EcoCute
+owner's manual (the 2022 S, P, W, B, C and N series, the SK376U among them): supplied water
+35 to 48 °C, 50 °C or 60 °C; bath water 35 to 48 °C; bath volume 100 to 400 L in steps of 20 L.
+The same manual explains why hot water remaining can be more than the tank holds: the heater
+counts hot water as the amount it makes once mixed with cold water at the tap.
+
 ### Solar power generation (`0x0279`)
 
 | Property | Sensor | Unit |
