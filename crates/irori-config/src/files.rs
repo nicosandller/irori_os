@@ -831,10 +831,10 @@ fn preamble(file: File) -> String {
              # Each key is `<protocol>/<the protocol's own id for the entity>`."
         }
         File::Gone => {
-            "Devices their own extension said were gone, without you removing them. Each keeps\n\
-             # its name, room, floorplan spot and history until it comes back, you forget it\n\
-             # (Forget now on the Devices page), or 30 days pass. Deleting a table by hand forgets\n\
-             # nothing: the device is only no longer listed, and its rows and history stay."
+            "Devices removed by their extension, not by a user. Each retains its name, room,\n\
+             # floorplan position and history until it is reported again, a user selects Forget\n\
+             # now on the Devices page, or 30 days pass. Deleting a table here deletes nothing:\n\
+             # the device is no longer listed, and its settings and history remain."
         }
         File::Secrets | File::Home | File::Users => {
             unreachable!("this file has its own preamble")

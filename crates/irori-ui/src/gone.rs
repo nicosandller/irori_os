@@ -28,14 +28,15 @@ pub fn GoneDevices() -> impl IntoView {
                     <section class="gone" aria-label="Gone">
                         <h4>
                             {format!(
-                                "{count} device{} gone",
-                                if count == 1 { "" } else { "s" }
+                                "{count} device{} removed by {}",
+                                if count == 1 { "" } else { "s" },
+                                if count == 1 { "its extension" } else { "their extensions" }
                             )}
                         </h4>
                         <p class="muted small">
-                            "Their extension stopped reporting them without you removing them. "
-                            "Irori keeps their names, rooms, floorplan spots and history: if one "
-                            "comes back, it's in your home again as it was."
+                            "These devices were removed by their extension, not by a user. Irori "
+                            "retains their names, rooms, floorplan positions and history. A device "
+                            "that is reported again is restored with its previous settings."
                         </p>
                         <ul class="gone-list">
                             {all
@@ -61,11 +62,11 @@ pub fn GoneDevices() -> impl IntoView {
                                                 <strong>{device.name.to_string()}</strong>
                                                 <span class="muted small">
                                                     {format!(
-                                                        " · {by} said it was gone {removed}"
+                                                        " · Removed by {by}, {removed}"
                                                     )}
                                                 </span>
                                                 <div class="muted small">
-                                                    {format!("Kept until {until}")}
+                                                    {format!("Deleted automatically on {until}")}
                                                 </div>
                                             </div>
                                             <button
@@ -120,13 +121,13 @@ fn Forget(device: GoneDevice, #[prop(into)] on_close: Callback<()>) -> impl Into
         >
             <div class="confirm">
                 <p>
-                    "Irori deletes everything it kept about it — its name, room, spot on the "
-                    "floorplan and history. This can't be undone."
+                    "This permanently deletes the device's name, room, floorplan position and "
+                    "history. This cannot be undone."
                 </p>
                 <p class="muted small">
-                    "If its extension finds it again, it's listed under "
+                    "If its extension reports the device again, it appears under "
                     <strong>"+ Add device"</strong>
-                    " like a new device."
+                    " as a new device."
                 </p>
                 {move || trouble.get().map(|why| view! { <p class="why" role="alert">{why}</p> })}
                 <div class="confirm-actions">

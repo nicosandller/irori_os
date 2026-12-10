@@ -1374,7 +1374,7 @@ async fn remove_device(
             // Back in the home meanwhile: nothing was forgotten, and Remove is how it goes now.
             Ok(false) => refused(
                 StatusCode::CONFLICT,
-                format!("`{id}` is back in your home, so nothing was forgotten"),
+                format!("device `{id}` is in the home again and was not deleted"),
             ),
             Err(e) => edit_failed(e),
         };
