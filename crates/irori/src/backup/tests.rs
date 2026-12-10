@@ -840,3 +840,53 @@ fn an_older_home_is_brought_up_to_date_in_a_copy() -> anyhow::Result<()> {
     assert!(left.is_empty(), "{left:?}");
     Ok(())
 }
+
+/// A backup never holds packages, models, the CLI's pointer or a setup code, so a restore doesn't
+/// take them from one either: a crafted archive could otherwise replace an installed extension's
+/// binary, point the CLI at another server, or plant a setup code its maker knows.
+#[test]
+fn a_restore_takes_nothing_a_backup_never_writes() -> anyhow::Result<()> {
+    let tmp = home()?;
+    let (config, data) = paths(&tmp);
+    let tree = tmp.path().join("crafted");
+    fs::create_dir_all(tree.join("data/extensions/demo"))?;
+    fs::write(tree.join("data/extensions/demo/bin"), "planted")?;
+    fs::create_dir_all(tree.join("data/ollama"))?;
+    fs::write(tree.join("data/ollama/model"), "planted")?;
+    // In capitals: on a disk that ignores case they would land on the real names.
+    fs::write(tree.join("data/CLI.URL"), "http://elsewhere:1")?;
+    fs::write(tree.join("data/Setup.Code"), "AAAA-AAAA-AAAA")?;
+    fs::create_dir_all(tree.join("data/extension-data/zigbee"))?;
+    fs::write(tree.join("data/extension-data/zigbee/key"), "restored")?;
+    let parts = Parts {
+        settings: false,
+        extensions: true,
+        state: false,
+        history: false,
+        activity: false,
+    };
+    put_back(&tree, &config, &data, parts)?;
+    assert_eq!(fs::read_to_string(data.join("extensions/demo/bin"))?, "big");
+    assert_eq!(fs::read_to_string(data.join("ollama/model"))?, "huge");
+    assert_eq!(
+        fs::read_to_string(data.join("cli.url"))?,
+        "http://127.0.0.1:1"
+    );
+    // By the names in the folder, not by asking for them: a disk that ignores case would say
+    // `CLI.URL` is there when it means `cli.url`.
+    let names = fs::read_dir(&data)?
+        .map(|item| Ok(item?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for planted in ["setup.code", "Setup.Code", "CLI.URL"] {
+        assert!(
+            !names.iter().any(|name| name == planted),
+            "{planted} in {names:?}"
+        );
+    }
+    // What a backup does hold still comes back.
+    assert_eq!(
+        fs::read_to_string(data.join("extension-data/zigbee/key"))?,
+        "restored"
+    );
+    Ok(())
+}

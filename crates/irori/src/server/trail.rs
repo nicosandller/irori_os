@@ -96,6 +96,7 @@ pub const ACTIONS: &[(&str, &str, Log)] = &[
     ("POST", "/api/session", Now("sign_in")),
     ("DELETE", "/api/session", Now("sign_out")),
     ("POST", "/api/setup", Now("owner_set_up")),
+    ("POST", "/api/setup/code", Now("setup_code_given")),
     ("POST", "/api/users", Now("person_added")),
     ("PATCH", "/api/users/{id}", Now("person_changed")),
     ("DELETE", "/api/users/{id}", Now("person_removed")),
@@ -115,6 +116,7 @@ pub const ACTIONS: &[(&str, &str, Log)] = &[
     ("POST", "/api/devices/add", Later("devices_added")),
     ("PATCH", "/api/devices/{id}", Later("device_changed")),
     ("DELETE", "/api/devices/{id}", Later("device_removed")),
+    ("POST", "/api/devices/{id}/handover", Later("device_handed_over")),
     ("PATCH", "/api/entities/{id}", Later("entity_changed")),
     ("PUT", "/api/extensions/{id}/secrets", Later("extension_secret_given")),
     ("POST", "/api/extensions/{id}/layout", Later("layout_brought_over")),
@@ -231,7 +233,13 @@ pub async fn record(
         }
     };
     let actor = notes.actor.unwrap_or(AuditActor::Nobody);
-    if matches!(actor, AuditActor::Nobody) && !matches!(action, "sign_in" | "owner_set_up") {
+    if matches!(actor, AuditActor::Nobody)
+        && !matches!(action, "sign_in" | "owner_set_up" | "setup_code_given")
+    {
+        return;
+    }
+    // Codes sent while their sender waits out the wrong ones: only the wrong ones are kept.
+    if action == "setup_code_given" && status == StatusCode::TOO_MANY_REQUESTS {
         return;
     }
     let outcome = notes.outcome.unwrap_or_else(|| outcome_of(status));
@@ -249,7 +257,7 @@ pub async fn record(
         .or_else(|| (log == Log::Row("change")).then(|| format!("{method} {pattern}")));
     row.context_id = notes.context_id;
     // Where from, for the rows that are about getting in or being turned away.
-    if matches!(action, "sign_in" | "owner_set_up") || outcome != Outcome::Ok {
+    if matches!(action, "sign_in" | "owner_set_up" | "setup_code_given") || outcome != Outcome::Ok {
         row.client = notes.client.map(|ip| ip.to_string());
     }
     match log {

@@ -93,8 +93,8 @@ for a command too, and **before** anything is said about who may send it, or "on
 install an update" would confirm that the update exists. 403 stays for things that exist for them
 and are not theirs to change (setup), and for the addresses of §2.3, which are not secret.
 
-An open home (nobody has a password yet, `config.md` §3.10) has no one to limit; everybody is the
-owner there, as before.
+An open home (nobody has a password yet, `config.md` §3.10) has no one to limit; whoever has its
+setup code is the owner there (`api.md` §1.1).
 
 ### 2.1 Commands only an owner sends
 

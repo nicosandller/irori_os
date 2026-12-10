@@ -36,6 +36,8 @@ pub fn what(entry: &AuditEntry) -> String {
         "sign_out" => "signed out".to_owned(),
         "owner_set_up" if ok => "set the home up".to_owned(),
         "owner_set_up" => "tried to set the home up again".to_owned(),
+        "setup_code_given" if ok => "gave the setup code".to_owned(),
+        "setup_code_given" => "gave a wrong setup code".to_owned(),
         "person_added" => format!("added {detail}"),
         // What was changed is the point of the row: the role, the rooms, the name.
         "person_changed" if detail.is_empty() => named("changed"),
@@ -66,6 +68,7 @@ pub fn what(entry: &AuditEntry) -> String {
         "devices_added" => format!("{} ({detail})", named("added the found devices of")),
         "device_changed" => named("changed the device"),
         "device_removed" => named("removed the device"),
+        "device_handed_over" => named("handed over the device"),
         "entity_changed" => named("changed"),
         "extension_secret_given" => named("gave a secret to"),
         "layout_brought_over" if detail.is_empty() => named("brought over the rooms and floors of"),

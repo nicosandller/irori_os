@@ -65,6 +65,31 @@ pub fn seg(id: &str) -> Result<String, String> {
     Ok(encode(id))
 }
 
+/// The setup code to send: the one given, else the one in the data directory `cli.url` was
+/// read from. Never a file's code with `--url`: that would hand this home's code to whatever
+/// server the URL names.
+pub fn setup_code(remote: &Remote) -> Option<String> {
+    if let Some(code) = remote
+        .setup_code
+        .as_ref()
+        .filter(|code| !code.trim().is_empty())
+    {
+        return Some(code.clone());
+    }
+    if remote.url.is_some() {
+        return None;
+    }
+    let dir = match &remote.data {
+        Some(data) => data.clone(),
+        None if Path::new("./data/cli.url").is_file() => PathBuf::from("./data"),
+        None => return None,
+    };
+    fs::read_to_string(dir.join("setup.code"))
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|code| !code.is_empty())
+}
+
 pub fn connect(remote: &Remote) -> Result<Link, String> {
     open(remote, true).map(|(client, json, yes)| Link { client, json, yes })
 }
@@ -72,7 +97,7 @@ pub fn connect(remote: &Remote) -> Result<Link, String> {
 /// `use_token` is false for `login`, which must not send a bearer token at the sign-in.
 pub fn open(remote: &Remote, use_token: bool) -> Result<(Client, bool, bool), String> {
     let origin = resolve_origin(remote.url.as_deref(), remote.data.as_deref())?;
-    let mut builder = trusting(remote, &origin)?;
+    let mut builder = trusting(remote, &origin)?.setup_code(setup_code(remote));
     if use_token {
         if let Some(token) = remote.token.as_ref().filter(|token| !token.is_empty()) {
             builder = builder.bearer(token);
@@ -196,6 +221,41 @@ pub fn forget_session() -> Result<Option<SavedSession>, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn remote(url: Option<&str>, data: Option<&Path>, code: Option<&str>) -> Remote {
+        Remote {
+            url: url.map(str::to_owned),
+            token: None,
+            setup_code: code.map(str::to_owned),
+            data: data.map(Path::to_path_buf),
+            insecure: false,
+            ca: None,
+            json: false,
+            yes: false,
+        }
+    }
+
+    #[test]
+    fn the_setup_code_is_read_only_for_the_server_whose_files_these_are() {
+        let dir = std::env::temp_dir().join(format!("irori-setup-code-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("setup.code"), "ABCD-EFGH-JKMN\n").unwrap();
+        assert_eq!(
+            setup_code(&remote(None, Some(&dir), None)).as_deref(),
+            Some("ABCD-EFGH-JKMN")
+        );
+        // Another server is never sent this one's code.
+        assert_eq!(
+            setup_code(&remote(Some("http://10.0.0.8:8480"), Some(&dir), None)),
+            None
+        );
+        // One given is sent wherever.
+        assert_eq!(
+            setup_code(&remote(Some("http://10.0.0.8:8480"), None, Some("WXYZ"))).as_deref(),
+            Some("WXYZ")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_session_is_only_for_the_server_it_came_from() {

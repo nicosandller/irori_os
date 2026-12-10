@@ -246,7 +246,8 @@ fn install_archive(archive: &Path, dest: &Path) -> Result<(), String> {
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        run_to_file("tar", &["-xzOf", archive, name], &out)?;
+        // `--`: a member name is never read as one of tar's options.
+        run_to_file("tar", &["-xzOf", archive, "--", name], &out)?;
         if let Some(mode) = modes.get(&normalized) {
             fs::set_permissions(&out, PermissionsExt::from_mode(*mode))
                 .map_err(|e| e.to_string())?;
@@ -308,6 +309,12 @@ fn tar_mode(line: &str) -> Option<u32> {
 /// slash (on a directory) rubbed off. Refuses anything that could escape `dest` — an absolute
 /// path, or a `..` or `.` component — because `tar -x` would happily follow both.
 fn checked_member(name: &str) -> Result<String, String> {
+    // A name tar could take for an option (`--to-command=…`). `--` keeps it a name anyway.
+    if name.starts_with('-') {
+        return Err(format!(
+            "the package tarball has a suspicious member `{name}`"
+        ));
+    }
     let normalized = name
         .strip_prefix("./")
         .unwrap_or(name)
@@ -1012,7 +1019,14 @@ mod tests {
 
     #[test]
     fn a_dot_dot_member_is_refused() {
-        for bad in ["../outside/x", "/etc/passwd", "a/../b", "a/./b"] {
+        for bad in [
+            "../outside/x",
+            "/etc/passwd",
+            "a/../b",
+            "a/./b",
+            "--to-command=sh",
+            "--checkpoint-action=exec=sh",
+        ] {
             let err = checked_member(bad)
                 .expect_err("the member must be refused")
                 .contains("suspicious");

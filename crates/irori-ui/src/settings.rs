@@ -239,6 +239,9 @@ pub fn Settings() -> impl IntoView {
         </crate::start::Hero>
 
         {move || trouble.get().map(|why| view! { <p class="banner">{why}</p> })}
+        // What Irori lost by falling behind in the last day. Beside the System row, so only for
+        // whoever sees that; nothing at all in a home that kept up (issue #97).
+        {move || (!limited()).then(|| view! { <crate::behind::Notice /> })}
 
         <div class="settings-table">
             {move || (!limited()).then(|| row(
