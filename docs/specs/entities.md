@@ -219,7 +219,7 @@ what automations compare (`on()`, `num()`, `text()`, a state trigger's `to`, [ru
 | | `target_temperature_range` | bool | `false` | Takes a range: heats below `target_temp_low`, cools above `target_temp_high` |
 | | `target_humidity` | `{ min, max }` in % | absent | Takes a target humidity in this range |
 | | `fan_modes`, `swing_modes`, `preset_modes` | up to 256 distinct strings each | `[]` | E.g. `auto`/`low`/`high`; `off`/`vertical`; `eco`/`away`/`boost` |
-| `water_heater` | `operation_modes` | 1 or more of `off` \| `eco` \| `electric` \| `gas` \| `heat_pump` \| `high_demand` \| `performance` | **required** | The modes it can be put in |
+| `water_heater` | `operation_modes` | 1 or more of `off` \| `eco` \| `electric` \| `gas` \| `heat_pump` \| `high_demand` \| `performance`, or a mode the device names itself (lowercase letters, digits and `_`, starting with a letter, at most 48 characters, such as an ECHONET Lite heater's `manual_heating`) | **required** | The modes it can be put in. A device whose modes aren't Home Assistant's names its own rather than borrow a name that misdescribes it |
 | | `min_temp`, `max_temp`, `temp_step` | °C, as a climate entity's | **required** | |
 | | `target_temperature` | bool | `false` | Takes a target |
 | | `on_off` | bool | `false` | Has its own on and off apart from its modes. While switched off its mode reads `off`, even if `off` isn't among its modes |

@@ -974,7 +974,8 @@ pub fn capabilities(domain: &str, a: &Map<String, Value>) -> Result<Capabilities
             let listed = text_list(a.get("operation_list"));
             let modes: Vec<&str> = listed
                 .iter()
-                .filter_map(|mode| irori_types::WaterHeaterMode::parse(mode).map(|m| m.as_str()))
+                .filter(|mode| irori_types::WaterHeaterMode::parse(mode).is_some())
+                .map(String::as_str)
                 .collect();
             if modes.is_empty() {
                 return Err(Some(if listed.is_empty() {
