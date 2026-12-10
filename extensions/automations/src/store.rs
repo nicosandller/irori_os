@@ -258,21 +258,22 @@ impl Store {
     /// (or, for those it can't, record why) whether this stop gives warning or not: a crash, a
     /// kill, the power going (issue #93). Written whole each time, so a stop part-way through
     /// leaves the last good copy, and synced to the disk when `sync` says the power going
-    /// mustn't lose it. No runs, no file.
-    pub fn keep_running(&self, runs: &[SavedRun], sync: bool) {
+    /// mustn't lose it. No runs, no file. Answers whether it worked.
+    #[must_use]
+    pub fn keep_running(&self, runs: &[SavedRun], sync: bool) -> bool {
         let path = self.running_file();
         if runs.is_empty() {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            return match std::fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "couldn't clear the runs in progress");
+                    false
                 }
-            }
-            return;
+            };
         }
         let Ok(text) = serde_json::to_string(runs) else {
-            return;
+            return false;
         };
         let _ = std::fs::create_dir_all(&self.data_dir);
         let written = if sync {
@@ -283,8 +284,12 @@ impl Store {
                 .and_then(|()| std::fs::rename(&part, &path))
                 .map_err(|e| e.to_string())
         };
-        if let Err(error) = written {
-            tracing::warn!(path = %path.display(), %error, "couldn't keep the runs in progress");
+        match written {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "couldn't keep the runs in progress");
+                false
+            }
         }
     }
 
@@ -407,7 +412,15 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("couldn't write {}: {e}", writing.display()))?;
-    std::fs::rename(&writing, path).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+    std::fs::rename(&writing, path)
+        .map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
+    // The rename is only durable once the folder that holds the name is synced too.
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("couldn't sync {}: {e}", dir.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

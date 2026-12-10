@@ -2334,3 +2334,265 @@ fn runs_kept_before_they_could_be_resumed_are_recorded_as_interrupted() {
     );
     assert_eq!(done[0].finished_at, Some(at(200)));
 }
+
+#[test]
+fn a_join_carries_on_across_a_restart_and_one_that_timed_out_long_ago_is_overdue() {
+    // Motion goes straight to the join and, two hours later, along the slow path too. The join
+    // gives up after a minute and goes on by `timeout`.
+    let slow_join = || {
+        flow(serde_json::json!({
+            "id": "slow_join", "name": "Slow join",
+            "nodes": {
+                "motion": { "type": "trigger", "trigger": { "type": "state", "entity": MOTION, "to": true } },
+                "slow": { "type": "delay", "for": "2h" },
+                "both": { "type": "join", "mode": "all", "timeout": "1m" },
+                "on": { "type": "call", "service": "light.turn_on", "entity": LIGHT }
+            },
+            "wires": [["motion", "slow"], ["motion", "both"], ["slow", "both"], ["both", "on"], ["both:timeout", "on"]]
+        }))
+    };
+    let going = || {
+        let mut engine = engine_with(slow_join());
+        change(&mut engine, flag(MOTION, true, 10));
+        let (calls, _, _) = effects(&mut engine, at(10));
+        assert!(calls.is_empty(), "{calls:?}");
+        kept(&mut engine, at(20))
+    };
+
+    // Back before the join's minute is up: it times out when it always would have.
+    let mut engine = restarted(Some(slow_join()), home(true), going(), at(40));
+    assert!(effects(&mut engine, at(40)).0.is_empty());
+    engine.advance(at(70));
+    let (calls, _, _) = effects(&mut engine, at(70));
+    assert_eq!(calls, [(id(LIGHT), "light.turn_on".to_owned())]);
+    let record = &engine.in_progress()[0];
+    let join = record
+        .steps
+        .iter()
+        .find(|s| s.node.as_str() == "both" && s.port.is_some())
+        .expect("the join's step");
+    assert_eq!(join.port, Some(irori_flow_types::Port::Timeout));
+
+    // Back more than an hour after the join timed out: overdue, and it says it was the join.
+    let back = at(70 + 3601);
+    let mut engine = restarted(Some(slow_join()), home(true), going(), back);
+    let (calls, done, _) = effects(&mut engine, back);
+    assert!(calls.is_empty(), "{calls:?}");
+    assert_eq!(
+        done[0].outcome,
+        Some(Outcome::Aborted {
+            reason: AbortReason::Overdue
+        })
+    );
+    assert!(
+        done[0].steps.iter().any(|s| s
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("the join timed out"))),
+        "{:?}",
+        done[0].steps
+    );
+}
+
+#[test]
+fn a_run_resumed_twice_still_runs_each_step_once() {
+    let (mut engine, run) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    let back = at(10 + TWO_HOURS + 60);
+    // Restarted again while it waits for the light to come back.
+    let mut engine = restarted(Some(two_hours()), home(false), saved, back);
+    assert!(effects(&mut engine, back).0.is_empty());
+    let saved = kept(&mut engine, at(10 + TWO_HOURS + 70));
+    assert!(engine.take_effects().is_empty());
+
+    let again = at(10 + TWO_HOURS + 90);
+    let mut engine = restarted(Some(two_hours()), home(true), saved, again);
+    let (calls, done, _) = effects(&mut engine, again);
+    assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())]);
+    assert_eq!(done[0].run_id, run);
+    assert_eq!(done[0].outcome, Some(Outcome::Completed));
+    let path: Vec<&str> = done[0].steps.iter().map(|s| s.node.as_str()).collect();
+    assert_eq!(path, ["guests", "on", "later", "off"]);
+    let note = done[0].steps[2].note.clone().unwrap_or_default();
+    assert_eq!(note.matches("resumed after a restart").count(), 1, "{note}");
+}
+
+/// The home without the light: a flow that calls it can't arm.
+fn registry_without_light() -> MapRegistry {
+    let mut registry = registry();
+    registry.entities.remove(&id(LIGHT));
+    registry
+}
+
+#[test]
+fn a_run_waits_for_its_flow_to_arm_after_a_restart() {
+    let unarmed = || {
+        let flow = two_hours();
+        let problems = validate::check(&flow, &registry_without_light());
+        assert!(problems.iter().any(|p| p.is_error()));
+        vec![Arm { flow, problems }]
+    };
+    let armed = || {
+        let flow = two_hours();
+        let problems = validate::check(&flow, &registry());
+        vec![Arm { flow, problems }]
+    };
+
+    // It can't arm for a moment, then it can: the run goes on.
+    let (mut engine, run) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    let mut engine = Engine::new(Box::new(CountingIds::default()));
+    engine.load_states(home(true));
+    engine.set_flows(unarmed(), at(3000));
+    engine.resume(saved, at(3000));
+    engine.start(at(3000));
+    // Read again while still unarmed: still waiting.
+    engine.set_flows(unarmed(), at(3010));
+    let (_, done, _) = effects(&mut engine, at(3010));
+    assert!(done.is_empty(), "{done:?}");
+    engine.set_flows(armed(), at(3020));
+    assert!(effects(&mut engine, at(3020)).1.is_empty());
+    assert_eq!(engine.in_progress()[0].run_id, run);
+    engine.advance(at(10 + TWO_HOURS));
+    let (calls, done, _) = effects(&mut engine, at(10 + TWO_HOURS));
+    assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())]);
+    assert_eq!(done[0].outcome, Some(Outcome::Completed));
+
+    // It never arms: after the settle limit the run ends, saying why.
+    let (mut engine, _) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    let mut engine = Engine::new(Box::new(CountingIds::default()));
+    engine.load_states(home(true));
+    engine.set_flows(unarmed(), at(3000));
+    engine.resume(saved, at(3000));
+    engine.advance(at(3119));
+    assert!(effects(&mut engine, at(3119)).1.is_empty());
+    engine.advance(at(3120));
+    let (calls, done, _) = effects(&mut engine, at(3120));
+    assert!(calls.is_empty());
+    assert_eq!(
+        done[0].outcome,
+        Some(Outcome::Aborted {
+            reason: AbortReason::Interrupted
+        })
+    );
+    let note = done[0].steps[2].note.clone().unwrap_or_default();
+    assert!(note.contains("could not run within 2m"), "{note}");
+}
+
+#[test]
+fn a_resumed_step_that_falls_due_more_than_an_hour_late_is_overdue() {
+    // A board with no battery clock starts with about the time it stopped, so nothing looks
+    // late; then the network sets the clock six hours on.
+    let (mut engine, _) = two_hours_going();
+    let saved = kept(&mut engine, at(100));
+    let mut engine = restarted(Some(two_hours()), home(true), saved, at(110));
+    assert!(effects(&mut engine, at(110)).1.is_empty());
+    let set = at(10 + TWO_HOURS + 6 * 3600);
+    engine.advance(set);
+    let (calls, done, _) = effects(&mut engine, set);
+    assert!(calls.is_empty(), "{calls:?}");
+    assert_eq!(
+        done[0].outcome,
+        Some(Outcome::Aborted {
+            reason: AbortReason::Overdue
+        })
+    );
+    let note = done[0].steps[2].note.clone().unwrap_or_default();
+    assert!(note.contains("Overdue: the delay ended"), "{note}");
+}
+
+/// The door (the motion sensor here) open for 5 minutes: the light comes on, and goes off
+/// when it closes.
+fn door(mode: serde_json::Value) -> Flow {
+    flow(serde_json::json!({
+        "id": "door", "name": "Door", "mode": mode,
+        "nodes": {
+            "open": { "type": "trigger", "trigger": { "type": "state", "entity": MOTION, "to": true, "for": "5m" } },
+            "on": { "type": "call", "service": "light.turn_on", "entity": LIGHT },
+            "shut": { "type": "wait", "until": { "type": "state", "entity": MOTION, "is": false }, "timeout": "1h" },
+            "off": { "type": "call", "service": "light.turn_off", "entity": LIGHT }
+        },
+        "wires": [["open", "on"], ["on", "shut"], ["shut:matched", "off"], ["shut:timeout", "off"]]
+    }))
+}
+
+#[test]
+fn a_firing_only_the_restart_caused_doesnt_start_a_second_run_in_any_mode() {
+    for mode in [
+        serde_json::json!("single"),
+        serde_json::json!("restart"),
+        serde_json::json!({ "type": "parallel", "max": 4 }),
+        serde_json::json!({ "type": "queued", "max": 4 }),
+    ] {
+        let mut engine = engine_with(door(mode.clone()));
+        change(&mut engine, flag(MOTION, true, 1));
+        engine.advance(at(301));
+        let (calls, _, _) = effects(&mut engine, at(301));
+        assert_eq!(calls, [(id(LIGHT), "light.turn_on".to_owned())], "{mode}");
+        let run = engine.in_progress()[0].run_id.clone();
+        let saved = kept(&mut engine, at(400));
+
+        // Irori restarts; the door sensor comes back still open, so its hold counts again.
+        let mut states = home(true);
+        states[0] = flag(MOTION, true, 1);
+        states[0].availability = Availability::Unavailable;
+        let mut engine = restarted(Some(door(mode.clone())), states, saved, at(410));
+        let _ = effects(&mut engine, at(410));
+        let mut back = flag(MOTION, true, 1);
+        back.last_updated = at(420);
+        change(&mut engine, back);
+        engine.advance(at(420 + 300));
+        let (calls, done, misses) = effects(&mut engine, at(720));
+        assert!(calls.is_empty(), "{mode}: no second \"on\": {calls:?}");
+        assert!(
+            done.is_empty(),
+            "{mode}: the resumed run isn't superseded: {done:?}"
+        );
+        assert!(
+            misses.iter().any(|m| m.kind == NearMissKind::Dropped
+                && m.message
+                    .contains("only because it came back after a restart")),
+            "{mode}: {misses:?}"
+        );
+
+        // The door closes: the light goes off once, from the resumed run.
+        change(&mut engine, flag(MOTION, false, 800));
+        let (calls, done, _) = effects(&mut engine, at(800));
+        assert_eq!(calls, [(id(LIGHT), "light.turn_off".to_owned())], "{mode}");
+        assert_eq!(done.len(), 1, "{mode}");
+        assert_eq!(done[0].run_id, run);
+        assert_eq!(done[0].outcome, Some(Outcome::Completed));
+        assert!(engine.idle(), "{mode}: nothing queued behind it");
+    }
+}
+
+#[test]
+fn a_startup_trigger_doesnt_supersede_a_resumed_run() {
+    let at_start = flow(serde_json::json!({
+        "id": "at_start", "name": "At start", "mode": "restart",
+        "nodes": {
+            "start": { "type": "trigger", "trigger": { "type": "startup" } },
+            "later": { "type": "delay", "for": "2h" },
+            "off": { "type": "call", "service": "light.turn_off", "entity": LIGHT }
+        },
+        "wires": [["start", "later"], ["later", "off"]]
+    }));
+    let mut engine = engine_with(at_start.clone());
+    engine.start(at(0));
+    let _ = effects(&mut engine, at(0));
+    let run = engine.in_progress()[0].run_id.clone();
+    let saved = kept(&mut engine, at(100));
+
+    let mut engine = restarted(Some(at_start), home(true), saved, at(200));
+    let (calls, done, misses) = effects(&mut engine, at(200));
+    assert!(calls.is_empty() && done.is_empty(), "{calls:?} {done:?}");
+    assert_eq!(engine.in_progress().len(), 1);
+    assert_eq!(engine.in_progress()[0].run_id, run);
+    assert!(
+        misses.iter().any(|m| m
+            .message
+            .contains("A resumed run of this flow is in progress")),
+        "{misses:?}"
+    );
+}

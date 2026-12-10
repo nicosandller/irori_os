@@ -325,6 +325,9 @@ async fn a_waiting_run_carries_on_across_a_stop() {
             .await
     );
     calls.recv().await.expect("the light is asked to come on");
+    // On disk as calling by the time the call reaches the core.
+    let kept = std::fs::read_to_string(&running).expect("kept on disk");
+    assert!(kept.contains("\"doing\":\"call\""), "{kept}");
     let (call_id, result) = answers.recv().await.expect("the call's answer");
     service
         .engine
@@ -365,6 +368,74 @@ async fn a_waiting_run_carries_on_across_a_stop() {
     assert!(service.engine.idle());
     assert_eq!(service.store.runs(&flow).len(), 1);
     assert!(!running.exists());
+}
+
+/// A run kept waiting whose next save fails doesn't send its call: the file still shows it
+/// waiting, and a restart would make the call again (issue #93).
+#[tokio::test]
+async fn a_call_isnt_sent_when_its_runs_progress_couldnt_be_saved() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir_all(dir.path().join("flows")).expect("mkdir");
+    std::fs::write(
+        dir.path().join("flows/soon.json"),
+        serde_json::json!({
+            "id": "soon", "name": "Soon",
+            "nodes": {
+                "motion": { "type": "trigger", "trigger": { "type": "state", "entity": MOTION, "to": true } },
+                "later": { "type": "delay", "for": "1s" },
+                "on": { "type": "call", "service": "light.turn_on", "entity": LIGHT }
+            },
+            "wires": [["motion", "later"], ["later", "on"]]
+        })
+        .to_string(),
+    )
+    .expect("wrote the flow");
+    let flow: irori_types::RuleId = "soon".parse().expect("an id");
+    let running = dir.path().join("data/running.json");
+
+    let (core_end, engine_end) = tokio::io::duplex(1 << 20);
+    let (calls_tx, mut calls) = mpsc::unbounded_channel();
+    tokio::spawn(fake_core(core_end, calls_tx));
+    let (read, write) = tokio::io::split(engine_end);
+    let (_, client, _incoming) = irori_protocol::engine::connect(read, write)
+        .await
+        .expect("connects");
+    let store = Store::open(dir.path().join("flows"), dir.path().join("data"));
+    let (mut service, _answers) = Service::start(client, store).await.expect("starts");
+
+    let mut moved = binary(MOTION, true);
+    moved.last_updated =
+        Timestamp::from_jiff(stamp().as_jiff() + jiff::SignedDuration::from_secs(1));
+    moved.last_changed = moved.last_updated;
+    assert!(
+        service
+            .incoming(Incoming::StateChanged {
+                entity_id: id(MOTION),
+                old_state: Some(Box::new(binary(MOTION, false))),
+                new_state: Box::new(moved),
+            })
+            .await
+    );
+    assert!(running.is_file(), "kept waiting at the delay");
+
+    // The disk stops taking the file: a folder where it goes refuses the rename.
+    std::fs::remove_file(&running).expect("removed");
+    std::fs::create_dir_all(running.join("in_the_way")).expect("a folder in the way");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    service.engine.advance(irori_engine_automations::now());
+    service.apply_effects();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(calls.try_recv().is_err(), "the light isn't asked");
+    let runs = service.store.runs(&flow);
+    let call = runs[0]
+        .steps
+        .iter()
+        .find_map(|step| step.call.as_ref())
+        .expect("the call's step");
+    assert!(
+        matches!(&call.result, Some(Err(e)) if e.contains("could not save")),
+        "{call:?}"
+    );
 }
 
 #[tokio::test]

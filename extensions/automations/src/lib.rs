@@ -71,6 +71,9 @@ pub struct Service {
     /// The engine's [`Engine::progress`] when the runs in progress were last kept on disk:
     /// `None` until they first are.
     kept: Option<u64>,
+    /// Whether the runs kept at the last stop have been taken back. Nothing is kept before:
+    /// that would replace the file still to be read.
+    taken_back: bool,
     /// The runs in progress that have been kept waiting: what a restart could resume, so what
     /// has to reach the disk before their next call goes out.
     kept_waiting: BTreeSet<ContextId>,
@@ -265,6 +268,7 @@ impl Service {
             waiting: BTreeSet::new(),
             calls,
             kept: None,
+            taken_back: false,
             kept_waiting: BTreeSet::new(),
             twins_underway: BTreeSet::new(),
             twins_reconciled: false,
@@ -272,8 +276,8 @@ impl Service {
             fetched_tx,
             fetched: Some(fetched),
         };
-        // The runs going when Irori last stopped. Read, not taken: the file is only rewritten
-        // once they're resumed or recorded, so a stop in between loses none of them.
+        // The runs going when Irori last stopped. Read, not taken: nothing is kept until they
+        // are taken back (`taken_back`), so a stop in between loses none of them.
         // One already on the record ended after it was last kept (a stop between the two
         // writes): it isn't taken back a second time.
         let kept: Vec<_> = service
@@ -302,6 +306,7 @@ impl Service {
             );
         }
         service.engine.resume(kept, now());
+        service.taken_back = true;
         service.engine.start(now());
         service.apply_effects();
         Ok((service, answers))
@@ -504,7 +509,8 @@ impl Service {
         }
         // Kept on each step a run takes, not each time a wait reads the home again.
         let progress = self.engine.progress();
-        if self.kept != Some(progress) {
+        let mut held = Vec::new();
+        if self.taken_back && self.kept != Some(progress) {
             let saved = self.engine.saved();
             // Synced only when it protects something: a run that is waiting (the power going
             // mustn't lose it), or one that waited and is now calling (an older copy would make
@@ -520,8 +526,28 @@ impl Service {
                     .filter(|run| run.waiting())
                     .map(|run| run.record.run_id.clone()),
             );
-            self.store.keep_running(&saved, sync);
-            self.kept = Some(progress);
+            if self.store.keep_running(&saved, sync) {
+                self.kept = Some(progress);
+            } else {
+                // Not kept: the file may still show a run that has been kept waiting as it was,
+                // so its call must not go out, or a restart would make it again. It fails
+                // instead, and the write is tried again at the next step.
+                let (stale, sent): (Vec<_>, Vec<_>) = calls
+                    .into_iter()
+                    .partition(|call| self.kept_waiting.contains(&call.1));
+                held = stale;
+                calls = sent;
+            }
+        }
+        for (call_id, ..) in &held {
+            self.engine.call_finished(
+                *call_id,
+                Err(
+                    "Irori could not save the run's progress to disk, so the call was not sent."
+                        .to_owned(),
+                ),
+                now(),
+            );
         }
         for (call_id, run_id, parent_id, entity, service, data) in calls {
             let client = self.client.clone();
@@ -534,6 +560,9 @@ impl Service {
                     .map_err(|e| e.to_string());
                 let _ = answers.send((call_id, result));
             });
+        }
+        if !held.is_empty() {
+            self.apply_effects();
         }
     }
 

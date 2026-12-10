@@ -27,6 +27,7 @@ use std::sync::Arc;
 use irori_flow_types::trace::{AbortReason, Outcome, RunRecord};
 use irori_flow_types::{Condition, Flow, Node, NodeId, Trigger, WaitUntil, Wire};
 use irori_rules::clock;
+use irori_types::RuleId;
 use irori_types::{Availability, ContextId, EntityId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -121,8 +122,22 @@ struct SavedJoin {
 pub(super) struct Settle {
     /// Entities its flow uses that aren't available yet.
     unavailable: BTreeSet<EntityId>,
+    /// Its flow is the same version but can't arm yet (an owner's access or the registry not
+    /// read yet): it waits for the flow to arm, as for an entity to come back.
+    unarmed: bool,
     /// What fell due, or falls due, before it's done settling.
     timers: Vec<(Timestamp, Timer)>,
+}
+
+impl Settle {
+    /// Whether it waits for its flow to arm.
+    pub(super) fn unarmed(&self) -> bool {
+        self.unarmed
+    }
+
+    fn done(&self) -> bool {
+        self.unavailable.is_empty() && !self.unarmed
+    }
 }
 
 impl Doing {
@@ -326,12 +341,10 @@ impl Engine {
                     AbortReason::Changed,
                     "the flow was edited while Irori was stopped".to_owned(),
                 )),
-                Some((Armed::Unarmed { reason }, _)) => Some((
-                    AbortReason::Interrupted,
-                    format!("the flow cannot run ({reason})"),
-                )),
-                Some((Armed::Armed, _)) => None,
+                // Not final: it may arm in a moment. The run waits for it in settle.
+                Some((Armed::Unarmed { .. } | Armed::Armed, _)) => None,
             };
+            let unarmed = loaded.is_some_and(|loaded| loaded.armed != Armed::Armed);
             if let Some((reason, why)) = refused {
                 self.not_resumed(record, reason, None, &format!("Not resumed: {why}."), now);
                 continue;
@@ -379,10 +392,7 @@ impl Engine {
             if let Some((at, step, what)) =
                 due.first().filter(|(at, _, _)| late_by(*at) > LATE_AT_MOST)
             {
-                let when = match self.eval.place() {
-                    Some(place) => format!("at {}", clock::wall(place, *at)),
-                    None => format!("at {at}"),
-                };
+                let when = self.when(*at);
                 let note = format!(
                     "Not resumed: {what} {when}, while Irori was stopped, {} before it \
                      restarted. The limit for a late run is {}.",
@@ -490,6 +500,7 @@ impl Engine {
             let run_id = run.record.run_id.clone();
             run.settle = Some(Settle {
                 unavailable,
+                unarmed,
                 timers,
             });
             self.runs.insert(run_id.clone(), run);
@@ -497,7 +508,7 @@ impl Engine {
                 .runs
                 .get(&run_id)
                 .and_then(|run| run.settle.as_ref())
-                .is_some_and(|settle| settle.unavailable.is_empty());
+                .is_some_and(Settle::done);
             if settled {
                 self.release(&run_id, now);
             } else {
@@ -555,7 +566,7 @@ impl Engine {
             .filter_map(|(id, run)| {
                 let settle = run.settle.as_mut()?;
                 settle.unavailable.remove(entity);
-                settle.unavailable.is_empty().then(|| id.clone())
+                settle.done().then(|| id.clone())
             })
             .collect();
         if done.is_empty() {
@@ -565,6 +576,127 @@ impl Engine {
             self.release(&run, now);
         }
         self.advance(now);
+    }
+
+    /// `flow` has just armed: a resumed run waiting for it may be done settling.
+    pub(super) fn flow_armed(&mut self, flow: &RuleId, now: Timestamp) {
+        let done: Vec<ContextId> = self
+            .runs
+            .iter_mut()
+            .filter(|(_, run)| &run.record.flow_id == flow)
+            .filter_map(|(id, run)| {
+                let settle = run.settle.as_mut()?;
+                settle.unarmed = false;
+                settle.done().then(|| id.clone())
+            })
+            .collect();
+        if done.is_empty() {
+            return;
+        }
+        for run in done {
+            self.release(&run, now);
+        }
+        self.advance(now);
+    }
+
+    /// A resumed run has settled as long as it may. One whose flow still can't arm ends here;
+    /// any other goes on without the entities that aren't back.
+    pub(super) fn settle_over(&mut self, run_id: &ContextId, now: Timestamp) {
+        let Some(run) = self.runs.get(run_id) else {
+            return;
+        };
+        if !run.settle.as_ref().is_some_and(Settle::unarmed) {
+            self.release(run_id, now);
+            return;
+        }
+        let reason = match self.flows.get(&run.record.flow_id).map(|l| &l.armed) {
+            Some(Armed::Unarmed { reason }) => reason.clone(),
+            _ => "it is not armed".to_owned(),
+        };
+        let why = format!(
+            "Not resumed: the flow could not run within {} of the restart ({reason}).",
+            span(SETTLE_AT_MOST)
+        );
+        let tokens: Vec<u32> = run.tokens.keys().copied().collect();
+        for token in tokens {
+            self.with_step(run_id, token, |step| {
+                step.note = Some(with_note(step.note.as_deref(), &why));
+                step.finished_at.get_or_insert(now);
+            });
+        }
+        self.finish(
+            run_id,
+            Some(Outcome::Aborted {
+                reason: AbortReason::Interrupted,
+            }),
+            now,
+        );
+    }
+
+    /// Whether a resumed run of `flow` is in progress: a firing that only the restart caused
+    /// doesn't start another (option B, `docs/specs/flows.md` §6.1).
+    pub(super) fn has_resumed_run(&self, flow: &RuleId) -> bool {
+        self.runs
+            .values()
+            .any(|run| &run.record.flow_id == flow && !run.resumed.is_empty())
+    }
+
+    /// A step of a resumed run falls due at `now` for what was due `at`. If that's later than
+    /// [`LATE_AT_MOST`] (the clock was set after the start, or it settled too long), the run
+    /// ends `overdue` here. Checked again here, not only at the start, because a board with no
+    /// battery clock can start with the wrong time.
+    pub(super) fn overdue_at(
+        &mut self,
+        run_id: &ContextId,
+        token: Option<u32>,
+        at: Timestamp,
+        what: &str,
+        now: Timestamp,
+    ) -> bool {
+        let late = now.as_jiff().duration_since(at.as_jiff());
+        let resumed = self
+            .runs
+            .get(run_id)
+            .is_some_and(|run| !run.resumed.is_empty());
+        if !resumed || late <= LATE_AT_MOST {
+            return false;
+        }
+        let why = format!(
+            "Overdue: {what} {}, {} before it could be handled. The limit for a late run is {}.",
+            self.when(at),
+            span(late),
+            span(LATE_AT_MOST)
+        );
+        if let Some(token) = token {
+            self.with_step(run_id, token, |step| {
+                step.note = Some(with_note(step.note.as_deref(), &why));
+                step.finished_at.get_or_insert(now);
+            });
+        }
+        self.finish(
+            run_id,
+            Some(Outcome::Aborted {
+                reason: AbortReason::Overdue,
+            }),
+            now,
+        );
+        true
+    }
+
+    /// Whether `run` was resumed and something due `at` is later than it may act at `now`.
+    pub(super) fn resumed_and_late(&self, run: &ContextId, at: Timestamp, now: Timestamp) -> bool {
+        self.runs
+            .get(run)
+            .is_some_and(|run| !run.resumed.is_empty())
+            && now.as_jiff().duration_since(at.as_jiff()) > LATE_AT_MOST
+    }
+
+    /// A moment in a trace note: the time at home, if the place is known.
+    fn when(&self, at: Timestamp) -> String {
+        match self.eval.place() {
+            Some(place) => format!("at {}", clock::wall(place, at)),
+            None => format!("at {at}"),
+        }
     }
 
     /// A kept run that doesn't go on: its record ends here, saying why on `step` (or the last
