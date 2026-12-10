@@ -683,7 +683,7 @@ impl Engine {
                 self.with_step(&run, token, |step| {
                     step.note = Some(resume::with_note(
                         step.note.as_deref(),
-                        "Irori stopped while this was under way; it isn't done again",
+                        "Irori stopped while this step was in progress. It is not repeated.",
                     ));
                 });
             }

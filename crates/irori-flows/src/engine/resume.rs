@@ -307,7 +307,7 @@ impl Engine {
                     record,
                     AbortReason::Interrupted,
                     None,
-                    "Irori stopped while this run was going",
+                    "Irori stopped while this run was in progress.",
                     now,
                 );
                 continue;
@@ -320,26 +320,20 @@ impl Engine {
                 )),
                 Some((Armed::Disabled, _)) => Some((
                     AbortReason::Disabled,
-                    "the flow was turned off while Irori was stopped".to_owned(),
+                    "the flow was disabled while Irori was stopped".to_owned(),
                 )),
                 Some((_, version)) if *version != record.version => Some((
                     AbortReason::Changed,
-                    "the flow was changed while Irori was stopped".to_owned(),
+                    "the flow was edited while Irori was stopped".to_owned(),
                 )),
                 Some((Armed::Unarmed { reason }, _)) => Some((
                     AbortReason::Interrupted,
-                    format!("the flow can't run now ({reason})"),
+                    format!("the flow cannot run ({reason})"),
                 )),
                 Some((Armed::Armed, _)) => None,
             };
             if let Some((reason, why)) = refused {
-                self.not_resumed(
-                    record,
-                    reason,
-                    None,
-                    &format!("{why}, so the run wasn't resumed"),
-                    now,
-                );
+                self.not_resumed(record, reason, None, &format!("Not resumed: {why}."), now);
                 continue;
             }
             let Some(flow) = loaded.map(|loaded| Arc::clone(&loaded.flow)) else {
@@ -351,8 +345,8 @@ impl Engine {
                     record,
                     AbortReason::Interrupted,
                     token.step,
-                    "Irori stopped while this was under way; it isn't done again, so the run \
-                     wasn't resumed",
+                    "Not resumed: Irori stopped while this step was in progress. Steps are not \
+                     repeated.",
                     now,
                 );
                 continue;
@@ -390,8 +384,8 @@ impl Engine {
                     None => format!("at {at}"),
                 };
                 let note = format!(
-                    "{what} {when}, while Irori was stopped, {} before it was back; a run goes \
-                     on at most {} late, so this one ended here",
+                    "Not resumed: {what} {when}, while Irori was stopped, {} before it \
+                     restarted. The limit for a late run is {}.",
                     span(late_by(*at)),
                     span(LATE_AT_MOST)
                 );

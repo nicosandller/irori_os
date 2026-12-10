@@ -2159,7 +2159,7 @@ fn a_delay_that_ended_while_stopped_goes_on_late_but_not_too_late() {
     );
     let note = done[0].steps[2].note.clone().unwrap_or_default();
     assert!(
-        note.contains("the delay ended") && note.contains("at most 1h late"),
+        note.contains("the delay ended") && note.contains("The limit for a late run is 1h."),
         "{note}"
     );
     assert!(engine.idle());
@@ -2203,8 +2203,8 @@ fn a_run_isnt_resumed_on_a_flow_that_changed_was_turned_off_or_deleted() {
     let mut off = two_hours();
     off.enabled = false;
     for (flow, reason, words) in [
-        (Some(edited), AbortReason::Changed, "changed"),
-        (Some(off), AbortReason::Disabled, "turned off"),
+        (Some(edited), AbortReason::Changed, "edited"),
+        (Some(off), AbortReason::Disabled, "disabled"),
         (None, AbortReason::Removed, "deleted"),
     ] {
         let (mut engine, _) = two_hours_going();
@@ -2215,7 +2215,7 @@ fn a_run_isnt_resumed_on_a_flow_that_changed_was_turned_off_or_deleted() {
         assert_eq!(done[0].outcome, Some(Outcome::Aborted { reason }));
         let note = done[0].steps[2].note.clone().unwrap_or_default();
         assert!(
-            note.contains(words) && note.contains("wasn't resumed"),
+            note.contains(words) && note.contains("Not resumed"),
             "{note}"
         );
     }
@@ -2246,7 +2246,7 @@ fn a_call_under_way_at_a_stop_is_never_made_again() {
         })
     );
     let note = done[0].steps[1].note.clone().unwrap_or_default();
-    assert!(note.contains("isn't done again"), "{note}");
+    assert!(note.contains("Steps are not repeated"), "{note}");
 
     // A stop with warning ends it as `shutdown`, and keeps nothing to resume.
     engine.shutdown(at(20));
