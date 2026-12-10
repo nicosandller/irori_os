@@ -27,6 +27,15 @@ enum Push {
     HangUp,
 }
 
+/// Which X.509 version the fake's certificate is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    /// What rcgen makes, and what the public authorities issue.
+    Three,
+    /// What real printers show: no `[0] version` field.
+    One,
+}
+
 #[derive(Debug)]
 pub struct Fake {
     pub port: u16,
@@ -37,6 +46,7 @@ pub struct Fake {
     /// What new connections are answered with: swapped by [`Fake::new_certificate`].
     config: Arc<Mutex<Arc<rustls::ServerConfig>>>,
     serial: String,
+    version: Version,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -48,7 +58,12 @@ impl Drop for Fake {
 
 impl Fake {
     pub async fn start(serial: &str, code: &str) -> Self {
-        let (config, fingerprint) = certified(serial);
+        Self::start_with(serial, code, Version::Three).await
+    }
+
+    /// A fake whose certificate is of this X.509 version.
+    pub async fn start_with(serial: &str, code: &str, version: Version) -> Self {
+        let (config, fingerprint) = certified(serial, version);
         let config = Arc::new(Mutex::new(config));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("a port");
         let port = listener.local_addr().expect("an address").port();
@@ -78,6 +93,7 @@ impl Fake {
             push,
             config,
             serial: serial.to_owned(),
+            version,
             task,
         }
     }
@@ -86,7 +102,7 @@ impl Fake {
     /// else at the printer's address would, and returns its fingerprint. Connections already
     /// open keep theirs.
     pub fn new_certificate(&self) -> String {
-        let (config, fingerprint) = certified(&self.serial);
+        let (config, fingerprint) = certified(&self.serial, self.version);
         *self.config.lock().expect("config") = config;
         fingerprint
     }
@@ -117,19 +133,99 @@ impl Fake {
 }
 
 /// A new self-signed certificate for `serial`, ready to serve, and its fingerprint.
-fn certified(serial: &str) -> (Arc<rustls::ServerConfig>, String) {
+fn certified(serial: &str, version: Version) -> (Arc<rustls::ServerConfig>, String) {
     let made = rcgen::generate_simple_self_signed(vec![serial.to_owned()]).expect("a cert");
-    let certificate = made.cert.der().clone();
+    let certificate = match version {
+        Version::Three => made.cert.der().to_vec(),
+        Version::One => version_one(made.cert.der()),
+    };
     let fingerprint = crate::link::fingerprint(&certificate);
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let signing = provider
+        .key_provider
+        .load_private_key(key)
+        .expect("a usable key");
+    // Not `with_single_cert`: it reads the certificate with webpki, which refuses version 1.
+    let certified = rustls::sign::CertifiedKey::new(vec![certificate.into()], signing);
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("the ring provider supports TLS")
         .with_no_client_auth()
-        .with_single_cert(vec![certificate], key)
-        .expect("a usable certificate");
+        .with_cert_resolver(Arc::new(Always(Arc::new(certified))));
     (Arc::new(config), fingerprint)
+}
+
+/// Answers every handshake with the same certificate.
+#[derive(Debug)]
+struct Always(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for Always {
+    fn resolve(
+        &self,
+        _hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// The same certificate without its `[0] version` field, which makes it version 1. Its own
+/// signature no longer matches, which nothing here checks: only the key, and that the
+/// handshake is signed with it.
+fn version_one(der: &[u8]) -> Vec<u8> {
+    let (outer, certificate) = split(der);
+    assert_eq!(outer, 0x30);
+    let (to_be_signed, rest) = certificate.split_at(element_len(certificate));
+    let (inner, fields) = split(to_be_signed);
+    assert_eq!(inner, 0x30);
+    assert_eq!(fields[0], 0xa0, "rcgen writes the version");
+    let fields = &fields[element_len(fields)..];
+    let mut body = encode(0x30, fields);
+    body.extend_from_slice(rest);
+    encode(0x30, &body)
+}
+
+/// A DER element's tag and contents. The tests' own certificates only.
+fn split(der: &[u8]) -> (u8, &[u8]) {
+    let (head, length) = header(der);
+    (der[0], &der[head..head + length])
+}
+
+/// The whole length of the first DER element in `der`.
+fn element_len(der: &[u8]) -> usize {
+    let (head, length) = header(der);
+    head + length
+}
+
+fn header(der: &[u8]) -> (usize, usize) {
+    match der[1] {
+        short @ 0..0x80 => (2, usize::from(short)),
+        long => {
+            let count = usize::from(long & 0x7f);
+            let length = der[2..2 + count]
+                .iter()
+                .fold(0, |length, byte| (length << 8) | usize::from(*byte));
+            (2 + count, length)
+        }
+    }
+}
+
+fn encode(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match contents.len() {
+        short @ 0..0x80 => out.push(short as u8),
+        long => {
+            let bytes: Vec<u8> = long
+                .to_be_bytes()
+                .into_iter()
+                .skip_while(|byte| *byte == 0)
+                .collect();
+            out.push(0x80 | bytes.len() as u8);
+            out.extend(bytes);
+        }
+    }
+    out.extend_from_slice(contents);
+    out
 }
 
 async fn session(

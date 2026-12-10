@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use crate::drive;
-use crate::fake::Fake;
+use crate::fake::{Fake, Version};
 use crate::link::{MOST_MESSAGE, Timing};
 use crate::settings::Settings;
 
@@ -232,6 +232,26 @@ async fn a_printer_is_described_and_a_partial_report_changes_only_what_it_names(
     assert_eq!(number(&states, "layer"), Some(13.0));
     assert_eq!(states.len(), 2, "{states:?}");
     assert_eq!(world.log.lock().expect("log").entities.len(), 10);
+    world.drive.abort();
+}
+
+/// Real printers show an X.509 version 1 certificate, which webpki refuses to read. The
+/// handshake is still checked against its key, and the printer is read as usual.
+#[tokio::test]
+async fn a_printer_showing_a_version_1_certificate_is_read() {
+    let fake = Fake::start_with(SERIAL, CODE, Version::One).await;
+    let world = world(settings(&fake, CODE, None), None).await;
+    until("the status request", || fake.requests() == 1).await;
+    fake.report(printing());
+    let states = world.states("unit0-slot2").await;
+    assert_eq!(text(&states, "state").as_deref(), Some("printing"));
+    let log = world.log.lock().expect("log");
+    assert_eq!(log.health, [Health::Running]);
+    assert_eq!(
+        log.stored,
+        [json!({ "serial": SERIAL, "fingerprint": fake.fingerprint })]
+    );
+    drop(log);
     world.drive.abort();
 }
 

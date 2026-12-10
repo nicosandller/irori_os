@@ -169,7 +169,12 @@ impl ServerCertVerifier for Pinned {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        signed_by(message, cert, dss, &self.provider.signature_verification_algorithms)
+        signed_by(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -178,7 +183,12 @@ impl ServerCertVerifier for Pinned {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        signed_by(message, cert, dss, &self.provider.signature_verification_algorithms)
+        signed_by(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -199,9 +209,9 @@ fn signed_by(
     dss: &rustls::DigitallySignedStruct,
     algorithms: &rustls::crypto::WebPkiSupportedAlgorithms,
 ) -> Result<HandshakeSignatureValid, rustls::Error> {
-    let (key_algorithm, key) = public_key(cert.as_ref()).ok_or(rustls::Error::InvalidCertificate(
-        rustls::CertificateError::BadEncoding,
-    ))?;
+    let (key_algorithm, key) = public_key(cert.as_ref()).ok_or(
+        rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding),
+    )?;
     let candidates = algorithms
         .mapping
         .iter()
