@@ -181,6 +181,8 @@ struct Nodes {
     searches: u32,
     /// Said once: a node was passed over because there are already `MAX_NODES`.
     full: bool,
+    /// Nodes found by the search, kept across restarts (`FOUND`) and asked directly.
+    remembered: Vec<SocketAddr>,
 }
 
 impl Nodes {
@@ -224,6 +226,14 @@ pub(crate) async fn drive(
     let receiver = tokio::spawn(receive(Arc::clone(&socket), frames_tx));
     let (events_tx, mut events) = mpsc::channel::<Event>(64);
     let mut nodes = Nodes::default();
+    // Nodes found before are asked directly as well as by the search: a gateway can ignore the
+    // multicast search for minutes after Irori restarts, and a device on Wi-Fi may never hear it.
+    if options.anyone {
+        nodes.remembered = remembered(&ctx).await;
+        nodes
+            .remembered
+            .retain(|addr| !options.search.contains(addr));
+    }
     let mut health = nodes.health(&options.known);
     ctx.set_health(health.clone()).await;
     // The first searches come quickly (now, after 10 s, after a minute), so a lost answer or a
@@ -253,7 +263,7 @@ pub(crate) async fn drive(
             () = tokio::time::sleep_until(next_search) => {
                 tid = tid.wrapping_add(1) | 0x8000;
                 let ask = Frame::get(tid, NODE_PROFILE, &[frame::epc::SELF_NODE_INSTANCES]).encode();
-                for target in &options.search {
+                for target in options.search.iter().chain(&nodes.remembered) {
                     if let Err(error) = socket.send_to(&ask, target).await {
                         tracing::warn!("ECHONET Lite search to {target} not sent: {error}");
                     }
@@ -295,6 +305,43 @@ pub(crate) async fn drive(
         entry.handle.abort();
     }
     outcome
+}
+
+/// Where the nodes found by the search are kept: a list of `ip:port`.
+const FOUND: &str = "found";
+
+/// The nodes found before, from the store: only local addresses, at most `MAX_NODES`.
+async fn remembered(ctx: &ProtocolContext) -> Vec<SocketAddr> {
+    let Ok(Some(serde_json::Value::Array(found))) = ctx.load(FOUND).await else {
+        return Vec::new();
+    };
+    found
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(|addr| addr.parse::<SocketAddr>().ok())
+        .filter(|addr| settings::is_lan_ip(addr.ip()))
+        .take(MAX_NODES)
+        .collect()
+}
+
+/// Keeps a node that was set up, so it is asked directly after a restart.
+async fn remember(ctx: &ProtocolContext, nodes: &mut Nodes, addr: SocketAddr) {
+    let set_up = nodes
+        .by_addr
+        .get(&addr)
+        .is_some_and(|entry| entry.setup.is_some());
+    if !set_up || nodes.remembered.contains(&addr) || nodes.remembered.len() >= MAX_NODES {
+        return;
+    }
+    nodes.remembered.push(addr);
+    let found: Vec<serde_json::Value> = nodes
+        .remembered
+        .iter()
+        .map(|addr| serde_json::Value::String(addr.to_string()))
+        .collect();
+    if let Err(error) = ctx.store(FOUND, serde_json::Value::Array(found)).await {
+        tracing::debug!("the ECHONET Lite nodes found couldn't be kept: {}", error.0);
+    }
 }
 
 /// A transaction ID to count from, different each run.
@@ -469,7 +516,10 @@ fn command(call: IncomingCall, nodes: &Nodes) {
 
 async fn apply(ctx: &ProtocolContext, nodes: &mut Nodes, event: Event) {
     match event {
-        Event::Ready { addr, setup } => ready(ctx, nodes, addr, setup).await,
+        Event::Ready { addr, setup } => {
+            ready(ctx, nodes, addr, setup).await;
+            remember(ctx, nodes, addr).await;
+        }
         Event::Read {
             addr,
             eoj,

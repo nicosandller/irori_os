@@ -63,6 +63,19 @@ async fn world_every(
     anyone: bool,
     search_every: Duration,
 ) -> World {
+    world_kept(search, poll, anyone, search_every, Kept::default()).await
+}
+
+/// What the extension stored, shared between worlds to stand for a restart.
+type Kept = Arc<Mutex<std::collections::BTreeMap<String, serde_json::Value>>>;
+
+async fn world_kept(
+    search: Vec<SocketAddr>,
+    poll: Duration,
+    anyone: bool,
+    search_every: Duration,
+    kept: Kept,
+) -> World {
     let (ctx, host) = irori_protocol::host::connect();
     let log = Arc::new(Mutex::new(Log::default()));
     let recorded = Arc::clone(&log);
@@ -100,10 +113,15 @@ async fn world_every(
                 | host::Op::SetActionOpen(_, _)
                 | host::Op::SetAvailableActions(_)
                 | host::Op::SetNetworks(_) => {}
-                host::Op::Load(_, reply) => {
-                    let _ = reply.send(Ok(None));
+                host::Op::Load(key, reply) => {
+                    let _ = reply.send(Ok(kept.lock().expect("kept").get(&key).cloned()));
                 }
-                host::Op::Store(_, _, reply) => {
+                host::Op::Store(key, value, reply) => {
+                    let mut kept = kept.lock().expect("kept");
+                    match value {
+                        Some(value) => kept.insert(key, value),
+                        None => kept.remove(&key),
+                    };
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -539,6 +557,37 @@ async fn a_node_that_announces_itself_is_read_only_while_searching() {
     let generating = key(&id, home::SOLAR, "generating");
     open.states(std::slice::from_ref(&generating)).await;
     open.shutdown().await;
+}
+
+/// A node found once is asked directly after a restart, without the search reaching it.
+#[tokio::test]
+async fn a_node_found_before_is_asked_after_a_restart() {
+    let id = fake::identification(0x0B, 0x1E);
+    let solar = fake::start(id.clone(), home::solar()).await;
+    let kept = Kept::default();
+    let generating = key(&id, home::SOLAR, "generating");
+    let first = world_kept(
+        vec![solar.address],
+        Duration::from_millis(200),
+        true,
+        Duration::from_millis(400),
+        Arc::clone(&kept),
+    )
+    .await;
+    first.states(std::slice::from_ref(&generating)).await;
+    first.shutdown().await;
+
+    // Restarted with a search that reaches nothing.
+    let again = world_kept(
+        Vec::new(),
+        Duration::from_millis(200),
+        true,
+        Duration::from_millis(400),
+        Arc::clone(&kept),
+    )
+    .await;
+    again.states(std::slice::from_ref(&generating)).await;
+    again.shutdown().await;
 }
 
 /// A device that only announces a value changing, never answering the search, is still found.
