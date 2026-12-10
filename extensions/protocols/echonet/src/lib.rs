@@ -229,7 +229,9 @@ pub(crate) async fn drive(
     // The first searches come quickly (now, after 10 s, after a minute), so a lost answer or a
     // device still starting doesn't mean a five-minute wait; then every `search_every`.
     let mut next_search = tokio::time::Instant::now();
-    let mut tid: u16 = 0x8000;
+    // A gateway ignores a search whose transaction ID it saw recently, and a restart counting
+    // from the same number again would repeat the last run's: each run starts somewhere new.
+    let mut tid: u16 = random_tid() | 0x8000;
     // When a search was asked for, the scheduled one it went ahead of.
     let mut resume: Option<tokio::time::Instant> = None;
     ctx.set_available_actions(vec![SEARCH_ACTION.to_owned()])
@@ -293,6 +295,14 @@ pub(crate) async fn drive(
         entry.handle.abort();
     }
     outcome
+}
+
+/// A transaction ID to count from, different each run.
+pub(crate) fn random_tid() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    // `RandomState` is seeded randomly for each process: enough for this, with no new crate.
+    let hash = std::hash::RandomState::new().build_hasher().finish();
+    (hash & 0xFFFF) as u16
 }
 
 /// Anything but a service call or the search action: this protocol has none of them.

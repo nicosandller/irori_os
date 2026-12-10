@@ -163,7 +163,7 @@ impl Node {
         let node = Self {
             link,
             timing,
-            tid: 0,
+            tid: crate::random_tid() & 0x7FFF,
             limits: BTreeMap::new(),
             held: VecDeque::new(),
             events,
@@ -397,7 +397,8 @@ impl Node {
     }
 
     fn next_tid(&mut self) -> u16 {
-        self.tid = self.tid.wrapping_add(1);
+        // Below 0x8000, which is the search's.
+        self.tid = self.tid.wrapping_add(1) & 0x7FFF;
         self.tid
     }
 
