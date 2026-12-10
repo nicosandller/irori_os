@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use irori_protocol::{
-    AvailabilityTarget, Health, IncomingCall, Protocol, ProtocolContext, ProtocolError,
+    AvailabilityTarget, Health, Incoming, IncomingCall, Protocol, ProtocolContext, ProtocolError,
     ServiceError,
 };
 use irori_types::{Availability, State, StateReport, UniqueId};
@@ -83,6 +83,8 @@ impl Protocol for Echonet {
 
 /// How often the network is searched again for devices that weren't there before.
 const SEARCH: Duration = Duration::from_secs(300);
+/// The manifest's action that searches now; also run when its Add device page opens.
+const SEARCH_ACTION: &str = "search";
 /// The waits after the first and second searches, before `SEARCH` takes over.
 const EARLY_SEARCHES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
 /// The most nodes read in one run.
@@ -228,13 +230,24 @@ pub(crate) async fn drive(
     // device still starting doesn't mean a five-minute wait; then every `search_every`.
     let mut next_search = tokio::time::Instant::now();
     let mut tid: u16 = 0x8000;
+    // When a search was asked for, the scheduled one it went ahead of.
+    let mut resume: Option<tokio::time::Instant> = None;
+    ctx.set_available_actions(vec![SEARCH_ACTION.to_owned()])
+        .await;
 
     let outcome = loop {
         tokio::select! {
-            call = ctx.next_call() => {
-                let Some(call) = call else { break Ok(()) };
-                command(call, &nodes);
-            }
+            incoming = ctx.next() => match incoming {
+                None => break Ok(()),
+                Some(Incoming::Call(call)) => command(call, &nodes),
+                Some(Incoming::Action(action)) if action.action_id == SEARCH_ACTION => {
+                    // A search now, then back to the schedule it interrupted.
+                    resume.get_or_insert(next_search);
+                    next_search = tokio::time::Instant::now();
+                    action.reply(Ok(()));
+                }
+                Some(other) => refuse(other),
+            },
             () = tokio::time::sleep_until(next_search) => {
                 tid = tid.wrapping_add(1) | 0x8000;
                 let ask = Frame::get(tid, NODE_PROFILE, &[frame::epc::SELF_NODE_INSTANCES]).encode();
@@ -242,6 +255,10 @@ pub(crate) async fn drive(
                     if let Err(error) = socket.send_to(&ask, target).await {
                         tracing::warn!("ECHONET Lite search to {target} not sent: {error}");
                     }
+                }
+                if let Some(scheduled) = resume.take() {
+                    next_search = scheduled;
+                    continue;
                 }
                 nodes.searches = nodes.searches.saturating_add(1);
                 let wait = EARLY_SEARCHES
@@ -276,6 +293,31 @@ pub(crate) async fn drive(
         entry.handle.abort();
     }
     outcome
+}
+
+/// Anything but a service call or the search action: this protocol has none of them.
+fn refuse(incoming: Incoming) {
+    match incoming {
+        Incoming::Call(_) => {}
+        Incoming::Action(action) => {
+            let why = format!("unknown action {}", action.action_id);
+            action.reply(Err(why));
+        }
+        Incoming::Unpair(unpair) => unpair.reply(Err("ECHONET Lite devices aren't paired".into())),
+        Incoming::Picture(asked) => asked.reply(Err("ECHONET Lite devices have no cameras".into())),
+        Incoming::Live(live) => live
+            .feed
+            .end(Some("ECHONET Lite devices have no cameras".into())),
+        Incoming::Talk(talk) => talk
+            .line
+            .end(Some("ECHONET Lite devices have no cameras".into())),
+        Incoming::Ask(ask) => ask.reply(Err("ECHONET Lite answers no questions".into())),
+        Incoming::History(history) => {
+            history.reply(Err("ECHONET Lite keeps no history".into()));
+        }
+        // Never sent: its manifest doesn't say `tidies_up`.
+        Incoming::Removing(removing) => removing.reply(Ok(())),
+    }
 }
 
 /// Reads every datagram on the port; only a frame from the local network goes on.

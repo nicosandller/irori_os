@@ -785,6 +785,33 @@ fn ProtocolStep(id: ExtensionId, #[prop(into)] on_back: Callback<()>) -> impl In
     // nearby, as SwitchBot does over Bluetooth: known once the catalog answers, and asked again
     // whenever the extension restarts, which is what saving its settings does.
     let account = RwSignal::new(true);
+    // An action the protocol wants run when this page opens (ECHONET Lite's search): once, as
+    // soon as the protocol says it's usable.
+    {
+        let id = id.clone();
+        let fired = StoredValue::new(false);
+        Effect::new(move |_| {
+            if fired.get_value() {
+                return;
+            }
+            let Some(action_id) = extension.with(|e| {
+                e.as_ref().and_then(|e| {
+                    e.actions
+                        .iter()
+                        .find(|a| a.on_open && e.available_actions.contains(&a.id))
+                        .map(|a| a.id.clone())
+                })
+            }) else {
+                return;
+            };
+            fired.set_value(true);
+            let id = id.clone();
+            spawn_local(async move {
+                // Nothing to show if it fails: the button is still there to press.
+                let _ = crate::api::trigger_action(&id, &action_id).await;
+            });
+        });
+    }
     let cloud_class =
         move || extension.with(|e| e.as_ref().is_some_and(|e| is_cloud(&e.iot_class)));
     let restarts = Memo::new(move |_| {

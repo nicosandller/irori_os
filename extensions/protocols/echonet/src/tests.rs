@@ -17,7 +17,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::fake::{self, Fake, home};
-use crate::frame::{Eoj, Property};
+use crate::frame::{self, Eoj, Property};
 use crate::node::Timing;
 use crate::{Options, drive};
 
@@ -31,6 +31,7 @@ struct Log {
 
 struct World {
     calls: mpsc::Sender<IncomingCall>,
+    actions: mpsc::Sender<irori_protocol::IncomingAction>,
     reports: Reports,
     log: Arc<Mutex<Log>>,
     asked: AtomicU32,
@@ -53,6 +54,15 @@ async fn world(fakes: &[&Fake]) -> World {
 }
 
 async fn world_with(search: Vec<SocketAddr>, poll: Duration, anyone: bool) -> World {
+    world_every(search, poll, anyone, Duration::from_millis(400)).await
+}
+
+async fn world_every(
+    search: Vec<SocketAddr>,
+    poll: Duration,
+    anyone: bool,
+    search_every: Duration,
+) -> World {
     let (ctx, host) = irori_protocol::host::connect();
     let log = Arc::new(Mutex::new(Log::default()));
     let recorded = Arc::clone(&log);
@@ -104,7 +114,7 @@ async fn world_with(search: Vec<SocketAddr>, poll: Duration, anyone: bool) -> Wo
     let options = Options {
         poll,
         timing: FAST,
-        search_every: Duration::from_millis(400),
+        search_every,
         known: search.clone(),
         search,
         anyone,
@@ -114,6 +124,7 @@ async fn world_with(search: Vec<SocketAddr>, poll: Duration, anyone: bool) -> Wo
     let drive = tokio::spawn(drive(options, ctx, socket));
     World {
         calls: host.calls,
+        actions: host.actions,
         reports: host.reports,
         log,
         asked: AtomicU32::new(0),
@@ -619,6 +630,48 @@ async fn a_silent_node_is_asked_less_often() {
     // At most one poll every 300 ms (about 3 in a second), each up to three Gets, and the
     // search: far fewer than the 20 polls of a 50 ms interval.
     assert!(asked <= 12, "asked {asked} times while silent");
+    world.shutdown().await;
+}
+
+/// The Add device page's search: sent at once, however long until the next scheduled one.
+#[tokio::test]
+async fn the_search_action_searches_now() {
+    let id = fake::identification(0x0B, 0x1C);
+    let solar = fake::start(id.clone(), home::solar()).await;
+    let world = world_every(
+        vec![solar.address],
+        Duration::from_secs(60),
+        true,
+        Duration::from_secs(600),
+    )
+    .await;
+    world
+        .states(std::slice::from_ref(&key(&id, home::SOLAR, "generating")))
+        .await;
+    let searches = || {
+        solar
+            .gets()
+            .iter()
+            .filter(|(eoj, epcs)| {
+                *eoj == frame::NODE_PROFILE && *epcs == [frame::epc::SELF_NODE_INSTANCES]
+            })
+            .count()
+    };
+    let before = searches();
+    let (action, reply) = irori_protocol::host::incoming_action("search".to_owned());
+    world.actions.send(action).await.expect("sent");
+    assert_eq!(reply.await.expect("answered"), Ok(()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while searches() == before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no search after the action"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (other, reply) = irori_protocol::host::incoming_action("other".to_owned());
+    world.actions.send(other).await.expect("sent");
+    assert!(reply.await.expect("answered").is_err());
     world.shutdown().await;
 }
 

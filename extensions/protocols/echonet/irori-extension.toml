@@ -14,6 +14,12 @@ iot_class = "local_polling"
 entity_kinds = ["sensor", "binary_sensor", "water_heater"]
 run = { command = "bin/irori-ext-echonet" }
 
+# Searches the network now, and each time its "+ Add device" page opens.
+[[contributes.protocol.actions]]
+id = "search"
+label = "Search again"
+on_open = true
+
 # ECHONET Lite over UDP port 3610 on the local network: a multicast search on 224.0.23.0, then
 # requests to each device that answered. Nothing leaves the local network, and no account is
 # needed. Only a frame from a local address is read.
