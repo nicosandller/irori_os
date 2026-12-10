@@ -243,6 +243,10 @@ pub(super) async fn hand_over(
         .iter()
         .filter_map(|(was, now)| Some((core.entity_key(was)?, core.entity_key(now)?)))
         .collect();
+    let unique_ids: BTreeMap<EntityId, irori_types::UniqueId> = pairs
+        .keys()
+        .filter_map(|was| Some((was.clone(), core.entity_key(was)?.unique_id)))
+        .collect();
     let at = core.now();
     let edited = state
         .0
@@ -273,6 +277,9 @@ pub(super) async fn hand_over(
                     entities: pairs.clone(),
                     at,
                     since,
+                    // What the other's extension calls each of its entities, to ask it for
+                    // what it kept from before Irori.
+                    unique_ids: unique_ids.clone(),
                 },
             );
             Ok(())

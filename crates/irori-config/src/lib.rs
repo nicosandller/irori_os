@@ -781,6 +781,7 @@ mod tests {
                     entities: BTreeMap::new(),
                     at: "2026-11-20T09:30:00Z".parse().expect("valid"),
                     since: None,
+                    unique_ids: BTreeMap::new(),
                 },
             )]
             .into(),
@@ -828,6 +829,7 @@ mod tests {
                 entities: BTreeMap::new(),
                 at: "2026-11-20T09:30:00Z".parse().expect("valid"),
                 since: None,
+                unique_ids: BTreeMap::new(),
             },
         );
         assert!(

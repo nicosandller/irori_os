@@ -788,11 +788,17 @@ at = "2026-11-20T09:30:00Z"
 [handovers.homeassistant_5f1c0e.entities]
 "switch.homeassistant_5f1c0e_plug" = "switch.esphome_aa_bb_cc_dd_ee_ff_relay"
 "sensor.homeassistant_5f1c0e_power" = "sensor.esphome_aa_bb_cc_dd_ee_ff_power"
+
+[handovers.homeassistant_5f1c0e.unique_ids]
+"switch.homeassistant_5f1c0e_plug" = "switch.kitchen_plug"
+"sensor.homeassistant_5f1c0e_power" = "sensor.kitchen_plug_power"
 ```
 
 Each key is the device that stepped aside. `to` is the one that took over, `entities` which of its
-entities stands for which of the other's, and `at` when. A device handed back also has `since`:
-when it had itself stepped aside before. The file is written only once a device has been handed
+entities stands for which of the other's, and `at` when. `unique_ids` is what the stepped-aside
+device's extension calls each of those entities, which is how its history is asked for once they
+are out of the registry; a handover written without it borrows nothing. A device handed back also
+has `since`: when it had itself stepped aside before. The file is written only once a device has been handed
 over, so a home that never did has none, as before. It is its own file rather than a field in
 `devices.toml` so that an earlier Irori, after a rollback, still reads `devices.toml`.
 
@@ -847,12 +853,21 @@ device is then a found device again, offered under **+ Add device** with no name
 own. Automations that named the removed device's entities go on naming them, as with any removed
 device ([§4](#4-what-a-decision-is-attached-to)).
 
+What a bridge kept from before Irori ([protocols.md](protocols.md) §5.7) is the device's history,
+whichever way Irori reaches it: while the bridge is installed, the entities standing for the
+stepped-aside device's borrow it as that device's did, asking the bridge by `unique_ids`.
+
 Uninstalling the extension of the device that stepped aside is how a move ends: tried through Home
 Assistant, handed over to Irori's own extensions, then Home Assistant uninstalled. The device that
-took over keeps everything it had. What the one that stepped aside recorded while the other stood
-for it (from `since`, or the start, until `at`) becomes the history of the entities standing for
-its own, changes and hourly summaries both, in place of what those recorded meanwhile. So their
-charts look as they did before the uninstall. Nothing can be handed back after that.
+took over keeps everything it had, and so does its history:
+
+- What the one that stepped aside recorded while the other stood for it (from `since`, or the
+  start, until `at`) becomes the history of the entities standing for its own, changes and hourly
+  summaries both, in place of what those recorded meanwhile.
+- What the bridge lends of them is read before it goes, as far back as Irori ever asks (a week of
+  changes, a year of hourly summaries), and kept as Irori's own from before its record begins.
+
+So their charts look as they did before the uninstall. Nothing can be handed back after that.
 
 ## 4. What a decision is attached to
 

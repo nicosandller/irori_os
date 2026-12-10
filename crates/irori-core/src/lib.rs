@@ -801,6 +801,18 @@ impl Core {
             .collect()
     }
 
+    /// The entities standing for those of devices that stepped aside and came through
+    /// `protocol`: what that protocol lends of them is theirs to keep once it's gone.
+    pub fn standing_for_devices_of(&self, protocol: &ProtocolId) -> Vec<EntityId> {
+        let home = read(&self.0.home);
+        home.settings()
+            .handovers
+            .iter()
+            .filter(|(from, _)| home.found_protocol(from).as_ref() == Some(protocol))
+            .flat_map(|(_, handover)| handover.entities.values().cloned())
+            .collect()
+    }
+
     /// Whether this entity's history stays although it left the home: its device was handed
     /// over to another way of reaching it.
     pub fn keeps_history(&self, entity: &EntityId) -> bool {
@@ -1642,13 +1654,46 @@ impl Core {
     }
 
     /// The extension that would lend an entity's history, its name, and the entity's
-    /// `unique_id` there.
+    /// `unique_id` there. For an entity that took over from one that stepped aside, and whose
+    /// own extension lends nothing, the one it took over from's: what a bridge kept from before
+    /// Irori is the history of the device, whichever way Irori now reaches it.
     fn lender(&self, entity_id: &EntityId) -> Option<(ExtensionId, String, UniqueId)> {
-        let (protocol, unique_id) = {
+        let (own, earlier) = {
             let home = read(&self.0.home);
-            let entity = home.entity(entity_id)?;
-            (entity.protocol.clone(), entity.unique_id.clone())
+            let own = home
+                .entity(entity_id)
+                .map(|entity| (entity.protocol.clone(), entity.unique_id.clone()));
+            let earlier: Vec<(ProtocolId, UniqueId)> = home
+                .settings()
+                .handovers
+                .iter()
+                .flat_map(|(from, handover)| {
+                    handover
+                        .entities
+                        .iter()
+                        .filter(|(_, now)| *now == entity_id)
+                        .filter_map(|(before, _)| {
+                            Some((
+                                home.found_protocol(from)?,
+                                handover.unique_ids.get(before)?.clone(),
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            (own?, earlier)
         };
+        std::iter::once(own)
+            .chain(earlier)
+            .find_map(|(protocol, unique_id)| self.lends(&protocol, unique_id))
+    }
+
+    /// Whether `protocol` lends history, by its name, with what it calls the entity.
+    fn lends(
+        &self,
+        protocol: &ProtocolId,
+        unique_id: UniqueId,
+    ) -> Option<(ExtensionId, String, UniqueId)> {
         let extension = ExtensionId::try_from(protocol.as_str()).ok()?;
         let name = read(&self.0.extensions)
             .get(&extension)

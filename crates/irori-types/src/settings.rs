@@ -109,6 +109,10 @@ pub struct Handover {
     /// For a device handed back: when it had stepped aside before, so what it recorded until
     /// then is shown as its own and only what came between is borrowed. Absent the first time.
     pub since: Option<Timestamp>,
+    /// What the device that stepped aside's extension calls each of `entities`' keys. Its
+    /// entities aren't in the registry, so this is what asks that extension for what it kept
+    /// from before Irori (a bridge's own history). Empty in a handover written before this.
+    pub unique_ids: BTreeMap<EntityId, UniqueId>,
 }
 
 impl Handover {

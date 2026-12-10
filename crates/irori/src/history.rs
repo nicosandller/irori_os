@@ -219,6 +219,12 @@ impl History {
         off_the_runtime(move || recorder.summaries(&entity_id, since))
     }
 
+    /// Keeps hourly summaries a bridge kept from before Irori as this entity's own, before the
+    /// bridge goes.
+    pub fn keep_hours(&self, entity_id: &EntityId, hours: Vec<irori_recorder::SummaryPoint>) {
+        self.recorder.keep_hours(entity_id, hours);
+    }
+
     /// Keeps what a device that stepped aside recorded, while another stood for it, as the
     /// other's: for when the first leaves for good (its extension is uninstalled). Each of its
     /// entities that had one standing for it gives that one its history from the handover's

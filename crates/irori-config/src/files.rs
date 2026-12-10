@@ -184,6 +184,8 @@ struct RawHandover {
     at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unique_ids: BTreeMap<EntityId, irori_types::UniqueId>,
 }
 
 pub fn read_handovers(text: &str) -> Result<BTreeMap<DeviceId, Handover>, String> {
@@ -201,6 +203,7 @@ pub fn read_handovers(text: &str) -> Result<BTreeMap<DeviceId, Handover>, String
                     entities: raw.entities,
                     at: raw.at,
                     since: raw.since,
+                    unique_ids: raw.unique_ids,
                 },
             ))
         })
@@ -783,6 +786,7 @@ pub fn write(file: File, settings: &Settings) -> String {
                             entities: handover.entities.clone(),
                             at: handover.at,
                             since: handover.since,
+                            unique_ids: handover.unique_ids.clone(),
                         },
                     )
                 })
@@ -1204,6 +1208,13 @@ mod tests {
                     .into(),
                     at: "2026-11-20T09:30:00Z".parse().expect("valid"),
                     since: Some("2026-11-02T18:00:00Z".parse().expect("valid")),
+                    unique_ids: [(
+                        "binary_sensor.homeassistant_0f1e2d3c_occupancy"
+                            .parse()
+                            .expect("valid"),
+                        "0f1e2d3c-occupancy".parse().expect("valid"),
+                    )]
+                    .into(),
                 },
             )]
             .into(),

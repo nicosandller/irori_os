@@ -3131,6 +3131,11 @@ async fn uninstall(
     // stopped but its devices still in the home.
     tokio::spawn(async move {
         let _claim = claim;
+        // What it lends of the devices handed over from it, read while it can still answer.
+        let lent = match irori_types::ProtocolId::try_from(id.as_str()) {
+            Ok(protocol) => lent_before_leaving(&state, &protocol).await,
+            Err(_) => Vec::new(),
+        };
         match state.0.host.uninstall(&id, force).await {
             Ok(()) => {}
             Err(irori_core::NotRemoved::NotUndone(why)) => {
@@ -3163,6 +3168,7 @@ async fn uninstall(
                 for handover in &kept {
                     state.0.history.keep_handed_over(handover);
                 }
+                keep_lent(&state, lent);
                 StatusCode::NO_CONTENT.into_response()
             }
             Err(e) => edit_failed(e),
@@ -3170,6 +3176,81 @@ async fn uninstall(
     })
     .await
     .unwrap_or_else(|e| refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// What a bridge lent of one entity standing for a device handed over from it.
+struct Lent {
+    entity_id: EntityId,
+    changes: Vec<irori_types::EntityState>,
+    hours: Vec<irori_recorder::SummaryPoint>,
+}
+
+/// Reads what an extension about to be uninstalled lends of the devices handed over from it,
+/// as far back as it's ever asked: once it's gone, there is nobody to ask.
+async fn lent_before_leaving(state: &AppState, protocol: &irori_types::ProtocolId) -> Vec<Lent> {
+    let core = &state.0.core;
+    let back = |days: i64| {
+        irori_types::Timestamp::from_jiff(
+            core.now().as_jiff() - jiff::SignedDuration::from_hours(days * 24),
+        )
+    };
+    let mut lent = Vec::new();
+    for entity_id in core.standing_for_devices_of(protocol) {
+        let deadline = tokio::time::Instant::now() + irori_core::PAST_TIMEOUT;
+        let changes = core
+            .past_changes(&entity_id, back(irori_core::PAST_CHANGES_DAYS), deadline)
+            .await
+            .map(|past| past.states)
+            .unwrap_or_default();
+        let hours = core
+            .past_hours(&entity_id, back(irori_core::PAST_HOURS_DAYS))
+            .await
+            .map(|past| {
+                past.hours
+                    .into_iter()
+                    .map(|hour| irori_recorder::SummaryPoint {
+                        start: hour.start,
+                        value: hour.value,
+                        min: hour.min,
+                        max: hour.max,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        lent.push(Lent {
+            entity_id,
+            changes,
+            hours,
+        });
+    }
+    lent
+}
+
+/// Keeps what a bridge lent as the entities' own history, before where Irori's own record of
+/// each begins, now that it includes what the device that stepped aside recorded.
+fn keep_lent(state: &AppState, lent: Vec<Lent>) {
+    let history = &state.0.history;
+    for Lent {
+        entity_id,
+        changes,
+        hours,
+    } in lent
+    {
+        let began = irori_core::HistorySource::began(history, &entity_id, false);
+        for change in changes {
+            if began.is_none_or(|began| change.last_updated < began) {
+                history.record(entity_id.clone(), change);
+            }
+        }
+        let began = irori_core::HistorySource::began(history, &entity_id, true);
+        history.keep_hours(
+            &entity_id,
+            hours
+                .into_iter()
+                .filter(|hour| began.is_none_or(|began| hour.start < began))
+                .collect(),
+        );
+    }
 }
 
 /// An edit that couldn't be made says why; one that couldn't be written says that instead, because

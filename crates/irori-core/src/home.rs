@@ -203,6 +203,12 @@ impl Home {
 
     /// Whether this entity's history is to be kept although it left the registry: its device
     /// was handed over (`Settings::handovers`).
+    /// The protocol of a device found but not in the home: one nobody added yet, one that was
+    /// removed, or one that stepped aside for another way of reaching it.
+    pub fn found_protocol(&self, device: &DeviceId) -> Option<ProtocolId> {
+        self.found.get(device).map(|found| found.protocol.clone())
+    }
+
     pub fn keeps_history(&self, entity: &EntityId) -> bool {
         self.kept_history.contains(entity)
     }

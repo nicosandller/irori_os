@@ -242,6 +242,12 @@ enum Job {
         offset: f64,
         before: Timestamp,
     },
+    /// Hourly summaries read from elsewhere, kept as this entity's. An hour it has already is
+    /// left as it is.
+    Hours {
+        entity_id: EntityId,
+        hours: Vec<SummaryPoint>,
+    },
     /// What `from` recorded between `since` (or always) and `until` becomes `to`'s, in place
     /// of what `to` recorded then.
     Move {
@@ -342,7 +348,8 @@ fn abandon(job: Job) {
         | Job::Forget(_)
         | Job::Notice { .. }
         | Job::Convert { .. }
-        | Job::Move { .. } => {}
+        | Job::Move { .. }
+        | Job::Hours { .. } => {}
     }
 }
 
@@ -551,6 +558,22 @@ impl Recorder {
                 until,
             },
             "a handed-over entity's history was not kept",
+        );
+    }
+
+    /// Keeps hourly summaries read from elsewhere as this entity's own: what a bridge kept
+    /// from before Irori, for when the bridge is about to go. An hour already summarized here
+    /// stays as it is. Queued like [`Self::forget`].
+    pub fn keep_hours(&self, entity_id: &EntityId, hours: Vec<SummaryPoint>) {
+        if hours.is_empty() {
+            return;
+        }
+        self.enqueue(
+            Job::Hours {
+                entity_id: entity_id.clone(),
+                hours,
+            },
+            "a bridge's hourly summaries were not kept",
         );
     }
 
@@ -859,6 +882,9 @@ fn apply(
                 convert_once(connection, &entity_id, &from_unit, (scale, offset), before),
             );
         }
+        Job::Hours { entity_id, hours } => {
+            note_write(last_write_ok, keep_hours(connection, &entity_id, &hours));
+        }
         Job::Move {
             from,
             to,
@@ -1053,6 +1079,29 @@ fn forget(connection: &Connection, entity_id: &EntityId) -> Result<(), String> {
         delete_entity(connection, table, entity_id)?;
     }
     Ok(())
+}
+
+/// See [`Recorder::keep_hours`]. All of them or none.
+fn keep_hours(
+    connection: &mut Connection,
+    entity_id: &EntityId,
+    hours: &[SummaryPoint],
+) -> Result<(), String> {
+    let text = |error: rusqlite::Error| error.to_string();
+    let transaction = connection.transaction().map_err(text)?;
+    for hour in hours {
+        let Some(start) = nanos(hour.start) else {
+            continue;
+        };
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO statistics (entity_id, start_ns, mean, min, max)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![entity_id.as_str(), start, hour.value, hour.min, hour.max],
+            )
+            .map_err(text)?;
+    }
+    transaction.commit().map_err(text)
 }
 
 /// See [`Recorder::hand_over`]. All of it or none.
@@ -1497,6 +1546,40 @@ mod tests {
         // What the bridged one recorded after the span is still its own.
         let left: Vec<f64> = recorder.since(&bridged, since).iter().map(value).collect();
         assert_eq!(left, [8.0]);
+    }
+
+    #[test]
+    fn hours_kept_from_elsewhere_are_read_back_and_never_replace_one() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let recorder = open(&dir);
+        let power = entity("sensor.power");
+        let hour = |start: &str, value: f64| SummaryPoint {
+            start: at(start),
+            value,
+            min: Some(value - 1.0),
+            max: Some(value + 1.0),
+        };
+        recorder.keep_hours(&power, vec![hour("2026-12-01T10:00:00Z", 5.0)]);
+        // Kept again, the hour already there stays as it was.
+        recorder.keep_hours(
+            &power,
+            vec![
+                hour("2026-12-01T10:00:00Z", 50.0),
+                hour("2026-12-01T11:00:00Z", 7.0),
+            ],
+        );
+        let kept: Vec<(Timestamp, f64)> = recorder
+            .summaries(&power, at("2026-12-01T00:00:00Z"))
+            .into_iter()
+            .map(|point| (point.start, point.value))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (at("2026-12-01T10:00:00Z"), 5.0),
+                (at("2026-12-01T11:00:00Z"), 7.0)
+            ]
+        );
     }
 
     #[test]
