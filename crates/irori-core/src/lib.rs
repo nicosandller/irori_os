@@ -922,8 +922,7 @@ impl Core {
         self.publish(restored.events);
     }
 
-    /// Writes what changed in the home since it was last kept (`home::known`).
-    /// Writes what changed in what the home keeps of itself, soon: a moment later, together
+    /// Writes what changed in what the home keeps of itself (`home::known`), soon: a moment later, together
     /// with whatever else changes meanwhile, off the async runtime. With no runtime (a test),
     /// at once.
     fn keep_known(&self) {
