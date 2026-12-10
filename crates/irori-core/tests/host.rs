@@ -3009,6 +3009,58 @@ async fn a_protocol_answers_only_the_extensions_it_names() {
     host.shutdown().await;
 }
 
+/// A built-in protocol asking another: it's the one asked that decides, by its `answers`.
+struct Asking;
+impl Protocol for Asking {
+    type Config = NoSettings;
+    const MANIFEST: &'static str = r#"
+        [extension]
+        id = "automations"
+        name = "Asking"
+        version = "0.1.0"
+        irori = ">=0.0.0"
+
+        [[contributes.protocol]]
+        iot_class = "local_push"
+        entity_kinds = ["light"]
+    "#;
+    async fn run(_: NoSettings, mut ctx: ProtocolContext) -> Result<(), ProtocolError> {
+        let asker = ctx.asker();
+        let bridge = ExtensionId::try_from("bridge").expect("valid");
+        let answer = asker.ask(&bridge, "list", serde_json::json!({})).await;
+        // Said through its health, the one thing a test can read back from it.
+        let said = match answer {
+            Ok(value) if value["from"] == "automations" => "answered".to_owned(),
+            other => format!("{other:?}"),
+        };
+        ctx.set_health(Health::Degraded(said)).await;
+        while ctx.next().await.is_some() {}
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_protocol_asks_another_protocol_that_answers_it() {
+    let core = Core::new(Arc::new(SystemClock));
+    let host = ExtensionHost::start(
+        &core,
+        vec![
+            builtin::<Bridge>().expect("a builtin"),
+            builtin::<Asking>().expect("a builtin"),
+        ],
+        Timing::default(),
+    )
+    .expect("starts");
+    eventually("the asker got its answer", || {
+        status(&core, "automations")
+            == Some(ExtensionStatus::Degraded {
+                reason: "answered".into(),
+            })
+    })
+    .await;
+    host.shutdown().await;
+}
+
 // --- A protocol that tidies up before it's removed (`docs/specs/protocols.md` §5.6) --------
 
 /// Whether [`Tidy`] can undo what it changed: it can't while this is set.

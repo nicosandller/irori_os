@@ -73,6 +73,7 @@ fn settings() -> Settings {
         daily_calls: 5_000,
         bluetooth: false,
         bluetooth_adapter: 0,
+        bluetooth_proxies: false,
     }
 }
 
@@ -118,6 +119,7 @@ async fn world_hearing(
                 | host::Op::SuggestLayout(_)
                 | host::Op::SetNetworks(_)
                 | host::Op::SetActionOpen(_, _)
+                | host::Op::Ask(..)
                 | host::Op::SetAvailableActions(_) => {}
                 host::Op::Load(key, reply) => {
                     let _ = reply.send(Ok(stored.get(&key).cloned()));
@@ -148,7 +150,13 @@ async fn world_hearing(
             daily_calls: 5_000,
             bluetooth: false,
             bluetooth_adapter: 0,
+            bluetooth_proxies: false,
         }
+    };
+    // The test is the radio: a world given one hears through it.
+    let settings = Settings {
+        bluetooth: radio.is_some(),
+        ..settings
     };
     let drive = tokio::spawn(drive(settings, ctx, cloud, radio, timing));
     World {
@@ -466,7 +474,7 @@ async fn a_refusal_after_the_token_worked_today_means_the_calls_ran_out() {
 #[tokio::test]
 async fn without_an_account_it_asks_for_the_token() {
     let world = world(None, BTreeMap::new(), FAST).await;
-    world.health("Add the SwitchBot token").await;
+    world.health("Enter the SwitchBot token").await;
     world.shutdown().await;
 }
 
@@ -719,6 +727,77 @@ async fn without_an_account_bluetooth_alone_finds_and_reads_devices() {
             (log.health.last() == Some(&Health::Running)).then_some(())
         })
         .await;
+    world.shutdown().await;
+}
+
+/// Out of this machine's range, a device heard through an ESPHome Bluetooth proxy is found and
+/// read the same way, and the extension works with no radio of its own.
+#[tokio::test]
+async fn a_device_heard_through_a_proxy_is_read_without_a_radio_of_its_own() {
+    let (radio, heard) = mpsc::channel(8);
+    let mut world = world_hearing(None, BTreeMap::new(), FAST, Some(heard)).await;
+    radio
+        .send(crate::ble::Radio::Failed(
+            "no Bluetooth adapter found".into(),
+        ))
+        .await
+        .expect("listening");
+    world
+        .health("Bluetooth isn't working (no Bluetooth adapter found)")
+        .await;
+
+    radio
+        .send(crate::ble::Radio::Proxies(vec![crate::ble::Proxy {
+            device: "11:22:33:44:55:66".into(),
+            name: "Hall proxy".into(),
+            host: Some("hall-proxy.local".into()),
+            online: true,
+        }]))
+        .await
+        .expect("listening");
+    // A proxy gives the radio's real address, which must be the one the advert names.
+    let mut advert = meter_advert("AABBCCDDEE08");
+    advert.address = Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x08]);
+    radio
+        .send(crate::ble::Radio::Proxied {
+            advert,
+            proxy: "11:22:33:44:55:66".into(),
+        })
+        .await
+        .expect("listening");
+    let temperature = world
+        .state("AABBCCDDEE08:temperature", |r| r.state.is_some())
+        .await;
+    assert!(matches!(
+        temperature.state,
+        Some(State::Sensor(ref sensor)) if sensor.value == SensorValue::Number(22.9)
+    ));
+    world
+        .until("running, through the proxy", |log| {
+            (log.health.last() == Some(&Health::Running)).then_some(())
+        })
+        .await;
+
+    // An advert naming one device from another's address is refused through a proxy too.
+    let mut impostor = meter_advert("AABBCCDDEE09");
+    impostor.address = Some([0x02, 0, 0, 0, 0, 0x09]);
+    radio
+        .send(crate::ble::Radio::Proxied {
+            advert: impostor,
+            proxy: "11:22:33:44:55:66".into(),
+        })
+        .await
+        .expect("listening");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !world
+            .log
+            .lock()
+            .expect("log")
+            .devices
+            .iter()
+            .any(|d| d.unique_id.as_str() == "AABBCCDDEE09")
+    );
     world.shutdown().await;
 }
 

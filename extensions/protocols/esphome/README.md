@@ -61,6 +61,30 @@ One gap, from the client library: firmware old enough not to announce `api_encry
 looks *unreachable* rather than *waiting*, because `esphome-client` 0.2.1 swallows the error that
 would say otherwise. Current firmware announces it.
 
+## Bluetooth proxies
+
+An ESPHome board with `bluetooth_proxy:` in its YAML hears Bluetooth devices around it. Irori's
+Bluetooth extensions (SwitchBot for now) hear through the boards you name:
+
+```toml
+[esphome]
+# By the board's name, its friendly name, or its MAC address.
+bluetooth_proxies = ["hall-proxy", "Attic proxy"]
+```
+
+- **A proxy has one listener.** Naming a board here takes its Bluetooth from Home Assistant, which
+  stops hearing through it while Irori is connected. Move proxies over one at a time.
+- **Nothing is named by default**, so installing or updating this extension changes nothing.
+- **What it hears stays here** until another extension asks for it (`bluetooth.adverts`,
+  `docs/specs/protocols.md` §5.7), filtered to the makers that extension reads. The latest advert
+  of up to 2048 devices is kept, each for 5 minutes.
+- **It needs ESPHome 2025.8 or later**, which sends adverts raw. A named board that can't is
+  logged and left alone.
+- **On the network map** the board is marked "Bluetooth proxy", and the devices it hears hang off
+  it in the asking extension's map.
+- **Not yet:** connecting to a device through a proxy, which commands to a lock or a power station
+  need. The proxy's adverts are all that's passed on.
+
 ## What it doesn't do yet
 
 - **Kinds Irori doesn't model**: fans, covers, climate, text sensors, numbers, selects, buttons.
