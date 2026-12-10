@@ -486,7 +486,83 @@ impl Engine {
                 now,
             );
         }
+        self.hold_what_already_holds(now);
         self.drive(now);
+    }
+
+    /// At start, a trigger with a `for` whose entity already has the value it wants counts
+    /// from when that value last changed, as it would have had the engine been running then.
+    /// After Irori restarts, a device can come back before the engine is listening; without
+    /// this, "no motion for 15 minutes" wouldn't count until the motion sensor changed again.
+    /// A value that already lasted the whole `for` before the engine started doesn't fire.
+    fn hold_what_already_holds(&mut self, now: Timestamp) {
+        let holding: Vec<(RuleId, NodeId, Trigger)> = self
+            .flows
+            .iter()
+            .filter(|(_, loaded)| loaded.armed == Armed::Armed)
+            .flat_map(|(id, loaded)| {
+                loaded
+                    .flow
+                    .nodes
+                    .iter()
+                    .filter_map(move |(node, n)| match n {
+                        Node::Trigger {
+                            trigger: trigger @ Trigger::State { hold: Some(_), .. },
+                        } if !loaded.holds.contains_key(node) => {
+                            Some((id.clone(), node.clone(), trigger.clone()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        for (flow, node, trigger) in holding {
+            let Trigger::State {
+                entity,
+                field,
+                from,
+                to,
+                above,
+                below,
+                hold: Some(hold),
+            } = &trigger
+            else {
+                continue;
+            };
+            if entity.kind().counts_every_report() {
+                continue;
+            }
+            let Some(state) = self.states.get(entity) else {
+                continue;
+            };
+            if state.availability != Availability::Available || state.state.is_none() {
+                continue;
+            }
+            let value = eval::Read::of_field(entity, field.as_ref(), &self.states).value;
+            if value.is_null() {
+                continue;
+            }
+            let wanted = if above.is_some() || below.is_some() {
+                value.as_f64().is_some_and(|n| {
+                    above.is_none_or(|above| n > above) && below.is_none_or(|below| n < below)
+                })
+            } else {
+                // As from not knowing: a `from` has to allow that.
+                from.as_ref()
+                    .is_none_or(|from| any_matches(from, &serde_json::Value::Null))
+                    && to.as_ref().is_none_or(|to| any_matches(to, &value))
+            };
+            if !wanted {
+                continue;
+            }
+            let until = plus(state.last_changed, hold.millis());
+            if until <= now {
+                continue;
+            }
+            if let Some(loaded) = self.flows.get_mut(&flow) {
+                loaded.holds.insert(node.clone(), until);
+            }
+            self.schedule(until, Timer::Hold { flow, node });
+        }
     }
 
     /// As [`Engine::fire`], for a test a regular user started: the run's record says who.
