@@ -21,8 +21,8 @@
       "x-irori-group": "Bluetooth"
     },
     "bluetooth_proxies": {
-      "title": "Hear through ESPHome Bluetooth proxies",
-      "description": "Also hear devices through the ESPHome Bluetooth proxies named in the ESPHome extension's\nsettings, for devices out of this machine's range. Works without Bluetooth on this\nmachine.",
+      "title": "Use ESPHome Bluetooth proxies",
+      "description": "Receive SwitchBot advertisements from the ESPHome Bluetooth proxies listed in the ESPHome\nextension's settings. Extends coverage beyond this machine's Bluetooth range and does not\nrequire a Bluetooth adapter on this machine.",
       "type": "boolean",
       "default": true,
       "x-irori-group": "Bluetooth"

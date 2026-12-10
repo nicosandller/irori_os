@@ -187,14 +187,14 @@ impl Ears {
             services: Vec<String>,
         }
         let asked: Asked = serde_json::from_value(params.clone())
-            .map_err(|e| format!("`{ADVERTS}` was asked wrongly: {e}"))?;
+            .map_err(|e| format!("invalid `{ADVERTS}` parameters: {e}"))?;
         if asked.manufacturers.is_empty() && asked.services.is_empty() {
             return Err(format!(
-                "`{ADVERTS}` needs `manufacturers` or `services` to filter by"
+                "`{ADVERTS}` requires `manufacturers` or `services`"
             ));
         }
         if asked.manufacturers.len() + asked.services.len() > MAX_FILTERS {
-            return Err(format!("`{ADVERTS}` filters by at most {MAX_FILTERS} ids"));
+            return Err(format!("`{ADVERTS}` accepts at most {MAX_FILTERS} filter IDs"));
         }
         let services: Vec<String> = asked
             .services

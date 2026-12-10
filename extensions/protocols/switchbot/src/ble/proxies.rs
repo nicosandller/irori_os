@@ -74,12 +74,12 @@ pub async fn keep_asking(asker: Asker, out: mpsc::Sender<Radio>) {
             .await
             .and_then(|value| {
                 serde_json::from_value::<Answer>(value)
-                    .map_err(|e| format!("ESPHome's answer didn't fit: {e}"))
+                    .map_err(|e| format!("unexpected response from ESPHome: {e}"))
             });
         let wait = match answer {
             Ok(answer) => {
                 if failing.take().is_some() {
-                    tracing::info!("asking ESPHome what its Bluetooth proxies hear again");
+                    tracing::info!("ESPHome Bluetooth proxies are available again");
                 }
                 // ESPHome started again and numbers from scratch: everything it has, next time.
                 since = if run != 0 && answer.run != run {
@@ -109,7 +109,7 @@ pub async fn keep_asking(asker: Asker, out: mpsc::Sender<Radio>) {
             Err(why) => {
                 if failing.as_ref() != Some(&why) {
                     // Expected when ESPHome isn't installed: not a warning.
-                    tracing::info!("not hearing through ESPHome's Bluetooth proxies: {why}");
+                    tracing::info!("ESPHome Bluetooth proxies are unavailable: {why}");
                     failing = Some(why);
                 }
                 if out.send(Radio::Proxies(Vec::new())).await.is_err() {

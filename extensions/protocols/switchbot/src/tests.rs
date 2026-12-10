@@ -474,7 +474,7 @@ async fn a_refusal_after_the_token_worked_today_means_the_calls_ran_out() {
 #[tokio::test]
 async fn without_an_account_it_asks_for_the_token() {
     let world = world(None, BTreeMap::new(), FAST).await;
-    world.health("Add the SwitchBot token").await;
+    world.health("Enter the SwitchBot token").await;
     world.shutdown().await;
 }
 

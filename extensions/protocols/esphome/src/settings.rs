@@ -28,9 +28,9 @@ pub struct Settings {
     /// ([`GivenKey`]): refusing the whole table would disconnect every device over one typo.
     #[serde(default, deserialize_with = "keys_by_mac")]
     pub keys: BTreeMap<Mac, GivenKey>,
-    /// ESPHome Bluetooth proxies to listen through, by the board's name, friendly name or MAC
-    /// address, for Irori's Bluetooth extensions to hear and reach devices around the house.
-    /// A proxy has one listener: naming one here takes it from Home Assistant.
+    /// ESPHome Bluetooth proxies to subscribe to, identified by board name, friendly name or MAC
+    /// address. Irori's Bluetooth extensions receive the advertisements these proxies report.
+    /// A proxy accepts one subscriber, so a proxy listed here stops reporting to Home Assistant.
     #[serde(default)]
     pub bluetooth_proxies: Vec<String>,
 }

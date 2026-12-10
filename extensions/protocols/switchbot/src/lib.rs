@@ -651,7 +651,7 @@ impl World {
             for proxy in &proxies {
                 let was = self.proxies.iter().find(|p| p.device == proxy.device);
                 if proxy.online && !was.is_some_and(|was| was.online) {
-                    tracing::info!(proxy = %proxy.name, "hearing through an ESPHome Bluetooth proxy");
+                    tracing::info!(proxy = %proxy.name, "receiving advertisements through an ESPHome Bluetooth proxy");
                 }
             }
             self.proxies = proxies;
@@ -1314,7 +1314,7 @@ impl World {
                 RadioState::Listening => Health::Running,
                 _ if self.proxied() => Health::Running,
                 RadioState::Off => Health::Degraded(
-                    "Add the SwitchBot token and secret key in this extension's settings, turn on Bluetooth, or name an ESPHome Bluetooth proxy in the ESPHome extension's settings, to see your devices.".into(),
+                    "No device source is configured. Enter the SwitchBot token and secret key, enable Bluetooth, or list an ESPHome Bluetooth proxy in the ESPHome extension's settings.".into(),
                 ),
                 RadioState::Failed(why) => Health::Degraded(format!(
                     "Bluetooth isn't working ({why}). Add the SwitchBot token and secret key in this extension's settings to reach your devices through SwitchBot's cloud."

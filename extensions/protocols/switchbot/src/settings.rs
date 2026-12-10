@@ -46,11 +46,11 @@ pub struct Settings {
         extend("x-irori-group" = "Bluetooth")
     )]
     pub bluetooth_adapter: u8,
-    /// Also hear devices through the ESPHome Bluetooth proxies named in the ESPHome extension's
-    /// settings, for devices out of this machine's range. Works without Bluetooth on this
-    /// machine.
+    /// Receive SwitchBot advertisements from the ESPHome Bluetooth proxies listed in the ESPHome
+    /// extension's settings. Extends coverage beyond this machine's Bluetooth range and does not
+    /// require a Bluetooth adapter on this machine.
     #[schemars(
-        title = "Hear through ESPHome Bluetooth proxies",
+        title = "Use ESPHome Bluetooth proxies",
         default = "yes",
         extend("x-irori-group" = "Bluetooth")
     )]

@@ -373,17 +373,17 @@ async fn session(
     if wanted.wants(&device.name, &device.friendly_name, &device.mac_address) {
         if device.bluetooth_proxy_feature_flags & bluetooth::RAW_ADVERTISEMENTS == 0 {
             tracing::warn!(device = %device_unique_id, name = %proxy_name,
-                "named as a Bluetooth proxy, but it isn't one: it needs `bluetooth_proxy:` in its \
-                 YAML, on ESPHome 2025.8 or later");
+                "listed in bluetooth_proxies but does not support raw Bluetooth advertisements; \
+                 requires `bluetooth_proxy:` in its configuration and ESPHome 2025.8 or later");
         } else {
             client
                 .try_write(SubscribeBluetoothLeAdvertisementsRequest {
                     flags: bluetooth::SUBSCRIBE_RAW,
                 })
                 .await
-                .map_err(|e| format!("can't listen to {address}'s Bluetooth: {e}"))?;
+                .map_err(|e| format!("failed to subscribe to Bluetooth advertisements from {address}: {e}"))?;
             tracing::info!(device = %device_unique_id, name = %proxy_name,
-                "listening to Bluetooth through this proxy");
+                "subscribed to Bluetooth advertisements from this proxy");
             let proxy = Event::Proxy {
                 connection,
                 device: device_unique_id.clone(),

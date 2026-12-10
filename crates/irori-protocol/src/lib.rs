@@ -642,7 +642,7 @@ impl Asker {
         match tokio::time::timeout(ASK_WAIT, answer).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(CORE_GONE.to_owned()),
-            Err(_) => Err(format!("`{extension}` didn't answer in time")),
+            Err(_) => Err(format!("`{extension}` did not respond in time")),
         }
     }
 }

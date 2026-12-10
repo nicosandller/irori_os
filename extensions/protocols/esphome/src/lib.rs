@@ -185,7 +185,7 @@ async fn run(settings: Settings, mut ctx: ProtocolContext) -> Result<(), Protoco
                     let answer = if ask.method == bluetooth::ADVERTS {
                         devices.ears.answer(&ask.params, std::time::Instant::now())
                     } else {
-                        Err(format!("ESPHome doesn't answer `{}`", ask.method))
+                        Err(format!("ESPHome does not support `{}`", ask.method))
                     };
                     ask.reply(answer);
                 }
@@ -255,7 +255,7 @@ async fn run(settings: Settings, mut ctx: ProtocolContext) -> Result<(), Protoco
 /// Answers what this protocol doesn't do. The core sends none of these to it: it has no
 /// actions, pictures, video or talk, and doesn't unpair or tidy up.
 fn refuse(incoming: Incoming) {
-    const NO: &str = "ESPHome doesn't do that";
+    const NO: &str = "Not supported by ESPHome";
     match incoming {
         Incoming::Call(call) => call.reply(Err(ServiceError::unavailable(NO))),
         Incoming::Action(action) => action.reply(Err(NO.into())),
