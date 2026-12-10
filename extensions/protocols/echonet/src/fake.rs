@@ -63,6 +63,9 @@ pub struct State {
     pub silent: bool,
     /// Asked for more than this at once, it answers every value empty, as some devices do.
     pub most_at_once: Option<usize>,
+    /// Asked for more than this at once, it answers only the first this many, marked as not all
+    /// answered (`Get_SNA`), as the Mitsubishi SK376U does past ten.
+    pub cuts_to: Option<usize>,
     /// Refuses every Set.
     pub refuse_sets: bool,
     /// A Get that asks for any of these goes unanswered, as a dropped datagram.
@@ -250,7 +253,12 @@ fn answer(state: &Mutex<State>, from: SocketAddr, request: &Frame) -> Option<Fra
                     },
                 })
                 .collect();
-            let all = properties.iter().all(|property| !property.edt.is_empty());
+            let mut properties = properties;
+            let cut = state.cuts_to.is_some_and(|most| properties.len() > most);
+            if let Some(most) = state.cuts_to {
+                properties.truncate(most);
+            }
+            let all = !cut && properties.iter().all(|property| !property.edt.is_empty());
             Some(reply(
                 if all { esv::GET_RES } else { esv::GET_SNA },
                 properties,

@@ -445,6 +445,31 @@ async fn a_device_that_takes_few_properties_at_once_is_still_read() {
     world.shutdown().await;
 }
 
+/// A device that answers only the first few of a request, marking the answer incomplete, has the
+/// rest asked again, and from then on is asked that many at a time.
+#[tokio::test]
+async fn a_device_that_cuts_a_request_short_has_the_rest_asked_again() {
+    let id = fake::identification(0x0B, 0x20);
+    let board = fake::start(id.clone(), home::board()).await;
+    board.state.lock().expect("state").cuts_to = Some(2);
+    let world = world(&[&board]).await;
+    let want = [
+        key(&id, home::BOARD, "energy_from_grid"),
+        key(&id, home::BOARD, "voltage_n_t"),
+    ];
+    let states = world.states(&want).await;
+    assert_eq!(number(&states[&want[0]]), 13723.949);
+    assert_eq!(number(&states[&want[1]]), 101.8);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let gets = board.gets();
+    let late: Vec<usize> = gets[gets.len().saturating_sub(3)..]
+        .iter()
+        .map(|(_, codes)| codes.len())
+        .collect();
+    assert_eq!(late, [2, 2, 1], "{gets:?}");
+    world.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_device_that_answers_everything_is_read_in_one_request() {
     let id = fake::identification(0x0B, 0x17);

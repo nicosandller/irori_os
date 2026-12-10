@@ -503,17 +503,21 @@ impl Node {
                 continue;
             }
             answer.silent = false;
-            // A device that took fewer than asked answers the first few: the rest go again.
+            // A device that took fewer than asked answers the first few, whether it marks the
+            // answer complete (`Get_Res`) or not (`Get_SNA`, as the Mitsubishi SK376U does past
+            // ten): the rest go again.
             let taken = reply.properties.len().min(batch.len());
             let cut_short = taken > 0 && taken < batch.len();
-            if cut_short && reply.esv == esv::GET_RES {
+            if cut_short {
                 queue.push_front((batch[taken..].to_vec(), false));
             }
             // The limit is learned only where the node showed it: an answer cut short is at most
             // what it takes, and a halved batch it answered after refusing the bigger one is at
             // least what it takes (the odd half may be smaller). A short request answered in full
             // says nothing.
-            if learning && cut_short {
+            // A cut-short answer teaches the limit at any time, not only while setting up: it can
+            // only lower it, and a poll asks more than setup ever did.
+            if cut_short {
                 let limit = self.limits.entry(eoj).or_insert(taken);
                 *limit = (*limit).min(taken);
             } else if learning && halved && taken == batch.len() {
