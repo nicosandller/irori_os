@@ -219,6 +219,23 @@ impl History {
         off_the_runtime(move || recorder.summaries(&entity_id, since))
     }
 
+    /// Keeps hourly summaries a bridge kept from before Irori as this entity's own, before the
+    /// bridge goes.
+    pub fn keep_hours(&self, entity_id: &EntityId, hours: Vec<irori_recorder::SummaryPoint>) {
+        self.recorder.keep_hours(entity_id, hours);
+    }
+
+    /// Keeps what a device that stepped aside recorded, while another stood for it, as the
+    /// other's: for when the first leaves for good (its extension is uninstalled). Each of its
+    /// entities that had one standing for it gives that one its history from the handover's
+    /// span (`docs/specs/config.md` §3.11).
+    pub fn keep_handed_over(&self, handover: &irori_types::Handover) {
+        for (from, to) in &handover.entities {
+            self.recorder
+                .hand_over(from, to, handover.since, handover.at);
+        }
+    }
+
     /// Drops everything recorded for an entity: it has left the home, and a device removed from
     /// the home takes its history with it (`docs/specs/config.md` §3.2). Were it added again, its
     /// table starts from then.
@@ -400,7 +417,10 @@ pub async fn record(core: Core, history: History, mut events: broadcast::Receive
                     history.notice(&entity.id, class);
                 }
             }
-            Ok(Event::EntityRemoved { entity_id }) => history.forget(&entity_id),
+            // A handed-over device's entities step aside with their history.
+            Ok(Event::EntityRemoved { entity_id }) if !core.keeps_history(&entity_id) => {
+                history.forget(&entity_id);
+            }
             // A button has no state to keep, so each press is kept as a row of its own: when,
             // and who asked (its context). Pages draw its day from these.
             Ok(Event::ServiceCalled {

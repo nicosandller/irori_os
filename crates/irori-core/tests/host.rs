@@ -3083,3 +3083,112 @@ async fn an_extension_that_tidies_up_is_asked_before_it_goes() {
     );
     host.shutdown().await;
 }
+
+/// A lamp's bridge, which kept the lamp's history from before Irori: it was on an hour before
+/// Irori's own record of it begins.
+struct KeptBridge;
+impl Protocol for KeptBridge {
+    type Config = NoSettings;
+    const MANIFEST: &'static str = r#"
+        [extension]
+        id = "kept"
+        name = "Kept"
+        version = "0.1.0"
+        irori = ">=0.0.0"
+
+        [[contributes.protocol]]
+        iot_class = "local_push"
+        entity_kinds = ["light"]
+        history = true
+    "#;
+    async fn run(_: NoSettings, mut ctx: ProtocolContext) -> Result<(), ProtocolError> {
+        describe_lamp(&ctx).await?;
+        ctx.report_state(light(true, Some(100), None));
+        while let Some(incoming) = ctx.next().await {
+            if let irori_protocol::Incoming::History(asked) = incoming {
+                assert_eq!(asked.unique_id, uid("lamp-light"), "asked for its own lamp");
+                let at = irori_protocol::types::Timestamp::from_jiff(
+                    asked.until.as_jiff() - jiff::SignedDuration::from_mins(60),
+                );
+                asked.reply(Ok(irori_protocol::Past {
+                    changes: vec![irori_protocol::PastChange {
+                        at,
+                        availability: Availability::Available,
+                        state: Some(State::Light(LightState {
+                            on: true,
+                            brightness: Some(100),
+                            color_mode: None,
+                            color_temp_kelvin: None,
+                            rgb: None,
+                        })),
+                    }],
+                    hours: Vec::new(),
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Handed over from a bridge to an extension that keeps no history, a device's history from
+/// before Irori is still the bridge's to lend: the device is the same, whichever way it's reached.
+#[tokio::test(start_paused = true)]
+async fn a_device_handed_over_still_borrows_what_its_bridge_kept() {
+    let core = Core::new(Arc::new(SystemClock));
+    core.use_history(Arc::new(BeganAnHourAgo::default()));
+    let _host = ExtensionHost::start(
+        &core,
+        vec![
+            builtin::<KeptBridge>().expect("valid"),
+            builtin::<Lamp>().expect("valid"),
+        ],
+        Timing::default(),
+    )
+    .expect("unique ids");
+    let (bridged, native) = (lamp_id("kept"), lamp_id("lamp"));
+    eventually("both lamps are in the home", || {
+        core.state(&bridged).is_some() && core.state(&native).is_some()
+    })
+    .await;
+    assert!(
+        !core.lends_history(&native),
+        "its own extension keeps nothing"
+    );
+
+    // As a real home: only what was added is in it, and the native lamp was.
+    let mut settings = irori_protocol::types::Settings {
+        ask_before_adding: true,
+        ..Default::default()
+    };
+    settings.devices.insert(
+        "lamp_lamp".parse().expect("valid"),
+        irori_protocol::types::DeviceSettings {
+            added: true,
+            ..Default::default()
+        },
+    );
+    settings.handovers.insert(
+        "kept_lamp".parse().expect("valid"),
+        irori_protocol::types::Handover {
+            to: "lamp_lamp".parse().expect("valid"),
+            entities: [(bridged.clone(), native.clone())].into(),
+            at: core.now(),
+            since: None,
+            unique_ids: [(bridged.clone(), uid("lamp-light"))].into(),
+        },
+    );
+    core.apply_settings(settings);
+    eventually("the bridged lamp stepped aside", || {
+        core.state(&bridged).is_none()
+    })
+    .await;
+
+    assert!(core.lends_history(&native));
+    let lent = core
+        .past_changes(&native, a_day_ago(), soon())
+        .await
+        .expect("the bridge's history");
+    assert_eq!(lent.states.len(), 1, "{lent:?}");
+    assert_eq!(lent.states[0].entity_id, native);
+    assert_eq!(lent.borrowed.from, "Kept");
+}

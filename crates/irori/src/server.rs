@@ -34,6 +34,7 @@ mod apps;
 mod assistant;
 mod auth;
 mod backups;
+mod handover;
 mod live;
 mod people;
 mod setup_code;
@@ -249,6 +250,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/devices/{id}",
             patch(edit_device).delete(remove_device),
+        )
+        .route(
+            "/api/devices/{id}/handover",
+            get(handover::plan).post(handover::hand_over),
         )
         .route("/api/entities/{id}", patch(edit_entity))
         .route("/api/entities/{id}/picture", get(camera_picture))
@@ -528,7 +533,29 @@ async fn entity_history(
             format!("there's no entity `{entity_id}`"),
         );
     }
-    let irori_recorder::Changes { states, truncated } = state.0.history.last_day(&entity_id);
+    let irori_recorder::Changes {
+        mut states,
+        truncated,
+    } = state.0.history.last_day(&entity_id);
+    // While another device stood for this one (before a handover, or between two), what it
+    // recorded is this one's history, and what this one recorded meanwhile isn't.
+    for (earlier, handover) in state.0.core.took_over_from(&entity_id) {
+        states.retain(|change| !handover.spans(change.last_updated));
+        states.extend(
+            state
+                .0
+                .history
+                .last_day(&earlier)
+                .states
+                .into_iter()
+                .filter(|change| handover.spans(change.last_updated))
+                .map(|mut change| {
+                    change.entity_id = entity_id.clone();
+                    change
+                }),
+        );
+        states.sort_by_key(|change| change.last_updated);
+    }
     // Before Irori recorded a bridged entity, from the system it bridges. Nothing is asked for
     // an entity whose protocol can't lend history, nor when Irori's own were cut.
     let (states, truncated, borrowed) = if state.0.core.lends_history(&entity_id) {
@@ -670,17 +697,26 @@ async fn entity_summary(
         Ok(since) => since,
         Err(error) => return refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
     };
-    let own = state
-        .0
-        .history
-        .summaries(&entity_id, since)
-        .into_iter()
-        .map(|point| SummaryPointView {
-            start: point.start,
-            value: point.value,
-            min: point.min,
-            max: point.max,
-        });
+    let mut own = state.0.history.summaries(&entity_id, since);
+    // As for the history itself: the other device's, while it stood for this one.
+    for (earlier, handover) in state.0.core.took_over_from(&entity_id) {
+        own.retain(|point| !handover.spans(point.start));
+        own.extend(
+            state
+                .0
+                .history
+                .summaries(&earlier, since)
+                .into_iter()
+                .filter(|point| handover.spans(point.start)),
+        );
+        own.sort_by_key(|point| point.start);
+    }
+    let own = own.into_iter().map(|point| SummaryPointView {
+        start: point.start,
+        value: point.value,
+        min: point.min,
+        max: point.max,
+    });
     let mut points = Vec::new();
     let mut borrowed = None;
     if state.0.core.lends_history(&entity_id)
@@ -3095,6 +3131,11 @@ async fn uninstall(
     // stopped but its devices still in the home.
     tokio::spawn(async move {
         let _claim = claim;
+        // What it lends of the devices handed over from it, read while it can still answer.
+        let lent = match irori_types::ProtocolId::try_from(id.as_str()) {
+            Ok(protocol) => lent_before_leaving(&state, &protocol).await,
+            Err(_) => Vec::new(),
+        };
         match state.0.host.uninstall(&id, force).await {
             Ok(()) => {}
             Err(irori_core::NotRemoved::NotUndone(why)) => {
@@ -3122,12 +3163,94 @@ async fn uninstall(
             .forget_protocol(&state.0.core, &protocol)
             .await
         {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Ok(kept) => {
+                // A device handed over to another extension's leaves its history with it.
+                for handover in &kept {
+                    state.0.history.keep_handed_over(handover);
+                }
+                keep_lent(&state, lent);
+                StatusCode::NO_CONTENT.into_response()
+            }
             Err(e) => edit_failed(e),
         }
     })
     .await
     .unwrap_or_else(|e| refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// What a bridge lent of one entity standing for a device handed over from it.
+struct Lent {
+    entity_id: EntityId,
+    changes: Vec<irori_types::EntityState>,
+    hours: Vec<irori_recorder::SummaryPoint>,
+}
+
+/// Reads what an extension about to be uninstalled lends of the devices handed over from it,
+/// as far back as it's ever asked: once it's gone, there is nobody to ask.
+async fn lent_before_leaving(state: &AppState, protocol: &irori_types::ProtocolId) -> Vec<Lent> {
+    let core = &state.0.core;
+    let back = |days: i64| {
+        irori_types::Timestamp::from_jiff(
+            core.now().as_jiff() - jiff::SignedDuration::from_hours(days * 24),
+        )
+    };
+    let mut lent = Vec::new();
+    for entity_id in core.standing_for_devices_of(protocol) {
+        let deadline = tokio::time::Instant::now() + irori_core::PAST_TIMEOUT;
+        let changes = core
+            .past_changes(&entity_id, back(irori_core::PAST_CHANGES_DAYS), deadline)
+            .await
+            .map(|past| past.states)
+            .unwrap_or_default();
+        let hours = core
+            .past_hours(&entity_id, back(irori_core::PAST_HOURS_DAYS))
+            .await
+            .map(|past| {
+                past.hours
+                    .into_iter()
+                    .map(|hour| irori_recorder::SummaryPoint {
+                        start: hour.start,
+                        value: hour.value,
+                        min: hour.min,
+                        max: hour.max,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        lent.push(Lent {
+            entity_id,
+            changes,
+            hours,
+        });
+    }
+    lent
+}
+
+/// Keeps what a bridge lent as the entities' own history, before where Irori's own record of
+/// each begins, now that it includes what the device that stepped aside recorded.
+fn keep_lent(state: &AppState, lent: Vec<Lent>) {
+    let history = &state.0.history;
+    for Lent {
+        entity_id,
+        changes,
+        hours,
+    } in lent
+    {
+        let began = irori_core::HistorySource::began(history, &entity_id, false);
+        for change in changes {
+            if began.is_none_or(|began| change.last_updated < began) {
+                history.record(entity_id.clone(), change);
+            }
+        }
+        let began = irori_core::HistorySource::began(history, &entity_id, true);
+        history.keep_hours(
+            &entity_id,
+            hours
+                .into_iter()
+                .filter(|hour| began.is_none_or(|began| hour.start < began))
+                .collect(),
+        );
+    }
 }
 
 /// An edit that couldn't be made says why; one that couldn't be written says that instead, because
@@ -7485,6 +7608,471 @@ mod tests {
         assert!(lamp.get("duplicate_of").is_none(), "{lamp}");
         assert!(listed("bridge_hub_plug").is_none());
         assert!(held().is_empty(), "the copy is never offered");
+
+        host.shutdown().await;
+        Ok(())
+    }
+
+    /// One plug, reached directly by `Here` (by its MAC) and through `Hub`, a bridge to another
+    /// system that names the plug's MAC. Each has the plug's relay and motion sensor; the bridge
+    /// also has a "connected" sensor the plug's own extension doesn't.
+    struct Here;
+    struct Hub;
+
+    fn plug_entity(
+        unique_id: &str,
+        device: &str,
+        motion: Option<bool>,
+    ) -> anyhow::Result<irori_types::EntityDescription> {
+        Ok(irori_types::EntityDescription {
+            unique_id: unique_id.parse()?,
+            name: Some(unique_id.rsplit('-').next().unwrap_or(unique_id).parse()?),
+            device_unique_id: Some(device.parse()?),
+            suggested_object_id: None,
+            capabilities: match motion {
+                None => irori_types::Capabilities::Switch(irori_types::SwitchCapabilities {
+                    device_class: None,
+                }),
+                Some(motion) => {
+                    irori_types::Capabilities::BinarySensor(irori_types::BinarySensorCapabilities {
+                        device_class: motion.then_some(irori_types::BinarySensorClass::Motion),
+                    })
+                }
+            },
+            entity_category: None,
+        })
+    }
+
+    impl irori_protocol::Protocol for Here {
+        type Config = NoSettings;
+        const MANIFEST: &'static str = r#"
+            [extension]
+            id = "here"
+            name = "Here"
+            version = "0.1.0"
+            irori = ">=0.0.0"
+
+            [[contributes.protocol]]
+            iot_class = "local_push"
+            entity_kinds = ["switch", "binary_sensor"]
+        "#;
+        async fn run(
+            _: NoSettings,
+            mut ctx: irori_protocol::ProtocolContext,
+        ) -> Result<(), irori_protocol::ProtocolError> {
+            let failed = |e: anyhow::Error| irori_protocol::ProtocolError::new(e.to_string());
+            ctx.describe_device(plain("AA:BB:CC:DD:EE:01", "TS011F").map_err(failed)?)
+                .await?;
+            for (unique_id, motion) in [("plug-relay", None), ("plug-occupancy", Some(true))] {
+                ctx.describe_entity(
+                    plug_entity(unique_id, "AA:BB:CC:DD:EE:01", motion).map_err(failed)?,
+                )
+                .await?;
+            }
+            while ctx.next().await.is_some() {}
+            Ok(())
+        }
+    }
+
+    impl irori_protocol::Protocol for Hub {
+        type Config = NoSettings;
+        const MANIFEST: &'static str = r#"
+            [extension]
+            id = "hub"
+            name = "Hub"
+            version = "0.1.0"
+            irori = ">=0.0.0"
+
+            [[contributes.protocol]]
+            iot_class = "local_push"
+            entity_kinds = ["switch", "binary_sensor"]
+        "#;
+        async fn run(
+            _: NoSettings,
+            mut ctx: irori_protocol::ProtocolContext,
+        ) -> Result<(), irori_protocol::ProtocolError> {
+            let failed = |e: anyhow::Error| irori_protocol::ProtocolError::new(e.to_string());
+            let mut plug = plain("plug", "Kitchen plug").map_err(failed)?;
+            plug.connections = vec![
+                irori_types::Connection::new(irori_types::ConnectionKind::Mac, "aa:bb:cc:dd:ee:01")
+                    .map_err(|e| irori_protocol::ProtocolError::new(e.to_string()))?,
+            ];
+            ctx.describe_device(plug).await?;
+            for (unique_id, motion) in [
+                ("plug-switch", None),
+                ("plug-motion", Some(true)),
+                ("plug-connected", Some(false)),
+            ] {
+                ctx.describe_entity(plug_entity(unique_id, "plug", motion).map_err(failed)?)
+                    .await?;
+            }
+            while ctx.next().await.is_some() {}
+            Ok(())
+        }
+    }
+
+    /// A plug tried through a bridge moves to its own extension and back: it keeps its name and
+    /// room, what names its entities follows it, the bridged one is neither listed nor offered,
+    /// and nothing that names an entity with no counterpart is ever left pointing at nothing.
+    #[tokio::test]
+    async fn a_bridged_device_is_handed_over_to_its_own_extension_and_back() -> anyhow::Result<()> {
+        use std::sync::Mutex;
+        /// The one automation the test's Automations keeps, and how it misbehaves.
+        struct Kettle {
+            flow: serde_json::Value,
+            refuse_saving: bool,
+            fault_with: Option<String>,
+        }
+
+        let core = core();
+        let host = irori_core::ExtensionHost::start(
+            &core,
+            vec![
+                irori_protocol::builtin::<Here>().map_err(anyhow::Error::msg)?,
+                irori_protocol::builtin::<Hub>().map_err(anyhow::Error::msg)?,
+            ],
+            irori_core::Timing::default(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let server = Server::new(core.clone())?;
+        let (bridged, native) = ("hub_plug", "here_aa_bb_cc_dd_ee_01");
+        std::fs::write(
+            server.config_dir().join("areas.toml"),
+            "[areas.kitchen]\nname = \"Kitchen\"\n",
+        )?;
+        std::fs::write(
+            server.config_dir().join("devices.toml"),
+            format!(
+                "[devices.{bridged}]\nadded = true\narea = \"kitchen\"\n\n\
+                 [devices.{native}]\nadded = true\n"
+            ),
+        )?;
+        server
+            .config
+            .edit(&core, |_| Ok(()))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let entity = |device: &str, name: &str| {
+            core.entities()
+                .into_iter()
+                .find(|entity| {
+                    entity
+                        .device_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == device)
+                        && entity.name.as_str() == name
+                })
+                .map(|entity| entity.id.to_string())
+        };
+        for _ in 0..500 {
+            if entity(bridged, "connected").is_some() && entity(native, "occupancy").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let switch = entity(bridged, "switch").expect("the bridged switch");
+        let connected = entity(bridged, "connected").expect("the bridged connected sensor");
+        let relay = entity(native, "relay").expect("the plug's own relay");
+
+        // Automations, answered here: one automation that turns the bridged switch on. Saving
+        // can be made to fail, and checking to find fault with the plug's own relay.
+        let kettle = Arc::new(Mutex::new(Kettle {
+            flow: serde_json::json!({
+                "id": "kettle",
+                "name": "Kettle",
+                "nodes": { "on": { "call": { "entity": switch, "command": "turn_on" } } },
+            }),
+            refuse_saving: false,
+            fault_with: None,
+        }));
+        let mut asked = core.answer_app_requests_here(&"automations".parse()?);
+        let answering = kettle.clone();
+        tokio::spawn(async move {
+            while let Some(call) = asked.recv().await {
+                let mut kettle = answering.lock().expect("the automation");
+                let answer = match call.method.as_str() {
+                    "flows.list" => Ok(serde_json::json!({
+                        "flows": [{ "id": "kettle", "name": "Kettle" }],
+                    })),
+                    "flows.get" => Ok(serde_json::json!({ "flow": kettle.flow, "problems": [] })),
+                    "flows.validate" => Ok(match &kettle.fault_with {
+                        Some(entity)
+                            if call.params["flow"].to_string().contains(entity.as_str()) =>
+                        {
+                            serde_json::json!([{ "severity": "error", "message": "a number isn't text" }])
+                        }
+                        _ => serde_json::json!([]),
+                    }),
+                    "flows.save" if kettle.refuse_saving => Err("the disk is full".to_owned()),
+                    "flows.save" => {
+                        kettle.flow = call.params["flow"].clone();
+                        Ok(serde_json::json!({ "version": "2", "problems": [] }))
+                    }
+                    other => Err(format!("not asked of this test: {other}")),
+                };
+                let _ = call.reply.send(answer);
+            }
+        });
+        let flow_names = |entity: &str| {
+            kettle
+                .lock()
+                .expect("the automation")
+                .flow
+                .to_string()
+                .contains(entity)
+        };
+
+        assert_eq!(
+            server.read("/api/devices").await?.as_array().map(|all| all
+                .iter()
+                .find(|d| d["id"] == bridged)
+                .map(|d| d["duplicate_of"].clone())),
+            Some(Some(serde_json::json!(native)))
+        );
+
+        // A helper that names the sensor nothing stands for: refused, with nothing changed.
+        let helpers = server.config_dir().join("extensions/helpers.toml");
+        std::fs::create_dir_all(server.config_dir().join("extensions"))?;
+        std::fs::write(
+            &helpers,
+            format!(
+                "[groups.kitchen]\nname = \"Kitchen\"\nmembers = [\"{switch}\", \"{connected}\"]\n"
+            ),
+        )?;
+        let path = format!("/api/devices/{bridged}/handover");
+        let plan = server.read(&path).await?;
+        assert!(
+            plan["blocked"]
+                .as_str()
+                .is_some_and(|why| why.contains("Kitchen")),
+            "{plan}"
+        );
+        let (status, body) = server
+            .json("POST", &path, serde_json::json!({"to": native}))
+            .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!server.config_dir().join("handovers.toml").exists());
+
+        std::fs::write(
+            &helpers,
+            format!("[groups.kitchen]\nname = \"Kitchen\"\nmembers = [\"{switch}\"]\n"),
+        )?;
+        let plan = server.read(&path).await?;
+        assert!(plan.get("blocked").is_none(), "{plan}");
+        assert_eq!(plan["to"]["id"], native, "{plan}");
+        assert_eq!(plan["back"], false, "{plan}");
+        assert_eq!(plan["name"], "Kitchen plug", "{plan}");
+        assert_eq!(plan["area"], "kitchen", "{plan}");
+        assert_eq!(plan["entities"].as_array().map(Vec::len), Some(2), "{plan}");
+        assert_eq!(plan["left_behind"][0]["id"], connected.as_str(), "{plan}");
+        assert_eq!(plan["helpers"][0]["id"], "groups.kitchen", "{plan}");
+        assert_eq!(plan["automations"][0]["id"], "kettle", "{plan}");
+
+        // An automation that wouldn't work with the relay stops it, before anything is changed.
+        kettle.lock().expect("the automation").fault_with = Some(relay.clone());
+        let plan = server.read(&path).await?;
+        assert!(
+            plan["blocked"]
+                .as_str()
+                .is_some_and(|why| why.contains("Kettle") && why.contains("a number isn't text")),
+            "{plan}"
+        );
+        kettle.lock().expect("the automation").fault_with = None;
+
+        // Shown one device, asked about another: nothing is done.
+        let (status, _) = server
+            .json("POST", &path, serde_json::json!({"to": bridged}))
+            .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // What the bridged switch recorded an hour ago, and the relay's own since. The server
+        // under test isn't subscribed to the core, so both are handed to the diary.
+        let earlier = |entity: &str| -> anyhow::Result<irori_types::EntityState> {
+            let mut state = core
+                .state(&entity.parse()?)
+                .ok_or_else(|| anyhow::anyhow!("no state for {entity}"))?;
+            let hour_ago = irori_types::Timestamp::from_jiff(
+                state.last_updated.as_jiff() - jiff::SignedDuration::from_hours(1),
+            );
+            (state.last_changed, state.last_updated, state.last_reported) =
+                (hour_ago, hour_ago, hour_ago);
+            Ok(state)
+        };
+        let before = earlier(&switch)?;
+        let hour_ago = serde_json::to_value(before.last_updated)?;
+        server.history.record(switch.parse()?, before);
+        let now = core
+            .state(&relay.parse()?)
+            .ok_or_else(|| anyhow::anyhow!("no state for the relay"))?;
+        server.history.record(relay.parse()?, now);
+
+        let (status, body) = server
+            .json("POST", &path, serde_json::json!({"to": native}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let devices = server.read("/api/devices").await?;
+        let listed = |id: &str| {
+            devices
+                .as_array()
+                .and_then(|all| all.iter().find(|d| d["id"] == id))
+                .cloned()
+        };
+        assert!(listed(bridged).is_none(), "the bridged one stepped aside");
+        let own = listed(native).expect("the plug's own is in the home");
+        assert_eq!(own["name"], "Kitchen plug", "{own}");
+        assert_eq!(own["area_id"], "kitchen", "{own}");
+        assert!(
+            core.held_devices()
+                .iter()
+                .all(|held| held.id.as_str() != bridged),
+            "the bridged one isn't offered"
+        );
+        assert!(core.keeps_history(&switch.parse()?), "its history is kept");
+        assert!(
+            flow_names(&relay) && !flow_names(&switch),
+            "the automation follows it"
+        );
+
+        // The relay's history is the switch's until the handover, then its own: not what it
+        // recorded while both were in the home.
+        let later = core
+            .state(&relay.parse()?)
+            .map(|mut state| {
+                state.last_updated = core.now();
+                state
+            })
+            .ok_or_else(|| anyhow::anyhow!("no state for the relay"))?;
+        let after = later.last_updated;
+        server.history.record(relay.parse()?, later);
+        let history = server.read(&format!("/api/history/{relay}")).await?;
+        let times = |history: &serde_json::Value, entity: &str| -> Vec<serde_json::Value> {
+            let states = history["states"].as_array().cloned().unwrap_or_default();
+            assert!(
+                states.iter().all(|change| change["entity_id"] == entity),
+                "told as {entity}'s: {history}"
+            );
+            states
+                .into_iter()
+                .map(|change| change["last_updated"].clone())
+                .collect()
+        };
+        assert_eq!(
+            times(&history, &relay),
+            [hour_ago.clone(), serde_json::to_value(after)?],
+            "{history}"
+        );
+        let group = std::fs::read_to_string(&helpers)?;
+        assert!(
+            group.contains(&relay) && !group.contains(&switch),
+            "{group}"
+        );
+        let written = std::fs::read_to_string(server.config_dir().join("handovers.toml"))?;
+        assert!(
+            written.contains(&format!("[handovers.{bridged}]")),
+            "{written}"
+        );
+        assert!(written.contains(&format!("to = \"{native}\"")), "{written}");
+
+        // And back. Automations failing part way leaves both in the home, the automation as it
+        // was, and the handing back to be finished from the same page.
+        let path = format!("/api/devices/{native}/handover");
+        let plan = server.read(&path).await?;
+        assert_eq!(plan["back"], true, "{plan}");
+        assert_eq!(plan["to"]["id"], bridged, "{plan}");
+        kettle.lock().expect("the automation").refuse_saving = true;
+        let (status, body) = server
+            .json("POST", &path, serde_json::json!({"to": bridged}))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(
+            body["error"].as_str().is_some_and(
+                |why| why.contains("Nothing was changed") && why.contains("back in the home")
+            ),
+            "{body}"
+        );
+        let in_home = server.read("/api/devices").await?;
+        for id in [bridged, native] {
+            assert!(
+                in_home
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|d| d["id"] == id)),
+                "{id} is in the home: {in_home}"
+            );
+        }
+        assert!(
+            flow_names(&relay),
+            "the automation names a device in the home"
+        );
+        let plan = server.read(&path).await?;
+        assert_eq!(plan["back"], true, "still offered, to finish: {plan}");
+        kettle.lock().expect("the automation").refuse_saving = false;
+        let (status, body) = server
+            .json("POST", &path, serde_json::json!({"to": bridged}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            flow_names(&switch) && !flow_names(&relay),
+            "the automation follows it back"
+        );
+        // The switch's history is its own, with what the relay recorded while it stood for it.
+        let history = server.read(&format!("/api/history/{switch}")).await?;
+        assert_eq!(
+            times(&history, &switch),
+            [hour_ago, serde_json::to_value(after)?],
+            "{history}"
+        );
+        let devices = server.read("/api/devices").await?;
+        let back = devices
+            .as_array()
+            .and_then(|all| all.iter().find(|d| d["id"] == bridged))
+            .cloned()
+            .expect("the bridged one is back");
+        assert_eq!(back["name"], "Kitchen plug", "{back}");
+        assert_eq!(back["area_id"], "kitchen", "{back}");
+        assert!(
+            !devices
+                .as_array()
+                .is_some_and(|all| all.iter().any(|d| d["id"] == native))
+        );
+        assert!(
+            core.held_devices()
+                .iter()
+                .all(|held| held.id.as_str() != native),
+            "the plug's own isn't offered either while it's handed back"
+        );
+        let group = std::fs::read_to_string(&helpers)?;
+        assert!(
+            group.contains(&switch) && !group.contains(&relay),
+            "{group}"
+        );
+        let written = std::fs::read_to_string(server.config_dir().join("handovers.toml"))?;
+        assert!(
+            written.contains(&format!("[handovers.{native}]")),
+            "{written}"
+        );
+        assert!(
+            !written.contains(&format!("[handovers.{bridged}]")),
+            "{written}"
+        );
+
+        // Removing the device it was handed back to drops the handover: the plug's own is then
+        // offered like any found device.
+        let (status, body) = server
+            .json(
+                "DELETE",
+                &format!("/api/devices/{bridged}"),
+                serde_json::json!(null),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let written = std::fs::read_to_string(server.config_dir().join("handovers.toml"))?;
+        assert!(!written.contains("[handovers."), "{written}");
+        assert!(
+            core.held_devices()
+                .iter()
+                .any(|held| held.id.as_str() == native),
+            "the plug's own is offered again"
+        );
 
         host.shutdown().await;
         Ok(())
@@ -13677,6 +14265,8 @@ mod tests {
         ("POST", "/api/extensions/{id}/layout", Run),
         ("PATCH", "/api/devices/{id}", Run),
         ("DELETE", "/api/devices/{id}", Run),
+        ("GET", "/api/devices/{id}/handover", Run),
+        ("POST", "/api/devices/{id}/handover", Run),
         ("PATCH", "/api/entities/{id}", Run),
         ("GET", "/api/entities/{id}/picture", Hidden),
         ("GET", "/api/entities/{id}/live", Hidden),

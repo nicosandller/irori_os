@@ -795,6 +795,54 @@ impl Core {
         read(&self.0.home).entity_key(id)
     }
 
+    /// The devices handed over to another way of reaching them (`handovers.toml`), by the id
+    /// of the one that stepped aside.
+    pub fn handovers(&self) -> BTreeMap<DeviceId, irori_types::Handover> {
+        read(&self.0.home).settings().handovers.clone()
+    }
+
+    /// The entities this one took over from, each with the handover that says when: what they
+    /// recorded in that span is shown as this one's history (`Handover::spans`). Empty in a
+    /// home that never handed a device over.
+    pub fn took_over_from(&self, entity: &EntityId) -> Vec<(EntityId, irori_types::Handover)> {
+        let home = read(&self.0.home);
+        home.settings()
+            .handovers
+            .values()
+            .flat_map(|handover| {
+                handover
+                    .entities
+                    .iter()
+                    .filter(|(_, now)| *now == entity)
+                    .map(|(before, _)| (before.clone(), handover.clone()))
+            })
+            .collect()
+    }
+
+    /// The entities standing for those of devices that stepped aside and came through
+    /// `protocol`: what that protocol lends of them is theirs to keep once it's gone.
+    pub fn standing_for_devices_of(&self, protocol: &ProtocolId) -> Vec<EntityId> {
+        let home = read(&self.0.home);
+        home.settings()
+            .handovers
+            .iter()
+            .filter(|(from, _)| home.found_protocol(from).as_ref() == Some(protocol))
+            .flat_map(|(_, handover)| handover.entities.values().cloned())
+            .collect()
+    }
+
+    /// Whether this entity's history stays although it left the home: its device was handed
+    /// over to another way of reaching it.
+    pub fn keeps_history(&self, entity: &EntityId) -> bool {
+        read(&self.0.home).keeps_history(entity)
+    }
+
+    /// Whether two devices are one piece of hardware that two extensions reach
+    /// (`docs/specs/protocols.md` §6.1).
+    pub fn same_hardware(&self, one: &DeviceId, other: &DeviceId) -> bool {
+        read(&self.0.home).same_hardware(one, other)
+    }
+
     /// Brings the registry in line with what a person has said, publishing what changed.
     ///
     /// This is the only way settings reach the core, whether they came from a UI edit or from
@@ -1376,6 +1424,16 @@ impl Core {
         }
     }
 
+    /// Hands what is asked of `extension`'s engine to the caller instead of a process, until the
+    /// receiver is dropped. For tests of what asks an engine (the server's handover asks
+    /// Automations), which have no engine binary to start.
+    #[doc(hidden)]
+    pub fn answer_app_requests_here(&self, extension: &ExtensionId) -> mpsc::Receiver<AppCall> {
+        let (calls, asked) = mpsc::channel(16);
+        write(&self.0.app_links).insert(extension.clone(), calls);
+        asked
+    }
+
     /// Asks an extension's engine something on behalf of its page, and waits for the answer (at
     /// most [`APP_REQUEST_TIMEOUT`]).
     pub async fn app_request(
@@ -1729,13 +1787,46 @@ impl Core {
     }
 
     /// The extension that would lend an entity's history, its name, and the entity's
-    /// `unique_id` there.
+    /// `unique_id` there. For an entity that took over from one that stepped aside, and whose
+    /// own extension lends nothing, the one it took over from's: what a bridge kept from before
+    /// Irori is the history of the device, whichever way Irori now reaches it.
     fn lender(&self, entity_id: &EntityId) -> Option<(ExtensionId, String, UniqueId)> {
-        let (protocol, unique_id) = {
+        let (own, earlier) = {
             let home = read(&self.0.home);
-            let entity = home.entity(entity_id)?;
-            (entity.protocol.clone(), entity.unique_id.clone())
+            let own = home
+                .entity(entity_id)
+                .map(|entity| (entity.protocol.clone(), entity.unique_id.clone()));
+            let earlier: Vec<(ProtocolId, UniqueId)> = home
+                .settings()
+                .handovers
+                .iter()
+                .flat_map(|(from, handover)| {
+                    handover
+                        .entities
+                        .iter()
+                        .filter(|(_, now)| *now == entity_id)
+                        .filter_map(|(before, _)| {
+                            Some((
+                                home.found_protocol(from)?,
+                                handover.unique_ids.get(before)?.clone(),
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            (own?, earlier)
         };
+        std::iter::once(own)
+            .chain(earlier)
+            .find_map(|(protocol, unique_id)| self.lends(&protocol, unique_id))
+    }
+
+    /// Whether `protocol` lends history, by its name, with what it calls the entity.
+    fn lends(
+        &self,
+        protocol: &ProtocolId,
+        unique_id: UniqueId,
+    ) -> Option<(ExtensionId, String, UniqueId)> {
         let extension = ExtensionId::try_from(protocol.as_str()).ok()?;
         let name = read(&self.0.extensions)
             .get(&extension)
@@ -2091,7 +2182,10 @@ impl Core {
             }
             // History is told directly: a listener that falls behind the bus would miss the
             // event, and the entity's rows would outlive it.
-            if let Event::EntityRemoved { entity_id } = &event {
+            // A handed-over device's entities step aside with their history.
+            if let Event::EntityRemoved { entity_id } = &event
+                && !self.keeps_history(entity_id)
+            {
                 let history = read(&self.0.history).clone();
                 if let Some(history) = history {
                     history.forget(entity_id);
@@ -2267,6 +2361,11 @@ impl Core {
 
     /// The entities a device keeps — in the home, or remembered for a found one — as protocol
     /// and unique id pairs, the two fields an `entities.toml` key is made of.
+    /// Whose a device is and what that protocol calls it, in the home or only found.
+    pub fn device_key(&self, id: &DeviceId) -> Option<(ProtocolId, UniqueId)> {
+        read(&self.0.home).device_key(id)
+    }
+
     pub fn device_entity_keys(&self, id: &DeviceId) -> Option<Vec<(ProtocolId, UniqueId)>> {
         read(&self.0.home).device_entity_keys(id)
     }

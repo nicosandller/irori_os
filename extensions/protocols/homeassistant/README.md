@@ -182,6 +182,15 @@ Irori goes to that entity, with a service of its own kind. So Irori can switch, 
 send commands, and Automations flows can do the same. For a read-only try, turn off "Let Irori
 control devices": every command is then answered "read-only" and no service call is sent.
 
+## Moving a device to Irori's own extension
+
+When one of Irori's own extensions (Zigbee, ESPHome, MQTT…) reaches a device this one brought
+over, both are recognised as one device (the same MAC, IEEE address or serial). The bridged one's
+page then has a **Hand over to Irori** button beside Ask and Remove: the device keeps its name, room, spot on the floorplan and history, and
+the automations and helpers that use it are changed to use the native one. Nothing is changed in
+Home Assistant. It can be handed back from the native device's page. See
+`docs/specs/config.md` §3.11.
+
 ## Settings
 
 ```toml
@@ -252,5 +261,5 @@ extension then says so on its page and asks for another token there.
   off isn't in what's lent, since only Home Assistant's significant changes are asked for. Each
   change that is has the brightness, position or temperature it had then.
 - A welcome step for trying Irori this way (#166), warning that a flow and a Home Assistant
-  automation act on the same device (#169), handing a device over from Home Assistant to a native extension (#168), and Irori as a Home Assistant app
-  on Home Assistant OS (#171).
+  automation act on the same device (#169), and Irori as a Home Assistant app on Home
+  Assistant OS (#171).

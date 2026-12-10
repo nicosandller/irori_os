@@ -47,6 +47,10 @@ struct Shape {
     /// The other extensions that reach this same device, by their own names where the page
     /// knows them (`docs/specs/protocols.md` §6.1). In the shape for the same reason.
     also_through: Vec<String>,
+    /// Whether it may be handed over to another way of reaching it, or back: it's a copy of
+    /// another device, or another extension reaches it too. The card asks Irori which, and
+    /// draws nothing when neither can be done.
+    may_hand_over: bool,
 }
 
 #[component]
@@ -138,7 +142,13 @@ fn shape_of(home: &Home, id: &str) -> Shape {
                 .collect()
         })
         .unwrap_or_default();
+    // Whether the twin is in the home doesn't decide it: one handed over steps aside and
+    // waits, and is handed back from here.
+    let may_hand_over = device
+        .as_ref()
+        .is_some_and(|device| !device.also_through.is_empty() || device.duplicate_of.is_some());
     Shape {
+        may_hand_over,
         device,
         areas: home.areas.clone(),
         entities,
@@ -317,6 +327,7 @@ fn page(
     // goes and how to get the device back, which is the part worth reading before pressing it.
     let confirming = RwSignal::new(false);
     let removed = device.id.clone();
+    let handed = device.id.clone();
     // Whether its protocol keeps a network the device has to leave too, and what that's called.
     let (network, unpairs) = live.home.with_untracked(|home| {
         home.extensions
@@ -331,6 +342,7 @@ fn page(
         Memo::new(move |_| live.home.with(|home| crate::side::of(home, &protocol)))
     };
     let twin = shape.twin.clone();
+    let may_hand_over = shape.may_hand_over;
     let what = device.name.to_string();
     let name = device.name.to_string();
     let description = device
@@ -397,6 +409,9 @@ fn page(
                 }}
             </h1>
             <div class="page-actions">
+                {may_hand_over.then(|| view! {
+                    <crate::handover::HandoverButton device=handed.clone() />
+                })}
                 // Ask is quiet until a model is ready, and still a button: a disabled control
                 // would swallow the click that opens Settings.
                 <crate::assistant::Ask
@@ -459,8 +474,8 @@ fn page(
                     <dt>"Run by"</dt>
                     <dd>{side.words()}</dd>
                 })}
-                // The same hardware, found by another extension too: one line, until handing it
-                // over from one to the other is something this page offers.
+                // The same hardware, found by another extension too. Handing it over from one to
+                // the other is the card below.
                 {(!also_through.is_empty()).then(|| view! {
                     <dt>"Also reachable through"</dt>
                     <dd>{also_through.join(", ")}</dd>

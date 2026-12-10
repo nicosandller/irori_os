@@ -13,8 +13,8 @@ use irori_core::Core;
 use std::collections::BTreeSet;
 
 use irori_types::{
-    DeviceId, ExtensionId, ExtensionSettings, HomeSettings, ProtocolId, Settings, SettingsKey,
-    UniqueId, User, UserId,
+    DeviceId, ExtensionId, ExtensionSettings, Handover, HomeSettings, ProtocolId, Settings,
+    SettingsKey, UniqueId, User, UserId,
 };
 use tokio::sync::Mutex;
 
@@ -275,6 +275,7 @@ impl Config {
             .into_iter()
             .map(|(protocol, unique_id)| SettingsKey::new(protocol, unique_id))
             .collect();
+        // A device that is in the home is never one that stepped aside, so nothing is kept.
         forget(
             &mut settings,
             |device| device == id,
@@ -297,11 +298,14 @@ impl Config {
     /// same as removing each of them, including the ones that aren't around right now. Without
     /// this, installing the extension again would put every device it ever had straight back in
     /// the home, because their `devices.toml` rows would still say they'd been added.
+    ///
+    /// Returns the handovers from one of its devices to a device of another extension: the
+    /// history the first recorded while the second stood for it is to be kept as the second's.
     pub async fn forget_protocol(
         &self,
         core: &Core,
         protocol: &ProtocolId,
-    ) -> Result<(), EditError> {
+    ) -> Result<Vec<Handover>, EditError> {
         let mut store = self.0.lock().await;
         report(&store.reload());
 
@@ -315,13 +319,13 @@ impl Config {
             .filter_map(|id| ProtocolId::try_from(id.as_str()).ok())
             .filter(|other| other != protocol)
             .collect();
-        forget(
+        let kept = forget(
             &mut settings,
             |device| brought_in_by(device, protocol, &others),
             |key| &key.protocol == protocol,
         );
         if settings == before {
-            return Ok(());
+            return Ok(kept);
         }
         let written = store.save(&settings).map_err(EditError::Io)?;
         if !written.is_empty() {
@@ -329,7 +333,7 @@ impl Config {
             tracing::info!(files = ?files, extension = %protocol, "config written");
         }
         core.apply_settings(settings);
-        Ok(())
+        Ok(kept)
     }
 
     /// One extension's `extensions/<id>.toml` as it currently stands.
@@ -808,18 +812,32 @@ impl People {
 }
 
 /// Takes the chosen devices and entities out of `settings`, and the devices off the floorplan.
+/// Returns the handovers from a device that goes to one that stays: what the first recorded
+/// while the second stood for it is the second's to keep (`docs/specs/config.md` §3.11).
 fn forget(
     settings: &mut Settings,
     device: impl Fn(&DeviceId) -> bool,
     entity: impl Fn(&SettingsKey) -> bool,
-) {
+) -> Vec<Handover> {
+    let kept: Vec<Handover> = settings
+        .handovers
+        .iter()
+        .filter(|(from, handover)| device(from) && !device(&handover.to))
+        .map(|(_, handover)| handover.clone())
+        .collect();
     settings.devices.retain(|id, _| !device(id));
     settings.entities.retain(|key, _| !entity(key));
+    // A handover from or to a device that is gone has nothing left to hand back: the one that
+    // stepped aside is then a found device like any other.
+    settings
+        .handovers
+        .retain(|from, handover| !device(from) && !device(&handover.to));
     for level in settings.floorplan.floors.values_mut() {
         level
             .devices
             .retain(|placed| !placed.device.as_ref().is_some_and(&device));
     }
+    kept
 }
 
 /// Whether `device` came in through `protocol`: its id starts with the protocol's, the way
@@ -1143,6 +1161,42 @@ mod tests {
         let entities = std::fs::read_to_string(dir.path().join("entities.toml"))?;
         assert!(!entities.contains("demo/lamp-light"), "{entities}");
         assert!(entities.contains("esphome/00:11-light"), "{entities}");
+        Ok(())
+    }
+
+    /// Uninstalling a bridge after handing its devices over is how a move to Irori's own
+    /// extensions ends: the handover goes, and what it lent the device that took over is handed
+    /// back to be kept as that one's history. One to a device that also goes is just dropped.
+    #[tokio::test]
+    async fn forgetting_a_protocol_returns_the_handovers_whose_history_stays() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("devices.toml"),
+            "[devices.esphome_00_11]\nadded = true\n",
+        )?;
+        std::fs::write(
+            dir.path().join("handovers.toml"),
+            "[handovers.demo_plug]\nto = \"esphome_00_11\"\nat = \"2026-12-01T00:00:00Z\"\n\
+             entities = { \"switch.demo_plug\" = \"switch.esphome_plug\" }\n\n\
+             [handovers.demo_lamp]\nto = \"demo_lamp_too\"\nat = \"2026-12-01T00:00:00Z\"\n",
+        )?;
+        let core = core();
+        let config = Config::open_dir(dir.path(), &core);
+
+        let kept = config
+            .forget_protocol(&core, &"demo".parse().expect("a valid protocol id"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].to.as_str(), "esphome_00_11");
+        assert_eq!(
+            kept[0].entities.get(&"switch.demo_plug".parse()?),
+            Some(&"switch.esphome_plug".parse()?)
+        );
+        let written = std::fs::read_to_string(dir.path().join("handovers.toml"))?;
+        assert!(!written.contains("[handovers."), "{written}");
         Ok(())
     }
 
