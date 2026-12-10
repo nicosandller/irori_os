@@ -513,7 +513,7 @@ pub fn plan_keeping(
             unique_id,
             name: home,
             reason: format!(
-                "{over} more entities qualify than the {MAX_ENTITIES} this extension brings over. Leave some integrations or areas out in its settings."
+                "{over} more entities match than the {MAX_ENTITIES} this extension can import. Exclude some integrations or areas in its settings."
             ),
             secret: None,
         });
@@ -978,10 +978,10 @@ pub fn capabilities(domain: &str, a: &Map<String, Value>) -> Result<Capabilities
                 .collect();
             if modes.is_empty() {
                 return Err(Some(if listed.is_empty() {
-                    "it doesn't say which modes it has".to_owned()
+                    "it does not say which modes it has".to_owned()
                 } else {
                     format!(
-                        "its modes ({}) aren't ones Irori's water heaters have",
+                        "its modes ({}) are not supported by Irori's water heaters",
                         listed.join(", ")
                     )
                 }));
@@ -1054,7 +1054,7 @@ pub fn capabilities(domain: &str, a: &Map<String, Value>) -> Result<Capabilities
         "input_button" => json!({ "kind": "button" }),
         other => {
             return Err(irori_has(other).then(|| {
-                "Irori has this kind of entity, but the Home Assistant extension doesn't bring it over yet".to_owned()
+                "Irori supports this kind of entity, but the Home Assistant extension does not import it yet".to_owned()
             }));
         }
     };
@@ -1075,7 +1075,9 @@ pub fn capabilities(domain: &str, a: &Map<String, Value>) -> Result<Capabilities
                     return Ok(caps);
                 }
             }
-            Err(Some(format!("Irori couldn't read what it can do: {first}")))
+            Err(Some(format!(
+                "Irori could not read its capabilities: {first}"
+            )))
         }
     }
 }
@@ -1446,7 +1448,7 @@ pub fn reading(caps: &Capabilities, s: &str, a: &Map<String, Value>) -> Reading 
     match serde_json::from_value::<State>(value) {
         Ok(state) => Reading::Value(Some(state)),
         Err(why) => {
-            tracing::debug!(%why, state = s, "a value Irori doesn't take");
+            tracing::debug!(%why, state = s, "a value Irori does not take");
             Reading::Value(None)
         }
     }
@@ -1464,7 +1466,7 @@ pub fn command(
     let full = service.name().as_str();
     let (kind, action) = full
         .split_once('.')
-        .ok_or_else(|| ServiceError::failed(format!("`{full}` isn't a service")))?;
+        .ok_or_else(|| ServiceError::failed(format!("`{full}` is not a service")))?;
     // The service is of the kind Irori knows the entity as; Home Assistant's own domain is the
     // entity's (a helper's `input_boolean` for a switch's `turn_on`).
     let domain = bridged.domain();
@@ -1472,7 +1474,7 @@ pub fn command(
         .is_ok_and(|named| named == kind);
     if !is_kind || !carried(domain) {
         return Err(ServiceError::failed(format!(
-            "`{full}` isn't for {}",
+            "`{full}` is not for {}",
             bridged.entity_id
         )));
     }
@@ -1538,7 +1540,7 @@ pub fn command(
         // The core answers these itself, with a `set_value` (`docs/specs/protocols.md` §7.1).
         ("number", "increment" | "decrement") => {
             return Err(ServiceError::failed(format!(
-                "`{full}` isn't sent to a protocol"
+                "`{full}` is not sent to a protocol"
             )));
         }
         (_, action) => action,

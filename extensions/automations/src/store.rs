@@ -101,7 +101,9 @@ impl Store {
         {
             self.problems.push(FileProblem {
                 file: self.flows_dir.display().to_string(),
-                reason: "can't read this folder; the flows already loaded keep running".into(),
+                reason:
+                    "cannot read this folder; the flows that are already loaded continue to run"
+                        .into(),
             });
             return;
         }
@@ -117,7 +119,7 @@ impl Store {
             let Ok(id) = RuleId::try_from(stem) else {
                 self.problems.push(FileProblem {
                     file,
-                    reason: "the file name has to be a flow id: lowercase letters, digits and _"
+                    reason: "the file name must be a flow ID: lowercase letters, digits and _"
                         .into(),
                 });
                 continue;
@@ -143,7 +145,7 @@ impl Store {
     /// regular user who saved it, if one did.
     pub fn save(&mut self, flow: &Flow, now: Timestamp, by: Option<&UserId>) -> Result<(), String> {
         std::fs::create_dir_all(&self.flows_dir)
-            .map_err(|e| format!("couldn't create {}: {e}", self.flows_dir.display()))?;
+            .map_err(|e| format!("could not create {}: {e}", self.flows_dir.display()))?;
         let path = self.flows_dir.join(format!("{}.json", flow.id));
         let text = serde_json::to_string_pretty(flow).map_err(|e| e.to_string())?;
         write_atomically(&path, text.as_bytes())?;
@@ -157,7 +159,7 @@ impl Store {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("couldn't delete {}: {e}", path.display())),
+            Err(e) => return Err(format!("could not delete {}: {e}", path.display())),
         }
         // Its versions and runs stay, to look back on; how it was tested goes with it.
         let _ = std::fs::remove_file(self.tests_file(id));
@@ -263,7 +265,7 @@ impl Store {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "couldn't clear the runs in progress");
+                    tracing::warn!(path = %path.display(), %error, "could not clear the runs in progress");
                 }
             }
             return;
@@ -275,7 +277,7 @@ impl Store {
         let part = path.with_extension("json.part");
         let written = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path));
         if let Err(error) = written {
-            tracing::warn!(path = %path.display(), %error, "couldn't keep the runs in progress");
+            tracing::warn!(path = %path.display(), %error, "could not keep the runs in progress");
         }
     }
 
@@ -330,11 +332,11 @@ fn listing(dir: &Path) -> BTreeMap<PathBuf, Option<SystemTime>> {
 }
 
 fn read_flow(path: &Path, id: &RuleId) -> Result<Flow, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("can't read it: {e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read it: {e}"))?;
     let flow: Flow = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if &flow.id != id {
         return Err(format!(
-            "its id is \"{}\"; the file name has to match the id, like flows/{}.json",
+            "its ID is \"{}\"; the file name must match the ID, for example flows/{}.json",
             flow.id, flow.id
         ));
     }
@@ -368,7 +370,7 @@ fn append<T: serde::Serialize + DeserializeOwned>(path: &Path, value: &T, kept: 
         .open(path)
         .and_then(|mut file| writeln!(file, "{line}"));
     if let Err(error) = appended {
-        tracing::warn!(path = %path.display(), %error, "couldn't keep a record");
+        tracing::warn!(path = %path.display(), %error, "could not keep a record");
         return;
     }
     let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -384,11 +386,11 @@ fn append<T: serde::Serialize + DeserializeOwned>(path: &Path, value: &T, kept: 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let writing = path.with_extension("writing");
     let mut file = std::fs::File::create(&writing)
-        .map_err(|e| format!("couldn't write {}: {e}", writing.display()))?;
+        .map_err(|e| format!("could not write {}: {e}", writing.display()))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("couldn't write {}: {e}", writing.display()))?;
-    std::fs::rename(&writing, path).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+        .map_err(|e| format!("could not write {}: {e}", writing.display()))?;
+    std::fs::rename(&writing, path).map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -474,7 +476,7 @@ mod tests {
         assert!(
             store.problems()[0]
                 .reason
-                .contains("can't read this folder")
+                .contains("cannot read this folder")
         );
     }
 }

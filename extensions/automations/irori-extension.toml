@@ -7,7 +7,7 @@ irori = ">=1.9.0"
 # can ask the shell to add devices (`add_devices`); an older core doesn't know the message and would
 # drop this extension's link at it. 1.5.0 has people with rooms (`users = true` below, `get_reach`, who is asking). 1.4.0 has the
 # `update` kind, and entity format 17 with it.
-description = "Build automations as flows on a canvas, watch them run, and see why one didn't."
+description = "Build automations as flows on a canvas, follow their runs, and see why a flow did not run."
 icon = "icon.svg"
 # Format 28 adds remotes and calendars, whose value is whether they're on; the weather, whose value
 # is its condition (`sunny`, `rainy`…); to-do lists, whose value is how many items are left; and

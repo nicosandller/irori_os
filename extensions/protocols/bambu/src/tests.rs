@@ -348,7 +348,7 @@ async fn a_dropped_connection_is_unavailable_until_the_printer_is_back() {
             log.availability == [Availability::Unavailable]
         })
         .await;
-    world.health("can't be reached").await;
+    world.health("cannot be reached").await;
 
     // It connects again by itself, and asks for the whole status again.
     until("the second status request", || fake.requests() == 2).await;
