@@ -359,6 +359,112 @@ fn a_hold_that_resets_is_a_near_miss_and_one_that_lasts_fires() {
 }
 
 #[test]
+fn a_hold_starts_again_when_its_entity_comes_back_with_the_value_it_had() {
+    let held = || {
+        flow(serde_json::json!({
+            "id": "held", "name": "Held",
+            "nodes": {
+                "motion": { "type": "trigger", "trigger": { "type": "state", "entity": MOTION, "to": true, "for": "5s" } },
+                "on": { "type": "call", "service": "light.turn_on", "entity": LIGHT }
+            },
+            "wires": [["motion", "on"]]
+        }))
+    };
+    // As after a restart: the motion sensor is back in the home, unavailable, still "on".
+    let mut engine = engine_with(held());
+    let mut restored = flag(MOTION, true, 1);
+    restored.availability = Availability::Unavailable;
+    change(&mut engine, restored);
+    let _ = effects(&mut engine, at(1));
+
+    change(&mut engine, flag(MOTION, true, 10));
+    engine.advance(at(15));
+    let (calls, done, _) = effects(&mut engine, at(15));
+    assert_eq!(calls.len(), 1, "the hold counted from when it came back");
+    assert!(
+        done[0].steps[0]
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("held on for 5s")),
+        "{:?}",
+        done[0].steps[0].note
+    );
+
+    // A trigger without a hold doesn't take coming back for a change.
+    let plain = flow(serde_json::json!({
+        "id": "plain", "name": "Plain",
+        "nodes": {
+            "motion": { "type": "trigger", "trigger": { "type": "state", "entity": MOTION, "to": true } },
+            "on": { "type": "call", "service": "light.turn_on", "entity": LIGHT }
+        },
+        "wires": [["motion", "on"]]
+    }));
+    let mut engine = engine_with(plain);
+    let mut restored = flag(MOTION, true, 1);
+    restored.availability = Availability::Unavailable;
+    change(&mut engine, restored);
+    change(&mut engine, flag(MOTION, true, 10));
+    let (calls, _, _) = effects(&mut engine, at(10));
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn at_start_a_hold_counts_from_when_its_value_last_changed() {
+    let held = || {
+        flow(serde_json::json!({
+            "id": "held", "name": "Held",
+            "nodes": {
+                "motion": { "type": "trigger", "trigger": { "type": "state", "entity": MOTION, "to": true, "for": "10s" } },
+                "on": { "type": "call", "service": "light.turn_on", "entity": LIGHT }
+            },
+            "wires": [["motion", "on"]]
+        }))
+    };
+    let started = |motion: EntityState, now: i64| {
+        let mut engine = Engine::new(Box::new(CountingIds::default()));
+        engine.load_states([motion, flag(LIGHT, false, 0)]);
+        let flow = held();
+        let problems = validate::check(&flow, &registry());
+        engine.set_flows(vec![Arm { flow, problems }], at(now));
+        engine.start(at(now));
+        engine
+    };
+
+    // Back on 3 s before the engine was listening, as after a restart: fires 10 s after that.
+    let mut engine = started(flag(MOTION, true, 7), 10);
+    engine.advance(at(16));
+    assert!(effects(&mut engine, at(16)).0.is_empty(), "not yet");
+    engine.advance(at(17));
+    let (calls, done, _) = effects(&mut engine, at(17));
+    assert_eq!(calls.len(), 1);
+    assert!(
+        done[0].steps[0]
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("held on for 10s")),
+        "{:?}",
+        done[0].steps[0].note
+    );
+
+    // On for longer than the hold before the engine started: nothing to fire.
+    let mut engine = started(flag(MOTION, true, 0), 30);
+    engine.advance(at(60));
+    assert!(effects(&mut engine, at(60)).0.is_empty());
+
+    // Not the value it wants: nothing counts.
+    let mut engine = started(flag(MOTION, false, 7), 10);
+    engine.advance(at(60));
+    assert!(effects(&mut engine, at(60)).0.is_empty());
+
+    // Unavailable (restored, its extension not back yet): nothing counts.
+    let mut restored = flag(MOTION, true, 7);
+    restored.availability = Availability::Unavailable;
+    let mut engine = started(restored, 10);
+    engine.advance(at(60));
+    assert!(effects(&mut engine, at(60)).0.is_empty());
+}
+
+#[test]
 fn a_number_compared_with_a_converted_sensor_gets_a_warning_naming_it() {
     let warm = flow(serde_json::json!({
         "id": "warm", "name": "Warm",

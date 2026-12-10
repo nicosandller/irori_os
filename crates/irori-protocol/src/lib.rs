@@ -96,6 +96,29 @@ pub trait Storage: Send + Sync + fmt::Debug {
 
     /// Forgets every stored value for this extension (uninstall).
     fn clear(&self, extension: &irori_types::ExtensionId) -> Result<(), String>;
+
+    /// Every key this extension has stored that starts with `prefix`, in order. A storage that
+    /// can't list says so rather than answering that there are none.
+    fn keys(
+        &self,
+        extension: &irori_types::ExtensionId,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let _ = (extension, prefix);
+        Err("this storage can't list its keys".into())
+    }
+
+    /// Several [`Storage::store`]s at once. A storage that can should write them together:
+    /// the core keeps hundreds of these at the first start after an upgrade.
+    fn store_many(
+        &self,
+        extension: &irori_types::ExtensionId,
+        values: &[(String, Option<serde_json::Value>)],
+    ) -> Result<(), String> {
+        values
+            .iter()
+            .try_for_each(|(key, value)| self.store(extension, key, value.as_ref()))
+    }
 }
 
 /// Storage that lasts as long as the process. For tests, and for a core nobody gave a database.
@@ -137,6 +160,21 @@ impl Storage for MemoryStorage {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(id, _), _| id != extension);
         Ok(())
+    }
+
+    fn keys(
+        &self,
+        extension: &irori_types::ExtensionId,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter(|(id, key)| id == extension && key.starts_with(prefix))
+            .map(|(_, key)| key.clone())
+            .collect())
     }
 }
 
