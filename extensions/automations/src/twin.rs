@@ -140,7 +140,7 @@ pub fn start(service: &mut Service, request: AppRequest) {
             }
             if !crate::rpc::home_assistant(service) {
                 request.answer(Err(
-                    "the Home Assistant extension is not installed, so it cannot turn off the \
+                    "the Home Assistant extension is not available, so it cannot turn off the \
                      automation and the flow stays off"
                         .to_owned(),
                 ));

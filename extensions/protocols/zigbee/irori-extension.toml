@@ -1,7 +1,7 @@
 [extension]
 id = "zigbee"
 name = "Zigbee"
-version = "0.6.1"
+version = "0.6.2"
 irori = ">=1.5.0"
 # 1.4.0 has the `update` kind: firmware a device can be told to install. 1.5.0 is the first
 # core that takes a device's serial number, which Zigbee2MQTT's discovery can carry.

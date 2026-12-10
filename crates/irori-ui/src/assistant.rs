@@ -432,9 +432,7 @@ async fn read_file(file: web_sys::File) -> Result<api::Attachment, String> {
         "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
     );
     if !known {
-        return Err(
-            "Unsupported file type. Use a PNG, JPEG, WebP, GIF or PDF file.".into(),
-        );
+        return Err("Unsupported file type. Use a PNG, JPEG, WebP, GIF or PDF file.".into());
     }
     if file.size() > MOST_ATTACHED {
         return Err("The file is too large. The maximum size is 8 MB.".into());
@@ -1451,7 +1449,7 @@ pub fn Section() -> impl IntoView {
         <div class="assistant-card">
             <p class="muted small">
                 "Answers questions about the home, using a model on this machine or a cloud API. \
-                 It has read-only access. Until a model is ready, Ask opens this section."
+                 It cannot control devices. Until a model is ready, Ask opens this section."
             </p>
             {move || trouble.get().map(|why| view! { <p class="banner">{why}</p> })}
             <div
@@ -2176,7 +2174,7 @@ mod tests {
             size: Some(4096),
         };
         assert_eq!(context_words(local), ("38%".to_owned(), Some(37.5)));
-        assert!(context_title(local).contains("1.5k of the model's 4.1k tokens"));
+        assert!(context_title(local).contains("1.5k of the model's 4.1k context tokens"));
         // More than the whole is still only all of it.
         let over = api::AssistantContext {
             used: 5000,

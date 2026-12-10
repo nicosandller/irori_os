@@ -657,8 +657,9 @@ fn live_url() -> Option<String> {
 }
 
 fn cant_reach(live: Live) {
-    live.trouble
-        .set(Some("Cannot connect to Irori. Check that it is running.".to_owned()));
+    live.trouble.set(Some(
+        "Cannot connect to Irori. Check that it is running.".to_owned(),
+    ));
 }
 
 /// Reads the socket until it closes. The caller waits and opens it again.

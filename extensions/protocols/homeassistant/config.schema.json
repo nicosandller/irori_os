@@ -12,7 +12,7 @@
     },
     "commands": {
       "title": "Let Irori control devices",
-      "description": "On by default: Irori and Automations flows can send commands through Home Assistant. Turning\non a flow imported from Home Assistant turns off the original automation there, after\nconfirmation, until the flow is turned off or deleted or this extension is removed. Turn\nthis off for read-only access: Irori then refuses every command with \"read-only\".",
+      "description": "On by default: Irori and Automations flows can send commands through Home Assistant,\nincluding unlocking locks and disarming alarms. Turning on a flow imported from Home\nAssistant turns off the original automation there, after confirmation, until the flow is\nturned off or deleted or this extension is removed. Turn this off for read-only access:\nIrori then refuses every command with \"read-only\".",
       "type": "boolean",
       "default": true
     },

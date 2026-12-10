@@ -46,10 +46,11 @@ pub struct Settings {
     /// devices, areas and entities.
     #[schemars(title = "Access token", extend("x-irori-secret-for" = "url"))]
     pub token: Secret,
-    /// On by default: Irori and Automations flows can send commands through Home Assistant. Turning
-    /// on a flow imported from Home Assistant turns off the original automation there, after
-    /// confirmation, until the flow is turned off or deleted or this extension is removed. Turn
-    /// this off for read-only access: Irori then refuses every command with "read-only".
+    /// On by default: Irori and Automations flows can send commands through Home Assistant,
+    /// including unlocking locks and disarming alarms. Turning on a flow imported from Home
+    /// Assistant turns off the original automation there, after confirmation, until the flow is
+    /// turned off or deleted or this extension is removed. Turn this off for read-only access:
+    /// Irori then refuses every command with "read-only".
     #[schemars(title = "Let Irori control devices", default = "on")]
     pub commands: bool,
     /// For a certificate not issued by a public authority, such as a self-signed one: its SHA-256

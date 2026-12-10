@@ -670,7 +670,9 @@ impl Draft {
                 )
             })?,
             Some(_) => {
-                return Err(format!("\"{KIND_KEY}\" must be a helper kind, as a quoted string."));
+                return Err(format!(
+                    "\"{KIND_KEY}\" must be a helper kind, as a quoted string."
+                ));
             }
             None => self.kind.get_untracked().ok_or_else(|| {
                 format!("Specify the helper kind, for example \"{KIND_KEY}\": \"toggles\".")

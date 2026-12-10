@@ -868,9 +868,9 @@ mod tests {
     fn a_first_word_is_not_mistaken_for_a_timestamp() {
         // Long, and it has both a colon and a dash — but it is a message, and this is a log
         // window rather than a guess at a format.
-        let (stamp, message) = split_timestamp("could not-open-the-door: no such thing");
+        let (stamp, message) = split_timestamp("couldn't-open-the-door: no such thing");
         assert_eq!(stamp, "");
-        assert_eq!(message, "could not-open-the-door: no such thing");
+        assert_eq!(message, "couldn't-open-the-door: no such thing");
     }
 
     #[test]

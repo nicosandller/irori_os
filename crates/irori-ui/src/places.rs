@@ -48,7 +48,8 @@ pub fn floor_draft(name: &str, level: &str) -> Result<(Name, i8), String> {
         }
     })?;
     let level = level.trim().parse::<i8>().map_err(|_| {
-        "A floor's level is an integer: 0 for the entrance level, 1 above it, -1 below it.".to_owned()
+        "A floor's level is an integer: 0 for the entrance level, 1 above it, -1 below it."
+            .to_owned()
     })?;
     Ok((name, level))
 }
@@ -921,7 +922,7 @@ mod tests {
         assert!(
             floor_draft("Cellar", "below")
                 .expect_err("not a number")
-                .starts_with("A floor's level is a whole number")
+                .starts_with("A floor's level is an integer")
         );
     }
 

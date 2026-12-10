@@ -119,7 +119,7 @@ Irori made for itself.
 
 With the address left empty, the bridge connects to `127.0.0.1:8123` and nowhere else. If nothing
 answers there, or something other than Home Assistant does, the extension's page says it
-"couldn't reach the Home Assistant on this machine" and asks for the address. That happens when:
+"could not reach the Home Assistant on this machine" and asks for the address. That happens when:
 
 - **Home Assistant serves https** (`ssl_certificate` in its `http:` settings). Enter
   `https://127.0.0.1:8123`, and under "Trust this certificate" its SHA-256 fingerprint or the
