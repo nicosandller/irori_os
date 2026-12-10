@@ -51,13 +51,13 @@ pub struct Settings {
     /// or `.home`.
     #[serde(deserialize_with = "hosts_by_id")]
     #[schemars(title = "Addresses", schema_with = "hosts_schema")]
-    pub hosts: BTreeMap<DeviceId, String>,
+    pub hosts: BTreeMap<DeviceId, Result<String, String>>,
     /// Protocol version of each device, as `device_id=3.4` pairs separated by commas. Needed only
     /// for devices that are not discovered automatically. If omitted, each version is tried in
     /// turn.
     #[serde(deserialize_with = "versions_by_id")]
     #[schemars(title = "Protocol versions", schema_with = "versions_schema")]
-    pub versions: BTreeMap<DeviceId, VersionSetting>,
+    pub versions: BTreeMap<DeviceId, Result<VersionSetting, String>>,
     /// Interval in seconds between full status queries, 10 to 3600. Default: 60. State changes
     /// pushed by devices are received immediately regardless of this setting.
     #[serde(deserialize_with = "poll_seconds")]
@@ -80,10 +80,18 @@ impl Settings {
             out.entry(id.clone()).or_default().key = Some(key.0.clone());
         }
         for (id, host) in &self.hosts {
-            out.entry(id.clone()).or_default().host = Some(host.clone());
+            let known = out.entry(id.clone()).or_default();
+            match host {
+                Ok(host) => known.host = Some(host.clone()),
+                Err(why) => known.problems.push(why.clone()),
+            }
         }
         for (id, version) in &self.versions {
-            out.entry(id.clone()).or_default().version = Some(version.0);
+            let known = out.entry(id.clone()).or_default();
+            match version {
+                Ok(version) => known.version = Some(version.0),
+                Err(why) => known.problems.push(why.clone()),
+            }
         }
         out
     }
@@ -129,6 +137,9 @@ pub struct Known {
     pub key: Option<Result<LocalKey, String>>,
     pub host: Option<String>,
     pub version: Option<Version>,
+    /// Entries for this device that were ignored, and why. A bad entry affects only its own
+    /// device.
+    pub problems: Vec<String>,
 }
 
 /// A Tuya device id: letters and digits, 10 to 32 of them (they are usually 20 or 22).
@@ -272,30 +283,31 @@ impl JsonSchema for GivenKey {
 pub struct VersionSetting(pub Version);
 
 /// A setting by device id: a table, or text the settings form can hold, `id=value` pairs
-/// separated by commas, semicolons or lines.
+/// separated by commas, semicolons or lines. With `fixed`, every value is that many characters
+/// and may itself contain a separator: a local key can include `,` or `;`. An entry that can't be
+/// read is skipped and logged, never quoted, and the rest still load.
 fn pairs<'de, D: Deserializer<'de>>(
     deserializer: D,
     what: &str,
+    fixed: Option<usize>,
 ) -> Result<Vec<(DeviceId, serde_json::Value)>, D::Error> {
     let raw = serde_json::Value::deserialize(deserializer)?;
     let entries: Vec<(String, serde_json::Value)> = match raw {
         serde_json::Value::Null => Vec::new(),
         serde_json::Value::Object(map) => map.into_iter().collect(),
-        serde_json::Value::String(text) => text
-            .split([',', ';', '\n'])
-            .map(str::trim)
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| match pair.split_once('=') {
-                Some((id, value)) => Ok((
-                    id.trim().to_owned(),
-                    serde_json::Value::String(value.trim().to_owned()),
-                )),
-                // Not quoted: it may be a key typed without its id.
-                None => Err(serde::de::Error::custom(format!(
-                    "Each entry in tuya.{what} must have the form `device_id=value`."
-                ))),
+        serde_json::Value::String(text) => split_pairs(&text, fixed)
+            .into_iter()
+            .filter_map(|entry| {
+                if entry.is_none() {
+                    // Not quoted: it may be a key typed without its ID.
+                    tracing::warn!(
+                        "an entry in tuya.{what} was ignored: it does not have the form \
+                         `device_id=value`"
+                    );
+                }
+                entry.map(|(id, value)| (id, serde_json::Value::String(value)))
             })
-            .collect::<Result<_, D::Error>>()?,
+            .collect(),
         _ => {
             return Err(serde::de::Error::custom(format!(
                 "tuya.{what} must be a table keyed by device ID, or a list of `device_id=value` pairs."
@@ -306,17 +318,58 @@ fn pairs<'de, D: Deserializer<'de>>(
     for (text, value) in entries {
         match text.parse::<DeviceId>() {
             Ok(id) => out.push((id, value)),
-            // Not the entry: a key pasted where the id goes must not land in the log.
-            Err(_) => tracing::warn!("a tuya.{what} entry is skipped; its name isn't a device id"),
+            // Not the entry: a key pasted where the ID goes must not land in the log.
+            Err(_) => tracing::warn!(
+                "an entry in tuya.{what} was ignored: its name is not a Tuya device ID"
+            ),
         }
     }
     Ok(out)
 }
 
+fn is_separator(c: char) -> bool {
+    matches!(c, ',' | ';' | '\n' | '\r')
+}
+
+/// Splits `id=value` pairs. `None` for a piece without `=`.
+fn split_pairs(text: &str, fixed: Option<usize>) -> Vec<Option<(String, String)>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches(|c: char| is_separator(c) || c.is_whitespace());
+        if rest.is_empty() {
+            return out;
+        }
+        let piece_end = rest.find(is_separator).unwrap_or(rest.len());
+        let Some(equals) = rest[..piece_end].find('=') else {
+            out.push(None);
+            rest = &rest[piece_end..];
+            continue;
+        };
+        let id = rest[..equals].trim().to_owned();
+        let after = rest[equals + 1..].trim_start_matches([' ', '\t']);
+        // A value of the fixed length, followed by a separator, a space or the end.
+        let exact = fixed.and_then(|n| {
+            let end = after
+                .char_indices()
+                .nth(n)
+                .map_or(after.len(), |(at, _)| at);
+            let value = &after[..end];
+            let next = after[end..].chars().next();
+            (value.chars().count() == n
+                && next.is_none_or(|c| is_separator(c) || c.is_whitespace()))
+            .then_some(end)
+        });
+        let end = exact.unwrap_or_else(|| after.find(is_separator).unwrap_or(after.len()));
+        out.push(Some((id, after[..end].trim().to_owned())));
+        rest = &after[end..];
+    }
+}
+
 fn keys_by_id<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<DeviceId, GivenKey>, D::Error> {
-    Ok(pairs(deserializer, "keys")?
+    Ok(pairs(deserializer, "keys", Some(16))?
         .into_iter()
         .map(|(id, value)| {
             let given = match value {
@@ -330,35 +383,39 @@ fn keys_by_id<'de, D: Deserializer<'de>>(
 
 fn versions_by_id<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<DeviceId, VersionSetting>, D::Error> {
-    pairs(deserializer, "versions")?
+) -> Result<BTreeMap<DeviceId, Result<VersionSetting, String>>, D::Error> {
+    Ok(pairs(deserializer, "versions", None)?
         .into_iter()
         .map(|(id, value)| {
-            value
+            let version = value
                 .as_str()
                 .and_then(Version::parse)
-                .map(|version| (id, VersionSetting(version)))
+                .map(VersionSetting)
                 .ok_or_else(|| {
-                    serde::de::Error::custom("The Tuya protocol version must be 3.3, 3.4 or 3.5.")
-                })
+                    "The protocol version must be 3.3, 3.4 or 3.5; the entry was ignored."
+                        .to_owned()
+                });
+            (id, version)
         })
-        .collect()
+        .collect())
 }
 
 fn hosts_by_id<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<DeviceId, String>, D::Error> {
-    pairs(deserializer, "hosts")?
+) -> Result<BTreeMap<DeviceId, Result<String, String>>, D::Error> {
+    Ok(pairs(deserializer, "hosts", None)?
         .into_iter()
         .map(|(id, value)| {
-            let host = value.as_str().ok_or_else(|| {
-                serde::de::Error::custom("A Tuya device address must be a string.")
-            })?;
-            normalize_host(host)
-                .map(|host| (id, host))
-                .map_err(serde::de::Error::custom)
+            let host = match value.as_str() {
+                Some(host) => normalize_host(host),
+                None => Err("A Tuya device address must be a string.".to_owned()),
+            };
+            (
+                id,
+                host.map_err(|why| format!("{why} The entry was ignored.")),
+            )
         })
-        .collect()
+        .collect())
 }
 
 fn poll_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
@@ -489,7 +546,7 @@ mod tests {
         for host in ["192.168.1.30", "10.0.0.5", "sensor.home.arpa"] {
             let settings = load(serde_json::json!({ "hosts": { ID: host } }))
                 .unwrap_or_else(|error| panic!("{host}: {error}"));
-            assert_eq!(settings.hosts.len(), 1);
+            assert_eq!(settings.known()[&id(ID)].host.as_deref(), Some(host));
         }
         for host in [
             "8.8.8.8",
@@ -498,8 +555,18 @@ mod tests {
             "192.168.1.30:6668",
             "fd00::1",
         ] {
-            let error = load(serde_json::json!({ "hosts": { ID: host } })).expect_err(host);
-            assert!(!error.contains(host), "{error}");
+            let settings = load(serde_json::json!({
+                "hosts": { ID: host, "bf11111111111111good": "10.0.0.9" }
+            }))
+            .expect("one bad address doesn't stop the rest");
+            let known = settings.known();
+            assert_eq!(known[&id(ID)].host, None);
+            let why = known[&id(ID)].problems.join(" ");
+            assert!(!why.is_empty() && !why.contains(host), "{why}");
+            assert_eq!(
+                known[&id("bf11111111111111good")].host.as_deref(),
+                Some("10.0.0.9")
+            );
         }
     }
 
@@ -516,15 +583,39 @@ mod tests {
         assert_eq!(known[&id(ID)].host.as_deref(), Some("192.168.1.30"));
         assert_eq!(known[&id(ID)].version, Some(Version::V35));
         assert!(matches!(known[&id(ID)].key, Some(Ok(_))));
-        let error = load(serde_json::json!({ "keys": KEY })).expect_err("no id");
-        assert!(!error.contains(KEY), "{error}");
+        let settings = load(serde_json::json!({ "keys": KEY })).expect("skipped, not fatal");
+        assert!(settings.known().is_empty());
+    }
+
+    #[test]
+    fn a_key_in_text_may_contain_a_separator() {
+        let tricky = "ab,cd;ef=gh-ij|k";
+        assert_eq!(tricky.len(), 16);
+        let settings = load(serde_json::json!({
+            "keys": format!("{ID}={tricky}, bf11111111111111good={KEY};bf22222222222222short=abc"),
+        }))
+        .expect("valid");
+        let known = settings.known();
+        let key = known[&id(ID)].key.clone().expect("given").expect("good");
+        assert_eq!(key.expose(), tricky.as_bytes());
+        assert!(matches!(
+            known[&id("bf11111111111111good")].key,
+            Some(Ok(_))
+        ));
+        assert!(matches!(
+            known[&id("bf22222222222222short")].key,
+            Some(Err(_))
+        ));
     }
 
     #[test]
     fn versions_are_the_three_spoken() {
         let settings = load(serde_json::json!({ "versions": { ID: "3.4" } })).expect("valid");
         assert_eq!(settings.known()[&id(ID)].version, Some(Version::V34));
-        assert!(load(serde_json::json!({ "versions": { ID: "3.1" } })).is_err());
+        let settings = load(serde_json::json!({ "versions": { ID: "3.1" } })).expect("loads");
+        let known = settings.known();
+        assert_eq!(known[&id(ID)].version, None);
+        assert_eq!(known[&id(ID)].problems.len(), 1);
     }
 
     #[test]

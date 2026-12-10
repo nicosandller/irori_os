@@ -21,20 +21,41 @@ use crate::wire::{Version, cmd};
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
 /// A connection that has heard nothing for this long is dead, even if it hasn't closed.
 const SILENCE: Duration = Duration::from_secs(35);
-/// Waits between attempts to connect, doubling up to the last.
-const RETRY_FIRST: Duration = Duration::from_secs(2);
-const RETRY_LAST: Duration = Duration::from_secs(60);
+/// The wait before the first attempt after a failure: short, as devices drop connections now
+/// and then, but never zero, so a device that closes every connection isn't hammered.
+const RETRY_SOON: Duration = scaled(1000);
+/// Waits between later attempts to connect, doubling up to the last.
+const RETRY_FIRST: Duration = scaled(2000);
+const RETRY_LAST: Duration = scaled(60_000);
+
+/// Retry waits, a tenth as long in tests.
+const fn scaled(millis: u64) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(millis / 10)
+    } else {
+        Duration::from_millis(millis)
+    }
+}
 /// How long before trying again a device that refused its key: the key may have been fixed.
 const REFUSED_RETRY: Duration = Duration::from_secs(60);
+/// A connection must stay up this long before its device counts as working again. One that
+/// is closed sooner (another client holds the device's single connection) is a failure.
+const STABLE: Duration = SILENCE;
+/// Failures in a row after which a version that wasn't configured is given up for all three:
+/// the firmware may have been updated.
+const WIDEN_AFTER: u32 = 3;
 
 pub struct Reader {
     pub id: DeviceId,
     pub key: LocalKey,
-    /// An IPv4 address, or a local name looked up on each attempt.
-    pub host: String,
+    /// IPv4 addresses or local names, looked up on each attempt and tried in order.
+    pub hosts: Vec<String>,
     pub port: u16,
     /// The versions to try, in order: the one it said or was set to, or all three.
     pub versions: Vec<Version>,
+    /// Whether to try every version after [`WIDEN_AFTER`] failures: when the version came from
+    /// memory or a broadcast, not the settings.
+    pub widen: bool,
     pub poll: Duration,
     pub generation: u64,
 }
@@ -52,6 +73,8 @@ pub enum Event {
     Connected {
         generation: u64,
         id: DeviceId,
+        /// The address that answered.
+        host: String,
         version: Version,
     },
     Read {
@@ -76,20 +99,29 @@ pub fn spawn(
     tokio::spawn(run(reader, events, commands))
 }
 
-async fn run(reader: Reader, events: mpsc::Sender<Event>, mut commands: mpsc::Receiver<Command>) {
+async fn run(
+    mut reader: Reader,
+    events: mpsc::Sender<Event>,
+    mut commands: mpsc::Receiver<Command>,
+) {
     let generation = reader.generation;
     let mut failures = 0u32;
     let mut wait = RETRY_FIRST;
+    // Whether the device has been shown working since it was last shown unavailable.
+    let mut shown = false;
     loop {
+        if reader.widen && failures >= WIDEN_AFTER && reader.versions.len() < Version::ALL.len() {
+            tracing::info!("a Tuya device keeps failing in one protocol version; trying all");
+            reader.versions = Version::ALL.to_vec();
+        }
         let outcome = match connect(&reader).await {
-            Ok((session, first)) => {
-                failures = 0;
-                wait = RETRY_FIRST;
+            Ok((session, first, host)) => {
                 let version = session.version();
                 if events
                     .send(Event::Connected {
                         generation,
                         id: reader.id.clone(),
+                        host: host.clone(),
                         version,
                     })
                     .await
@@ -106,12 +138,22 @@ async fn run(reader: Reader, events: mpsc::Sender<Event>, mut commands: mpsc::Re
                 if events.send(read).await.is_err() {
                     return;
                 }
+                shown = true;
+                reader.versions = vec![version];
+                // The address that answered is tried first from now on.
+                reader.hosts.retain(|other| *other != host);
+                reader.hosts.insert(0, host);
+                let since = Instant::now();
                 let Some(ended) = connected(session, &reader, &events, &mut commands).await else {
                     return;
                 };
                 tracing::debug!("a Tuya device's connection ended: {ended}");
-                // A connection that was up is opened again straight away, and only a second
-                // failure marks it unavailable: devices drop connections now and then.
+                // Only a connection that stayed up resets the count: a device that closes every
+                // connection soon after it opens is failing, however often it answers once.
+                if since.elapsed() >= STABLE {
+                    failures = 0;
+                    wait = RETRY_FIRST;
+                }
                 ended
             }
             Err(error) => error,
@@ -125,11 +167,12 @@ async fn run(reader: Reader, events: mpsc::Sender<Event>, mut commands: mpsc::Re
                 if events.send(refused).await.is_err() {
                     return;
                 }
+                shown = false;
                 REFUSED_RETRY
             }
             error => {
                 failures += 1;
-                if failures == 2 {
+                if failures >= 2 && shown {
                     tracing::info!("a Tuya {} device {error}", versions_label(&reader.versions));
                     let offline = Event::Offline {
                         generation,
@@ -138,12 +181,15 @@ async fn run(reader: Reader, events: mpsc::Sender<Event>, mut commands: mpsc::Re
                     if events.send(offline).await.is_err() {
                         return;
                     }
+                    shown = false;
                 }
-                let pause = if failures == 1 { Duration::ZERO } else { wait };
-                if failures > 1 {
+                if failures == 1 {
+                    RETRY_SOON
+                } else {
+                    let pause = wait;
                     wait = (wait * 2).min(RETRY_LAST);
+                    pause
                 }
-                pause
             }
         };
         // Commands that come while there's no connection are answered, not kept.
@@ -169,18 +215,22 @@ fn versions_label(versions: &[Version]) -> String {
     }
 }
 
-/// Opens a connection in the first version that works, and gives back its first reading. A
-/// device that proves the key is wrong ends the tries: no other version will do better.
-async fn connect(reader: &Reader) -> Result<(Session, Dps), SessionError> {
+/// Opens a connection at the first address and version that work, and gives back its first
+/// reading. A key error doesn't end the tries: a device of another version can fail a frame's
+/// check the same way. It is reported only if nothing else works.
+async fn connect(reader: &Reader) -> Result<(Session, Dps, String), SessionError> {
     let mut last = SessionError::Unreachable("no version to try".into());
-    for &version in &reader.versions {
-        match first_reading(reader, version).await {
-            Ok(found) => return Ok(found),
-            Err(SessionError::Key) => return Err(SessionError::Key),
-            Err(error) => last = error,
+    let mut refused = false;
+    for host in &reader.hosts {
+        for &version in &reader.versions {
+            match first_reading(reader, host, version).await {
+                Ok((session, dps)) => return Ok((session, dps, host.clone())),
+                Err(SessionError::Key) => refused = true,
+                Err(error) => last = error,
+            }
         }
     }
-    Err(last)
+    Err(if refused { SessionError::Key } else { last })
 }
 
 async fn resolve(host: &str, port: u16) -> Result<SocketAddr, SessionError> {
@@ -197,8 +247,12 @@ async fn resolve(host: &str, port: u16) -> Result<SocketAddr, SessionError> {
         .ok_or_else(|| SessionError::Unreachable("its name has no IPv4 address".into()))
 }
 
-async fn first_reading(reader: &Reader, version: Version) -> Result<(Session, Dps), SessionError> {
-    let address = resolve(&reader.host, reader.port).await?;
+async fn first_reading(
+    reader: &Reader,
+    host: &str,
+    version: Version,
+) -> Result<(Session, Dps), SessionError> {
+    let address = resolve(host, reader.port).await?;
     let mut session =
         Session::open(address, reader.id.as_str(), reader.key.expose(), version).await?;
     session.query().await?;

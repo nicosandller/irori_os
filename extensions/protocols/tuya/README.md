@@ -10,10 +10,15 @@ with the internet down. Every device shows a **Connection** entity that says so:
 - **Hears devices** from the broadcasts they make every few seconds, on UDP 6666, 6667 and
   7000. Listening sends nothing. A broadcast doesn't cross into another network (an IoT VLAN),
   and some 3.5 devices stay quiet until asked, so a device can also be given an address.
+  Anyone on the network can send a broadcast, so one is only a hint: the address used is where
+  the packet came from, a connected device is never moved, an address or version in the
+  settings always wins, and a device moved by a broadcast is still tried at its earlier address.
+  At most 256 unconfigured devices are kept.
 - **Talks to each device on TCP 6668** in protocol 3.3, 3.4 or 3.5: AES-128 under the device's
   local key (ECB for 3.3 and 3.4, GCM for 3.5). For 3.4 and 3.5, both ends first prove they
   hold the key and agree a fresh session key. The version comes from the broadcast, the
-  settings, or by trying each.
+  settings, or by trying each. A version that came from memory or a broadcast and keeps failing
+  is given up, and all three are tried again: firmware updates change it.
 - **Keeps one connection per device open.** Many Tuya devices take only one. Changes the device
   pushes (someone walks in) arrive as they happen, a heartbeat goes out every 10 seconds, and
   everything is read again every `poll_seconds` (60 by default) in case a push was missed.
@@ -21,8 +26,10 @@ with the internet down. Every device shows a **Connection** entity that says so:
   restart.
 - **A device that answers under another key** waits for its key, with the reason. Pairing a
   device again in the Smart Life app gives it a new key; removing it from Home Assistant doesn't.
-- **A device that drops its connection** is connected again at once; only a second failure in a
-  row marks it unavailable.
+- **A device that drops its connection** is connected again after a second; a second failure in
+  a row marks it unavailable, and the waits then grow to a minute. A connection counts as
+  working only once it has stayed up for 35 seconds, so a device whose one connection another
+  client keeps taking is shown unavailable, not reconnected in a loop.
 
 ## Devices
 
@@ -33,7 +40,7 @@ the layouts Tuya publishes for each category.
 | Device | Recognised by | Entities |
 |---|---|---|
 | Presence sensor (`hps`) | data point 1 is `presence` or `none` | occupancy (1), closest target distance in cm (9); sensitivity (2), near and far detection in cm (3, 4) as diagnostics |
-| Plug (`cz`) | data point 1 is true or false | the relay (1); power in W (19), voltage in V (20), current in A (18); older plugs at 5, 6 and 4 |
+| Plug (`cz`) | data point 1 is true or false, and data point 2 is not a light mode | the relay (1); power in W (19), voltage in V (20), current in A (18); older plugs at 5, 6 and 4, used only when all three are numbers and the voltage is between 90 and 260 V |
 | Anything else | | its connection only |
 
 Every data point a device reports that isn't in its row is listed on the Devices page as not
@@ -76,7 +83,7 @@ Keys are secrets: kept in `secrets.toml`, never shown again, never logged.
 
 | Setting | What |
 |---|---|
-| `keys` | Local keys, by device id. Secret. |
+| `keys` | Local keys, by device id. Secret. In text form, `id=key` pairs; a key is read as exactly 16 characters, so it may contain `,` or `;`. |
 | `hosts` | Addresses, by device id, for devices that aren't heard: a private IPv4 address or a local name. |
 | `versions` | Protocol versions (`3.3`, `3.4`, `3.5`), by device id, for devices that aren't heard. |
 | `poll_seconds` | How often everything is read again, 10 to 3600. 60 by default. |
@@ -89,6 +96,9 @@ Keys are secrets: kept in `secrets.toml`, never shown again, never logged.
 [versions]
 "<device id>" = "3.4"
 ```
+
+An entry that can't be used (a malformed address, an unknown version) is ignored for its own
+device only and shown in the extension's status; the rest of the settings still apply.
 
 ## Home Assistant beside it
 

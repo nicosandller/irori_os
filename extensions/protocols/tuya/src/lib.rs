@@ -61,6 +61,9 @@ impl Protocol for Tuya {
 }
 
 const EVENTS: usize = 64;
+/// How many unconfigured devices heard by broadcast are kept. Anyone on the network can send a
+/// broadcast, so the lists are bounded; the oldest entry is dropped first.
+const HEARD_LIMIT: usize = 256;
 /// Commands one device can have waiting.
 const COMMANDS: usize = 8;
 /// How long a command has, from the call's arrival, to be sent to the device. The core stops
@@ -77,6 +80,8 @@ const BUSY: &str = "Too many commands are queued for this Tuya device. The comma
 struct Device {
     generation: u64,
     host: String,
+    /// The version the task was started with: `None` when it tries every version.
+    asked: Option<Version>,
     handle: tokio::task::JoinHandle<()>,
     commands: mpsc::Sender<Command>,
     version: Option<Version>,
@@ -94,10 +99,14 @@ struct Device {
 #[derive(Default)]
 struct Devices {
     running: BTreeMap<DeviceId, Device>,
-    /// Heard, with no usable key.
-    keyless: BTreeMap<DeviceId, Heard>,
-    /// Heard speaking a version this doesn't. Logged once each.
-    unsupported: BTreeSet<DeviceId>,
+    /// Heard, with no usable key, and when (a running count).
+    keyless: BTreeMap<DeviceId, (Heard, u64)>,
+    /// Heard speaking a version this doesn't, and when. Logged once each.
+    unsupported: BTreeMap<DeviceId, u64>,
+    /// A running count of broadcasts, to tell the oldest entry.
+    heard_count: u64,
+    /// Whether a list has reached [`HEARD_LIMIT`]. Logged once.
+    heard_full: bool,
     /// Broadcast ports another program has.
     deaf: BTreeSet<u16>,
     /// Where each device was last connected to, and in which version.
@@ -135,6 +144,19 @@ impl Devices {
             "1 device with a local key was not discovered; set its address",
             "{n} devices with local keys were not discovered; set their addresses",
         ));
+        let misconfigured: Vec<&Known> =
+            known.values().filter(|k| !k.problems.is_empty()).collect();
+        match misconfigured.as_slice() {
+            [] => {}
+            [one] => problems.push(format!(
+                "1 Tuya device has an invalid settings entry: {}",
+                one.problems.join(" ")
+            )),
+            many => problems.push(format!(
+                "{} Tuya devices have invalid settings entries, which were ignored",
+                many.len()
+            )),
+        }
         if !self.deaf.is_empty() {
             let ports: Vec<String> = self.deaf.iter().map(u16::to_string).collect();
             problems.push(format!(
@@ -242,7 +264,7 @@ pub(crate) async fn drive(
             .or(remembered.as_ref().map(|(h, _)| h.clone()));
         let Some(host) = host else { continue };
         let version = given.version.or(remembered.map(|(_, v)| v));
-        start.device(&mut devices, id, host, version);
+        start.device(&mut devices, id, host, None, version);
     }
 
     let mut listening = true;
@@ -309,8 +331,17 @@ struct Start<'a> {
 }
 
 impl Start<'_> {
-    /// Starts reading a device at `host`, in place of any task reading it elsewhere.
-    fn device(&self, devices: &mut Devices, id: &DeviceId, host: String, version: Option<Version>) {
+    /// Starts reading a device at `host`, in place of any task reading it elsewhere. `fallback`
+    /// is tried too when `host` fails: the address the device was found at before. `widen` lets
+    /// the task try every version after repeated failures, for a version that wasn't configured.
+    fn device(
+        &self,
+        devices: &mut Devices,
+        id: &DeviceId,
+        host: String,
+        fallback: Option<String>,
+        version: Option<Version>,
+    ) {
         let Some(Some(Ok(key))) = self.known.get(id).map(|k| k.key.clone()) else {
             return;
         };
@@ -324,9 +355,12 @@ impl Start<'_> {
         let reader = Reader {
             id: id.clone(),
             key,
-            host: host.clone(),
+            hosts: std::iter::once(host.clone())
+                .chain(fallback.filter(|other| *other != host))
+                .collect(),
             port: self.port,
             versions: version.map_or_else(|| Version::ALL.to_vec(), |v| vec![v]),
+            widen: self.known.get(id).is_none_or(|k| k.version.is_none()),
             poll: self.poll,
             generation,
         };
@@ -338,6 +372,7 @@ impl Start<'_> {
             Device {
                 generation,
                 host,
+                asked: version,
                 handle,
                 commands,
                 version,
@@ -354,36 +389,65 @@ impl Start<'_> {
     }
 }
 
-/// A broadcast: a device to start, to follow to a new address, or to wait for a key.
+/// A broadcast: a device to start, to try at a new address or version, or to wait for a key.
+///
+/// A broadcast proves nothing: anyone on the network can send one, and it carries the sender's
+/// address. So it never moves a device that is connected, never overrides an address or version
+/// set in the settings, and a device moved by one is still tried at its earlier address.
 fn hear(heard: Heard, start: &Start<'_>, devices: &mut Devices) {
-    let Some(version) = heard.version else {
-        if devices.unsupported.insert(heard.id.clone()) {
+    devices.heard_count += 1;
+    let count = devices.heard_count;
+    let Some(heard_version) = heard.version else {
+        if !devices.unsupported.contains_key(&heard.id) {
             tracing::info!(
-                "a Tuya device speaks protocol {}, which this extension doesn't",
-                heard.said_version.as_deref().unwrap_or("(unsaid)")
+                "a Tuya device uses protocol {}, which this extension does not support",
+                heard.said_version.as_deref().unwrap_or("(not stated)")
             );
         }
+        devices.unsupported.insert(heard.id.clone(), count);
+        trim(&mut devices.unsupported, |n| *n, &mut devices.heard_full);
         return;
     };
-    let key = start.known.get(&heard.id).and_then(|k| k.key.as_ref());
-    if !matches!(key, Some(Ok(_))) {
-        devices.keyless.insert(heard.id.clone(), heard);
+    let given = start.known.get(&heard.id);
+    if !matches!(given.and_then(|k| k.key.as_ref()), Some(Ok(_))) {
+        devices.keyless.insert(heard.id.clone(), (heard, count));
+        trim(&mut devices.keyless, |(_, n)| *n, &mut devices.heard_full);
         return;
     }
-    let host = heard.ip.to_string();
-    if let Some(device) = devices.running.get(&heard.id) {
-        // A broadcast proves nothing: anything can send one. A device that's connected stays
-        // where it is; one that isn't is tried where it says it is now.
-        if device.connected || device.host == host {
+    let given_host = given.and_then(|k| k.host.clone());
+    let version = given.and_then(|k| k.version).unwrap_or(heard_version);
+    let host = given_host.clone().unwrap_or_else(|| heard.ip.to_string());
+    let fallback = match devices.running.get(&heard.id) {
+        Some(device) => {
+            if device.connected || (device.host == host && device.asked == Some(version)) {
+                return;
+            }
+            Some(device.host.clone())
+        }
+        None => devices.memory.get(&heard.id).map(|(host, _)| host.clone()),
+    };
+    let fallback = if given_host.is_some() { None } else { fallback };
+    start.device(devices, &heard.id.clone(), host, fallback, Some(version));
+}
+
+/// Drops the oldest entries of a list of heard devices past [`HEARD_LIMIT`].
+fn trim<V>(list: &mut BTreeMap<DeviceId, V>, when: impl Fn(&V) -> u64, full: &mut bool) {
+    while list.len() > HEARD_LIMIT {
+        let Some(oldest) = list
+            .iter()
+            .min_by_key(|(_, value)| when(value))
+            .map(|(id, _)| id.clone())
+        else {
             return;
+        };
+        list.remove(&oldest);
+        if !*full {
+            tracing::warn!(
+                "more than {HEARD_LIMIT} unconfigured Tuya devices were heard; the oldest are dropped"
+            );
+            *full = true;
         }
     }
-    let version = start
-        .known
-        .get(&heard.id)
-        .and_then(|k| k.version)
-        .unwrap_or(version);
-    start.device(devices, &heard.id.clone(), host, Some(version));
 }
 
 /// Hands a switch call to the task of the plug it's for.
@@ -421,6 +485,7 @@ async fn apply(ctx: &ProtocolContext, devices: &mut Devices, event: Event) {
         Event::Connected {
             generation,
             id,
+            host,
             version,
         } => {
             let Some(device) = current(devices, &id, generation) else {
@@ -429,7 +494,7 @@ async fn apply(ctx: &ProtocolContext, devices: &mut Devices, event: Event) {
             device.connected = true;
             device.refused = false;
             device.version = Some(version);
-            let host = device.host.clone();
+            device.host = host.clone();
             devices.keyless.remove(&id);
             if devices.memory.get(&id) != Some(&(host.clone(), version)) {
                 devices.memory.insert(id, (host, version));

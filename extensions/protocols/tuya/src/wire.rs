@@ -652,6 +652,137 @@ mod tests {
         assert_eq!(decoded.retcode, Some(1));
     }
 
+    /// Frames computed apart from this code, with `openssl enc -aes-128-ecb`, Python's `hmac`
+    /// and `zlib.crc32`, and Apple's CryptoKit for AES-GCM, following the layout tinytuya
+    /// documents. Key `0123456789abcdef`; the status payload is `{"dps":{"1":true}}`.
+    mod known_answers {
+        pub const V33_STATUS: &str = "000055aa00000007000000080000003b00000000332e3300000000000000000000\
+            0000c27ee03f8be481e63320de7dc6eb429664215f365b0dad6b2ac8fab15b1d40bd21e2d7900000aa55";
+        pub const V33_CONTROL_APP: &str = "000055aa000000020000000700000037332e330000000000000000\
+            00000000c27ee03f8be481e63320de7dc6eb429664215f365b0dad6b2ac8fab15b1d40bd81908fde0000aa55";
+        pub const V34_STATUS: &str = "000055aa000000070000000800000058000000004490b05d74be9368c2\
+            4a038cbaeded8e41fb8ef70a70a27b93a7e74ffe75426303000aeb4ff51d29188f82e4a162a1f63ab8a9f7\
+            ea669079659ee532327e5058b281fee3fa1ad421ca2c7c4509e3093c0000aa55";
+        pub const V34_CONTROL_APP: &str = "000055aa000000020000000d000000644490b05d74be9368c24a03\
+            8cbaeded8e89ea503e4be494dfe0c010bc6c463c75f75d083e1a57e0625aa130b2793cec5d0a10453c2989\
+            e9d26066aad19639bb679bafb9ea098296d4912220f357529c5a400c20eb11dba15f6b9a68956710f620000\
+            0aa55";
+        pub const V35_STATUS: &str = "00006699000000000007000000080000004130313233343536373839616\
+            262420dfb1d4e1889030377e484daa3f39688761348df357046a50a5246b0e1fa898ccb7afef669ae037a63\
+            3889f1c1524fb0189f9b00009966";
+        /// Nonces sixteen `A`s (the app's) and sixteen `B`s (the device's).
+        pub const SESSION_V34: &str = "bc264f3f987bbc37422bdc899692f232";
+        pub const SESSION_V35: &str = "a4e5b1bf119e7514e41874a5e4fa07e2";
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    const STATUS_JSON: &[u8] = br#"{"dps":{"1":true}}"#;
+
+    #[test]
+    fn frames_made_elsewhere_decode() {
+        for (version, frame) in [
+            (Version::V33, known_answers::V33_STATUS),
+            (Version::V34, known_answers::V34_STATUS),
+            (Version::V35, known_answers::V35_STATUS),
+        ] {
+            let bytes = unhex(frame);
+            let (decoded, used) = decode(version, &KEY, From::Device, &bytes)
+                .unwrap_or_else(|error| panic!("{version}: {error:?}"))
+                .expect("whole");
+            assert_eq!(used, bytes.len(), "{version}");
+            assert_eq!(decoded.seq, 7, "{version}");
+            assert_eq!(decoded.command, cmd::STATUS, "{version}");
+            assert_eq!(decoded.retcode, Some(0), "{version}");
+            assert_eq!(decoded.payload, STATUS_JSON, "{version}");
+        }
+    }
+
+    #[test]
+    fn frames_made_here_match_frames_made_elsewhere() {
+        let control_33 = br#"{"dps":{"1":true}}"#;
+        let control_34 = br#"{"protocol":5,"t":1,"data":{"dps":{"1":true}}}"#;
+        assert_eq!(
+            encode(Version::V33, &KEY, 2, cmd::CONTROL, None, control_33),
+            unhex(known_answers::V33_CONTROL_APP)
+        );
+        assert_eq!(
+            encode(Version::V34, &KEY, 2, cmd::CONTROL_NEW, None, control_34),
+            unhex(known_answers::V34_CONTROL_APP)
+        );
+        assert_eq!(
+            encode(Version::V33, &KEY, 7, cmd::STATUS, Some(0), STATUS_JSON),
+            unhex(known_answers::V33_STATUS)
+        );
+        assert_eq!(
+            encode(Version::V34, &KEY, 7, cmd::STATUS, Some(0), STATUS_JSON),
+            unhex(known_answers::V34_STATUS)
+        );
+        let mut plain = 0u32.to_be_bytes().to_vec();
+        plain.extend_from_slice(&Version::V35.header());
+        plain.extend_from_slice(STATUS_JSON);
+        assert_eq!(
+            encode_6699(&KEY, 7, cmd::STATUS, &plain, *b"0123456789ab"),
+            unhex(known_answers::V35_STATUS)
+        );
+    }
+
+    #[test]
+    fn session_keys_match_keys_derived_elsewhere() {
+        let app = [b'A'; 16];
+        let device = [b'B'; 16];
+        assert_eq!(
+            session_key(Version::V34, &KEY, &app, &device).to_vec(),
+            unhex(known_answers::SESSION_V34)
+        );
+        assert_eq!(
+            session_key(Version::V35, &KEY, &app, &device).to_vec(),
+            unhex(known_answers::SESSION_V35)
+        );
+    }
+
+    #[test]
+    fn truncated_or_damaged_frames_never_panic() {
+        let frames = [
+            unhex(known_answers::V33_STATUS),
+            unhex(known_answers::V34_STATUS),
+            unhex(known_answers::V35_STATUS),
+        ];
+        for (version, frame) in Version::ALL.into_iter().zip(&frames) {
+            for cut in 0..frame.len() {
+                // Cut short: still waiting, or refused; never a frame.
+                assert!(
+                    !matches!(
+                        decode(version, &KEY, From::Device, &frame[..cut]),
+                        Ok(Some(_))
+                    ),
+                    "{version} cut at {cut}"
+                );
+            }
+            for at in 0..frame.len() {
+                for flip in [0x01, 0x80, 0xff] {
+                    let mut damaged = frame.clone();
+                    damaged[at] ^= flip;
+                    let _ = decode(version, &KEY, From::Device, &damaged);
+                }
+            }
+            // A length field claiming far more than the buffer holds.
+            let mut long = frame.clone();
+            let at = if version == Version::V35 { 14 } else { 12 };
+            long[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+            assert!(
+                decode(version, &KEY, From::Device, &long).is_err(),
+                "{version}"
+            );
+        }
+    }
+
     #[test]
     fn a_frame_of_another_version_is_never_misread() {
         let v35 = encode(Version::V35, &KEY, 1, cmd::STATUS, Some(0), b"{}");

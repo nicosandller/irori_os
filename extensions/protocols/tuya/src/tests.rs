@@ -128,10 +128,14 @@ async fn world(settings: Settings, port: u16, memory: Option<Value>) -> World {
 
 impl World {
     async fn hear(&self, version: Option<Version>) {
+        self.hear_from(version, std::net::Ipv4Addr::LOCALHOST).await;
+    }
+
+    async fn hear_from(&self, version: Option<Version>, ip: std::net::Ipv4Addr) {
         self.discovery
             .send(Discovery::Heard(Heard {
                 id: ID.parse().expect("id"),
-                ip: std::net::Ipv4Addr::LOCALHOST,
+                ip,
                 version,
                 said_version: version.map(|v| v.as_str().to_owned()),
                 product_key: Some("fakeproduct".into()),
@@ -389,26 +393,182 @@ async fn a_presence_sensor_has_no_switch() {
 
 #[tokio::test]
 async fn an_unknown_version_is_found_by_trying_and_remembered() {
-    let fake = Fake::start(Version::V35, KEY, initial(PRESENCE)).await;
+    for version in Version::ALL {
+        let fake = Fake::start(version, KEY, initial(PRESENCE)).await;
+        let world = world(settings(true, None), fake.address.port(), None).await;
+        world
+            .until_state(&id("occupancy"), |r| occupied(r, true))
+            .await;
+        world
+            .until("the version remembered", |log| {
+                log.stored.last().is_some_and(|v| {
+                    v[ID]["version"] == json!(version.as_str())
+                        && v[ID]["host"] == json!("127.0.0.1")
+                })
+            })
+            .await;
+        world.shutdown().await;
+
+        // After a restart, with no address in the settings and no broadcast, it's found where
+        // it was last.
+        let memory = json!({ ID: { "host": "127.0.0.1", "version": version.as_str() } });
+        let world = world_again(memory, fake.address.port()).await;
+        world
+            .until_state(&id("occupancy"), |r| occupied(r, true))
+            .await;
+        world.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_key_is_reported_only_after_every_version_was_tried() {
+    let fake = Fake::start(Version::V34, *b"another-key-0000", initial(PLUG)).await;
     let world = world(settings(true, None), fake.address.port(), None).await;
+    world
+        .until("the key refused", |log| {
+            log.waiting
+                .last()
+                .is_some_and(|w| w.len() == 1 && w[0].reason.contains("rejected its local key"))
+        })
+        .await;
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_device_that_hangs_up_every_time_is_unavailable_and_not_hammered() {
+    let fake = Fake::start(Version::V34, KEY, initial(PRESENCE)).await;
+    fake.hang_up_after_answering();
+    let world = world(
+        settings(true, Some(Version::V34)),
+        fake.address.port(),
+        None,
+    )
+    .await;
+    world
+        .until("unavailable", |log| {
+            log.availability.contains(&Availability::Unavailable)
+        })
+        .await;
+    let before = fake.connections();
+    // Waits grow, 0.1 s, 0.2 s, 0.4 s… in tests: a handful of connections in a second, where a
+    // loop without a pause would make hundreds.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let made = fake.connections() - before;
+    assert!(made <= 5, "{made} connections in a second");
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_broadcast_never_moves_a_device_from_its_configured_address() {
+    let fake = Fake::start(Version::V34, KEY, initial(PRESENCE)).await;
+    let world = world(
+        settings(true, Some(Version::V34)),
+        fake.address.port(),
+        None,
+    )
+    .await;
+    // Before the first connection, and with another version: both ignored.
+    world
+        .hear_from(Some(Version::V33), std::net::Ipv4Addr::new(192, 0, 2, 1))
+        .await;
     world
         .until_state(&id("occupancy"), |r| occupied(r, true))
         .await;
     world
-        .until("the version remembered", |log| {
+        .until("the configured address remembered", |log| {
             log.stored.last().is_some_and(|v| {
-                v[ID]["version"] == json!("3.5") && v[ID]["host"] == json!("127.0.0.1")
+                v[ID]["host"] == json!("127.0.0.1") && v[ID]["version"] == json!("3.4")
             })
         })
         .await;
     world.shutdown().await;
+}
 
-    // After a restart, with no address in the settings and no broadcast, it's found where it
-    // was last.
-    let memory = json!({ ID: { "host": "127.0.0.1", "version": "3.5" } });
+#[tokio::test]
+async fn a_device_moved_by_a_broadcast_is_still_tried_where_it_was() {
+    // Nothing listens yet: the device, remembered at 127.0.0.1, isn't connected when a
+    // broadcast claims it is somewhere else.
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        probe.local_addr().expect("address").port()
+    };
+    let memory = json!({ ID: { "host": "127.0.0.1", "version": "3.4" } });
+    let world = world_again(memory, port).await;
+    world
+        .hear_from(Some(Version::V34), std::net::Ipv4Addr::new(192, 0, 2, 1))
+        .await;
+    let _fake = Fake::start_at(
+        &format!("127.0.0.1:{port}"),
+        Version::V34,
+        KEY,
+        initial(PRESENCE),
+    )
+    .await;
+    world
+        .until_state(&id("occupancy"), |r| occupied(r, true))
+        .await;
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_broadcast_naming_a_new_version_is_followed() {
+    let fake = Fake::start(Version::V35, KEY, initial(PRESENCE)).await;
+    let memory = json!({ ID: { "host": "127.0.0.1", "version": "3.4" } });
+    let world = world_again(memory, fake.address.port()).await;
+    world.hear(Some(Version::V35)).await;
+    world
+        .until_state(&id("occupancy"), |r| occupied(r, true))
+        .await;
+    world
+        .until("the new version remembered", |log| {
+            log.stored
+                .last()
+                .is_some_and(|v| v[ID]["version"] == json!("3.5"))
+        })
+        .await;
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remembered_version_that_keeps_failing_is_given_up_for_all_three() {
+    // Updated firmware: remembered as 3.4, now 3.5, and nothing broadcast.
+    let fake = Fake::start(Version::V35, KEY, initial(PRESENCE)).await;
+    let memory = json!({ ID: { "host": "127.0.0.1", "version": "3.4" } });
     let world = world_again(memory, fake.address.port()).await;
     world
         .until_state(&id("occupancy"), |r| occupied(r, true))
+        .await;
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn heard_devices_without_keys_are_capped() {
+    let settings: Settings = serde_json::from_value(json!({})).expect("valid");
+    let world = world(settings, 1, None).await;
+    for n in 0..300 {
+        world
+            .discovery
+            .send(Discovery::Heard(Heard {
+                id: format!("bf{n:018}").parse().expect("id"),
+                ip: std::net::Ipv4Addr::new(192, 168, 1, 50),
+                version: Some(Version::V34),
+                said_version: Some("3.4".into()),
+                product_key: None,
+            }))
+            .await
+            .expect("open");
+    }
+    world
+        .until("the list capped at the most recent", |log| {
+            log.waiting.last().is_some_and(|w| {
+                w.len() == 256
+                    && w.iter()
+                        .any(|d| d.unique_id.as_str() == format!("bf{:018}", 299))
+                    && !w
+                        .iter()
+                        .any(|d| d.unique_id.as_str() == format!("bf{:018}", 0))
+            })
+        })
         .await;
     world.shutdown().await;
 }

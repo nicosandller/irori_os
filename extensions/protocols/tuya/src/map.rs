@@ -39,13 +39,24 @@ pub enum Kind {
     Other,
 }
 
+/// The modes a light's second data point reports, in Tuya's older light layout, where the first
+/// data point is its on/off. Such a device is not a plug.
+const LIGHT_MODES: [&str; 4] = ["white", "colour", "scene", "music"];
+
 /// The words a presence sensor's first data point says. `none` is the only empty one.
 const PRESENCE_WORDS: [&str; 5] = ["none", "presence", "peaceful", "small_move", "large_move"];
 
 impl Kind {
     pub fn of(dps: &Dps) -> Kind {
         match dps.get("1") {
-            Some(Value::Bool(_)) => Kind::Plug,
+            Some(Value::Bool(_))
+                if !dps
+                    .get("2")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mode| LIGHT_MODES.contains(&mode)) =>
+            {
+                Kind::Plug
+            }
             Some(Value::String(word)) if PRESENCE_WORDS.contains(&word.as_str()) => {
                 Kind::PresenceSensor
             }
@@ -171,12 +182,26 @@ fn readings(kind: Kind, dps: &Dps) -> Vec<&'static Reading> {
     let set: &'static [Reading] = match kind {
         Kind::PresenceSensor => &PRESENCE_READINGS,
         Kind::Plug if PLUG_METER.iter().any(|r| dps.contains_key(r.dp)) => &PLUG_METER,
-        Kind::Plug => &OLD_PLUG_METER,
+        Kind::Plug if old_meter_is_plausible(dps) => &OLD_PLUG_METER,
+        Kind::Plug => &[],
         Kind::Other => &[],
     };
     set.iter()
         .filter(|reading| dps.get(reading.dp).is_some_and(Value::is_number))
         .collect()
+}
+
+/// Whether data points 4, 5 and 6 look like an older plug's meter: all numbers, the voltage
+/// (in tenths of a volt) between 90 and 260 V, and the current and power not negative. Many
+/// other devices with an on/off at data point 1 use 4 to 6 for something else.
+fn old_meter_is_plausible(dps: &Dps) -> bool {
+    let number = |dp: &str| dps.get(dp).and_then(Value::as_f64);
+    match (number("4"), number("5"), number("6")) {
+        (Some(current), Some(power), Some(voltage)) => {
+            (900.0..=2600.0).contains(&voltage) && current >= 0.0 && power >= 0.0
+        }
+        _ => false,
+    }
 }
 
 /// The data points a kind accounts for.
@@ -474,6 +499,31 @@ mod tests {
             ["switch", "power", "voltage", "current", "connection"]
         );
         assert!(described.unmodeled.is_empty());
+    }
+
+    #[test]
+    fn a_light_in_the_older_layout_is_not_a_plug() {
+        let read = dps(json!({"1": true, "2": "white", "3": 255, "4": 128, "5": "ff0000"}));
+        assert_eq!(Kind::of(&read), Kind::Other);
+        let described = describe(&device(), Kind::of(&read), &read).expect("valid");
+        assert_eq!(ids(&described), ["connection"]);
+    }
+
+    #[test]
+    fn numbers_at_4_to_6_that_are_not_a_meter_are_left_unmodeled() {
+        for read in [
+            // A heater: target and current temperature, a mode.
+            dps(json!({"1": true, "4": 22, "5": 19, "6": 1})),
+            // Two of three.
+            dps(json!({"1": true, "4": 100, "5": 50})),
+            // A voltage out of range.
+            dps(json!({"1": true, "4": 100, "5": 50, "6": 120})),
+        ] {
+            assert_eq!(Kind::of(&read), Kind::Plug);
+            let described = describe(&device(), Kind::Plug, &read).expect("valid");
+            assert_eq!(ids(&described), ["switch", "connection"], "{read:?}");
+            assert_eq!(described.unmodeled.len(), read.len() - 1, "{read:?}");
+        }
     }
 
     #[test]

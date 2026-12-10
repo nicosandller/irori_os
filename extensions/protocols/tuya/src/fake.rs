@@ -25,6 +25,9 @@ struct State {
     refuse: Option<u32>,
     /// Take commands without acknowledging them, and report only.
     silent_ack: bool,
+    /// Close every connection right after answering its first query, as a device whose one
+    /// connection another client keeps taking.
+    hang_up: bool,
 }
 
 pub struct Fake {
@@ -123,6 +126,10 @@ impl Fake {
 
     pub fn skip_acknowledgements(&self) {
         self.state.lock().expect("state").silent_ack = true;
+    }
+
+    pub fn hang_up_after_answering(&self) {
+        self.state.lock().expect("state").hang_up = true;
     }
 
     pub fn drop_connections(&self) {
@@ -236,9 +243,12 @@ async fn serve(
                             .await;
                         continue;
                     }
-                    let dps = state.lock().expect("state").dps.clone();
+                    let (dps, hang_up) = {
+                        let state = state.lock().expect("state");
+                        (state.dps.clone(), state.hang_up)
+                    };
                     let payload = conn.dps_payload(&dps);
-                    if !conn.send(frame.command, Some(0), &payload).await {
+                    if !conn.send(frame.command, Some(0), &payload).await || hang_up {
                         return;
                     }
                 }

@@ -90,16 +90,13 @@ pub fn decode(packet: &[u8], from: IpAddr) -> Option<Heard> {
     let text = String::from_utf8_lossy(&json);
     let value: Value = serde_json::from_str(text.trim()).ok()?;
     let id: DeviceId = value.get("gwId")?.as_str()?.parse().ok()?;
-    // The address it says, if that's a local one; where the packet came from, otherwise.
-    let ip = value
-        .get("ip")
-        .and_then(Value::as_str)
-        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
-        .filter(|ip| ip.is_private() || ip.is_link_local() || ip.is_loopback())
-        .or(match from {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-        })?;
+    // Where the packet came from, never the address it claims: a forged broadcast can then only
+    // point at its own sender. Loopback is refused: it would point Irori at its own host.
+    let ip = match from {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    }
+    .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_broadcast())?;
     let said_version = value
         .get("version")
         .and_then(Value::as_str)
@@ -204,10 +201,22 @@ mod tests {
     }
 
     #[test]
-    fn a_public_address_in_a_broadcast_is_replaced_by_where_it_came_from() {
-        let packet = broadcast(Version::V33, ID, "8.8.8.8", "k");
-        let heard = decode(&packet, "192.168.1.41".parse().expect("ip")).expect("heard");
-        assert_eq!(heard.ip, Ipv4Addr::new(192, 168, 1, 41));
+    fn the_address_is_where_the_packet_came_from_not_what_it_claims() {
+        for claimed in ["8.8.8.8", "10.9.9.9", "127.0.0.1"] {
+            let packet = broadcast(Version::V33, ID, claimed, "k");
+            let heard = decode(&packet, "192.168.1.41".parse().expect("ip")).expect("heard");
+            assert_eq!(heard.ip, Ipv4Addr::new(192, 168, 1, 41), "{claimed}");
+        }
+    }
+
+    #[test]
+    fn a_broadcast_from_this_host_is_ignored() {
+        let packet = broadcast(Version::V34, ID, "192.168.1.40", "k");
+        assert_eq!(decode(&packet, "127.0.0.1".parse().expect("ip")), None);
+        assert_eq!(
+            decode(&packet, "::ffff:127.0.0.1".parse().expect("ip")),
+            None
+        );
     }
 
     #[test]
