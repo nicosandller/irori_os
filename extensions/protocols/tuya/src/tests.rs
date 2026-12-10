@@ -426,7 +426,7 @@ async fn a_wrong_key_waits_for_the_right_one_and_is_never_tried_in_another_versi
             .until("the key refused", |log| {
                 log.waiting.last().is_some_and(|w| {
                     w.len() == 1
-                        && w[0].reason.contains("doesn't accept its local key")
+                        && w[0].reason.contains("rejected its local key")
                         && w[0]
                             .secret
                             .as_ref()
@@ -457,7 +457,7 @@ async fn a_heard_device_without_a_key_waits_for_one() {
                 w.len() == 1
                     && w[0].unique_id.as_str() == ID
                     && w[0].name.as_str() == "Tuya device …fake"
-                    && w[0].reason == "it needs its local key"
+                    && w[0].reason == "Local key required."
                     && w[0].secret.as_ref().is_some_and(|s| s.label == "Local key")
             })
         })
@@ -502,7 +502,7 @@ async fn a_heard_device_with_a_key_is_read_where_it_was_heard() {
     let world = world(settings(false, None), fake.address.port(), None).await;
     world
         .until("a key with nowhere to use it", |log| {
-            degraded(log).is_some_and(|why| why.contains("hasn't been heard"))
+            degraded(log).is_some_and(|why| why.contains("was not discovered"))
         })
         .await;
     world.hear(Some(Version::V34)).await;
@@ -568,7 +568,7 @@ async fn a_device_that_goes_away_is_unavailable_then_comes_back() {
     assert!(
         world
             .degraded()
-            .is_some_and(|why| why.contains("can't be reached"))
+            .is_some_and(|why| why.contains("is unreachable"))
     );
     world.shutdown().await;
 }

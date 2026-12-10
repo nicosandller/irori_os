@@ -5,7 +5,7 @@
   "properties": {
     "hosts": {
       "title": "Addresses",
-      "description": "Where to find a device that isn't heard on this network: `id=address`, separated by\ncommas. For one on another network (an IoT VLAN), or a 3.5 device that stays quiet until\nasked. A private, loopback or link-local IPv4 address, or a name under `.local`,\n`.home.arpa`, `.internal`, `.lan` or `.home`.",
+      "description": "Address of each device that is not discovered automatically, as `device_id=address` pairs\nseparated by commas. Required for devices on another network segment (for example an IoT\nVLAN) and for protocol 3.5 devices that do not broadcast. Accepts a private, loopback or\nlink-local IPv4 address, or a host name under `.local`, `.home.arpa`, `.internal`, `.lan`\nor `.home`.",
       "anyOf": [
         {
           "type": "object",
@@ -20,7 +20,7 @@
     },
     "keys": {
       "title": "Local keys",
-      "description": "Each device's local key, by its device id: `id=key`, separated by commas. Easier: a device\nthat's heard, or given an address, waits on the Devices page with a box for its key.\ntinytuya's wizard lists both for every device on a Smart Life or Tuya account. Pairing a\ndevice again in the app gives it a new key.",
+      "description": "Local key for each device, as `device_id=key` pairs separated by commas. A discovered or\nconfigured device without a key also shows a key field on the Devices page. The tinytuya\nwizard lists the ID and key of every device on a Smart Life or Tuya account. Re-pairing a\ndevice in the app assigns a new key.",
       "anyOf": [
         {
           "type": "object",
@@ -35,8 +35,8 @@
       "writeOnly": true
     },
     "poll_seconds": {
-      "title": "Full reading every (seconds)",
-      "description": "Seconds between asking each device for everything, 10 to 3600. 60 when left out. Changes\narrive as they happen whatever this is.",
+      "title": "Full status query interval (seconds)",
+      "description": "Interval in seconds between full status queries, 10 to 3600. Default: 60. State changes\npushed by devices are received immediately regardless of this setting.",
       "type": [
         "integer",
         "null"
@@ -48,7 +48,7 @@
     },
     "versions": {
       "title": "Protocol versions",
-      "description": "The protocol version a device speaks: `id=3.4`, separated by commas. Only needed for a\ndevice that isn't heard; a heard device says. Left out, each is tried in turn.",
+      "description": "Protocol version of each device, as `device_id=3.4` pairs separated by commas. Needed only\nfor devices that are not discovered automatically. If omitted, each version is tried in\nturn.",
       "anyOf": [
         {
           "type": "object",

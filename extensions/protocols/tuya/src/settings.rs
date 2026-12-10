@@ -37,29 +37,34 @@ const LOCAL_DOMAINS: [&str; 6] = ["local", "localhost", "home.arpa", "internal",
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Settings {
-    /// Each device's local key, by its device id: `id=key`, separated by commas. Easier: a device
-    /// that's heard, or given an address, waits on the Devices page with a box for its key.
-    /// tinytuya's wizard lists both for every device on a Smart Life or Tuya account. Pairing a
-    /// device again in the app gives it a new key.
+    /// Local key for each device, as `device_id=key` pairs separated by commas. A discovered or
+    /// configured device without a key also shows a key field on the Devices page. The tinytuya
+    /// wizard lists the ID and key of every device on a Smart Life or Tuya account. Re-pairing a
+    /// device in the app assigns a new key.
     #[serde(deserialize_with = "keys_by_id")]
     #[schemars(title = "Local keys", schema_with = "keys_schema")]
     pub keys: BTreeMap<DeviceId, GivenKey>,
-    /// Where to find a device that isn't heard on this network: `id=address`, separated by
-    /// commas. For one on another network (an IoT VLAN), or a 3.5 device that stays quiet until
-    /// asked. A private, loopback or link-local IPv4 address, or a name under `.local`,
-    /// `.home.arpa`, `.internal`, `.lan` or `.home`.
+    /// Address of each device that is not discovered automatically, as `device_id=address` pairs
+    /// separated by commas. Required for devices on another network segment (for example an IoT
+    /// VLAN) and for protocol 3.5 devices that do not broadcast. Accepts a private, loopback or
+    /// link-local IPv4 address, or a host name under `.local`, `.home.arpa`, `.internal`, `.lan`
+    /// or `.home`.
     #[serde(deserialize_with = "hosts_by_id")]
     #[schemars(title = "Addresses", schema_with = "hosts_schema")]
     pub hosts: BTreeMap<DeviceId, String>,
-    /// The protocol version a device speaks: `id=3.4`, separated by commas. Only needed for a
-    /// device that isn't heard; a heard device says. Left out, each is tried in turn.
+    /// Protocol version of each device, as `device_id=3.4` pairs separated by commas. Needed only
+    /// for devices that are not discovered automatically. If omitted, each version is tried in
+    /// turn.
     #[serde(deserialize_with = "versions_by_id")]
     #[schemars(title = "Protocol versions", schema_with = "versions_schema")]
     pub versions: BTreeMap<DeviceId, VersionSetting>,
-    /// Seconds between asking each device for everything, 10 to 3600. 60 when left out. Changes
-    /// arrive as they happen whatever this is.
+    /// Interval in seconds between full status queries, 10 to 3600. Default: 60. State changes
+    /// pushed by devices are received immediately regardless of this setting.
     #[serde(deserialize_with = "poll_seconds")]
-    #[schemars(title = "Full reading every (seconds)", range(min = 10, max = 3600))]
+    #[schemars(
+        title = "Full status query interval (seconds)",
+        range(min = 10, max = 3600)
+    )]
     pub poll_seconds: Option<u32>,
 }
 
@@ -155,7 +160,7 @@ impl std::str::FromStr for DeviceId {
         if (10..=32).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric()) {
             Ok(DeviceId(text.to_owned()))
         } else {
-            Err("a Tuya device id is 10 to 32 letters and digits".to_owned())
+            Err("A Tuya device ID must be 10 to 32 letters and digits.".to_owned())
         }
     }
 }
@@ -168,7 +173,7 @@ impl JsonSchema for DeviceId {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "string",
-            "description": "A Tuya device id, as tinytuya's wizard or the Smart Life app's device information shows it.",
+            "description": "Tuya device ID, as shown by the tinytuya wizard or in the Smart Life app's device information.",
         })
     }
 }
@@ -201,8 +206,8 @@ impl std::str::FromStr for LocalKey {
         let bytes = text.as_bytes();
         if bytes.len() != 16 || !bytes.iter().all(|b| b.is_ascii_graphic()) {
             return Err(format!(
-                "a local key is 16 characters, and this one is {}; copy the whole `key` value \
-                 from tinytuya's devices.json",
+                "A local key must be 16 characters; this one has {}. Copy the complete `key` value \
+                 from tinytuya's devices.json.",
                 text.chars().count()
             ));
         }
@@ -224,7 +229,7 @@ impl<'de> Deserialize<'de> for GivenKey {
         impl serde::de::Visitor<'_> for Visitor {
             type Value = GivenKey;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a local key, as text")
+                f.write_str("a local key as a string")
             }
             fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<GivenKey, E> {
                 Ok(GivenKey(text.parse()))
@@ -246,7 +251,7 @@ impl<'de> Deserialize<'de> for GivenKey {
     }
 }
 
-const NOT_TEXT: &str = "a local key is text: put it in quotes";
+const NOT_TEXT: &str = "A local key must be a quoted string.";
 
 impl JsonSchema for GivenKey {
     fn schema_name() -> Cow<'static, str> {
@@ -257,7 +262,7 @@ impl JsonSchema for GivenKey {
         json_schema!({
             "type": "string",
             "writeOnly": true,
-            "description": "The device's 16-character local key.",
+            "description": "16-character local key of the device.",
         })
     }
 }
@@ -287,13 +292,13 @@ fn pairs<'de, D: Deserializer<'de>>(
                 )),
                 // Not quoted: it may be a key typed without its id.
                 None => Err(serde::de::Error::custom(format!(
-                    "each of tuya.{what} is a device id, `=`, and its value"
+                    "Each entry in tuya.{what} must have the form `device_id=value`."
                 ))),
             })
             .collect::<Result<_, D::Error>>()?,
         _ => {
             return Err(serde::de::Error::custom(format!(
-                "tuya.{what} is a table by device id, or `id=value` pairs"
+                "tuya.{what} must be a table keyed by device ID, or a list of `device_id=value` pairs."
             )));
         }
     };
@@ -334,7 +339,7 @@ fn versions_by_id<'de, D: Deserializer<'de>>(
                 .and_then(Version::parse)
                 .map(|version| (id, VersionSetting(version)))
                 .ok_or_else(|| {
-                    serde::de::Error::custom("a Tuya protocol version is 3.3, 3.4 or 3.5")
+                    serde::de::Error::custom("The Tuya protocol version must be 3.3, 3.4 or 3.5.")
                 })
         })
         .collect()
@@ -346,9 +351,9 @@ fn hosts_by_id<'de, D: Deserializer<'de>>(
     pairs(deserializer, "hosts")?
         .into_iter()
         .map(|(id, value)| {
-            let host = value
-                .as_str()
-                .ok_or_else(|| serde::de::Error::custom("a Tuya device's address is text"))?;
+            let host = value.as_str().ok_or_else(|| {
+                serde::de::Error::custom("A Tuya device address must be a string.")
+            })?;
             normalize_host(host)
                 .map(|host| (id, host))
                 .map_err(serde::de::Error::custom)
@@ -359,7 +364,7 @@ fn hosts_by_id<'de, D: Deserializer<'de>>(
 fn poll_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
     match Option::<u32>::deserialize(deserializer)? {
         Some(seconds) if !(10..=3600).contains(&seconds) => Err(serde::de::Error::custom(
-            "poll_seconds is between 10 and 3600",
+            "poll_seconds must be between 10 and 3600.",
         )),
         other => Ok(other),
     }
@@ -369,19 +374,21 @@ fn poll_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32
 fn normalize_host(host: &str) -> Result<String, String> {
     let host = host.trim().trim_end_matches('.').trim();
     if host.is_empty() {
-        return Err("a Tuya device's address is empty".into());
+        return Err("A Tuya device address must not be empty.".into());
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return match ip {
             IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() || v4.is_link_local() => {
                 Ok(v4.to_string())
             }
-            IpAddr::V4(_) => Err("a Tuya device's address is not on the local network".into()),
-            IpAddr::V6(_) => Err("a Tuya device's address has to be IPv4 or a name".into()),
+            IpAddr::V4(_) => Err("A Tuya device address must be on the local network.".into()),
+            IpAddr::V6(_) => {
+                Err("A Tuya device address must be an IPv4 address or a host name.".into())
+            }
         };
     }
     if host.contains(':') {
-        return Err("a Tuya device's address can't include a port".into());
+        return Err("A Tuya device address must not include a port.".into());
     }
     let name = host.to_ascii_lowercase();
     let label_ok = |label: &str| {
@@ -398,7 +405,7 @@ fn normalize_host(host: &str) -> Result<String, String> {
     if name.split('.').all(label_ok) && local {
         Ok(name)
     } else {
-        Err("a Tuya device's address is not on the local network".into())
+        Err("A Tuya device address must be on the local network.".into())
     }
 }
 

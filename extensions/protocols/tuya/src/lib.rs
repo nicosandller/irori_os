@@ -70,9 +70,9 @@ const COMMAND: Duration = Duration::from_secs(4);
 /// so a device that only answers when asked is found again after a restart.
 const MEMORY: &str = "devices";
 
-const NOT_A_SWITCH: &str = "no Tuya plug has that switch";
-const ONLY_ON_OFF: &str = "a Tuya plug only turns on and off";
-const BUSY: &str = "the Tuya device has too many commands waiting; nothing was sent to it";
+const NOT_A_SWITCH: &str = "No Tuya plug provides this switch.";
+const ONLY_ON_OFF: &str = "Tuya plugs support only turn on and turn off.";
+const BUSY: &str = "Too many commands are queued for this Tuya device. The command was not sent.";
 
 struct Device {
     generation: u64,
@@ -122,23 +122,23 @@ impl Devices {
         };
         problems.extend(count(
             offline,
-            "1 Tuya device can't be reached",
-            "{n} Tuya devices can't be reached",
+            "1 Tuya device is unreachable",
+            "{n} Tuya devices are unreachable",
         ));
         problems.extend(count(
             refused,
-            "1 doesn't accept its local key",
-            "{n} don't accept their local keys",
+            "1 device rejected its local key",
+            "{n} devices rejected their local keys",
         ));
         problems.extend(count(
             unheard,
-            "1 with a key hasn't been heard: give its address",
-            "{n} with keys haven't been heard: give their addresses",
+            "1 device with a local key was not discovered; set its address",
+            "{n} devices with local keys were not discovered; set their addresses",
         ));
         if !self.deaf.is_empty() {
             let ports: Vec<String> = self.deaf.iter().map(u16::to_string).collect();
             problems.push(format!(
-                "another program has UDP {}, so devices are only found by address",
+                "UDP port {} is in use by another program; devices are reachable only by configured address",
                 ports.join(" and ")
             ));
         }
@@ -166,7 +166,7 @@ impl Devices {
                     path: vec!["keys".to_owned(), id.to_string()],
                     label: "Local key".to_owned(),
                     hint: Some(
-                        "the `key` for this device id in tinytuya's devices.json: 16 characters"
+                        "The 16-character `key` value for this device ID in tinytuya's devices.json."
                             .to_owned(),
                     ),
                     username: None,
@@ -183,7 +183,7 @@ impl Devices {
             let reason = match known.get(id).and_then(|k| k.key.as_ref()) {
                 Some(Ok(_)) => continue,
                 Some(Err(why)) => why.clone(),
-                None => "it needs its local key".to_owned(),
+                None => "Local key required.".to_owned(),
             };
             add(id, reason);
         }
@@ -191,7 +191,7 @@ impl Devices {
             if device.refused {
                 add(
                     id,
-                    "it doesn't accept its local key; pairing it again in the app gives it a new one"
+                    "The device rejected its local key. Re-pairing a device in the Smart Life app assigns a new key."
                         .to_owned(),
                 );
             }
@@ -460,7 +460,7 @@ async fn apply(ctx: &ProtocolContext, devices: &mut Devices, event: Event) {
                 return;
             };
             if !device.refused {
-                tracing::warn!("a Tuya device doesn't accept its local key");
+                tracing::warn!("a Tuya device rejected its local key");
             }
             device.connected = false;
             device.refused = true;

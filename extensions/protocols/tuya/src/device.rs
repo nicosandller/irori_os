@@ -153,7 +153,7 @@ async fn run(reader: Reader, events: mpsc::Sender<Event>, mut commands: mpsc::Re
                 () = tokio::time::sleep_until(until) => break,
                 command = commands.recv() => match command {
                     Some(command) => command.call.reply(Err(ServiceError::unavailable(
-                        "the Tuya device isn't connected; nothing was sent to it",
+                        "The Tuya device is not connected. The command was not sent.",
                     ))),
                     None => return,
                 },
@@ -255,7 +255,7 @@ async fn connected(
                 let command = command?;
                 if Instant::now() > command.deadline {
                     command.call.reply(Err(ServiceError::unavailable(
-                        "the Tuya device was busy for too long; nothing was sent to it",
+                        "The Tuya device did not accept the command in time. The command was not sent.",
                     )));
                     continue;
                 }
@@ -263,7 +263,7 @@ async fn connected(
                 dps.insert("1".into(), Value::Bool(command.on));
                 if let Err(error) = session.set(&dps).await {
                     command.call.reply(Err(ServiceError::unavailable(
-                        "the Tuya device's connection dropped; the command may not have arrived",
+                        "The connection to the Tuya device was lost. The command may not have been delivered.",
                     )));
                     break error;
                 }
@@ -272,7 +272,7 @@ async fn connected(
             () = tokio::time::sleep_until(ack_by) => {
                 if let Some((call, _)) = pending.sent.pop_front() {
                     call.reply(Err(ServiceError::unavailable(
-                        "the Tuya device didn't acknowledge the command in time",
+                        "The Tuya device did not acknowledge the command in time.",
                     )));
                 }
             }
@@ -293,7 +293,7 @@ async fn connected(
     };
     for (call, _) in pending.sent {
         call.reply(Err(ServiceError::unavailable(
-            "the Tuya device's connection dropped before it acknowledged the command",
+            "The connection to the Tuya device was lost before the command was acknowledged.",
         )));
     }
     Some(ended)
@@ -336,7 +336,7 @@ async fn answer(
         match incoming.retcode {
             Some(code) if code != 0 && acknowledges => {
                 call.reply(Err(ServiceError::failed(format!(
-                    "the Tuya device refused the command (code {code})"
+                    "The Tuya device rejected the command (code {code})."
                 ))));
             }
             _ => {

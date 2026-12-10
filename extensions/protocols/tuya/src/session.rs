@@ -37,9 +37,9 @@ pub enum SessionError {
 impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SessionError::Unreachable(why) => write!(f, "can't be reached: {why}"),
-            SessionError::Key => f.write_str("doesn't accept its local key"),
-            SessionError::Protocol(why) => write!(f, "answered something unexpected: {why}"),
+            SessionError::Unreachable(why) => write!(f, "is unreachable: {why}"),
+            SessionError::Key => f.write_str("rejected its local key"),
+            SessionError::Protocol(why) => write!(f, "sent an unexpected response: {why}"),
         }
     }
 }
