@@ -604,6 +604,48 @@ async fn a_node_announcing_a_value_is_found() {
     world.shutdown().await;
 }
 
+/// A heater setting is its own entity: its command sets that property alone, and its state
+/// carries the command. One the heater can't set is read-only and never sent.
+#[tokio::test]
+async fn a_heater_setting_is_set_on_its_own() {
+    let id = fake::identification(0x06, 0x1F);
+    let heater = fake::start(id.clone(), home::heater()).await;
+    let world = world(&[&heater]).await;
+    let supplied = key(&id, home::HEATER, "supplied_water_temperature");
+    let water = key(&id, home::HEATER, "water_temperature");
+    world.states(&[supplied.clone(), water.clone()]).await;
+
+    let set = Service::NumberSetValue(irori_types::NumberSetValue { value: 45.0 });
+    let (answer, context) = world.ask(&supplied, set).await;
+    assert_eq!(answer.await.expect("answered"), Ok(()));
+    assert_eq!(
+        heater.sets(),
+        [(
+            home::HEATER,
+            vec![Property {
+                epc: 0xD1,
+                edt: vec![45]
+            }]
+        )]
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let reports = world.reports.drain();
+    assert!(
+        reports
+            .iter()
+            .any(|report| report.unique_id.as_str() == supplied
+                && report.caused_by.as_ref() == Some(&context)
+                && report.state == Some(State::Number(irori_types::NumberState { value: 45.0 }))),
+        "{reports:?}"
+    );
+
+    // A reading takes no commands.
+    let (answer, _) = world.ask(&water, Service::SwitchTurnOn).await;
+    assert!(answer.await.expect("answered").is_err());
+    assert_eq!(heater.sets().len(), 1);
+    world.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_mode_on_a_heater_with_a_switch_sends_the_mode_alone() {
     let id = fake::identification(0x06, 0x19);

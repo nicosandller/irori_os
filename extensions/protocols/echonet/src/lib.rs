@@ -174,8 +174,9 @@ struct Entry {
 #[derive(Default)]
 struct Nodes {
     by_addr: BTreeMap<SocketAddr, Entry>,
-    /// Which node and object each water heater is, for commands.
-    heaters: BTreeMap<UniqueId, (SocketAddr, Eoj)>,
+    /// Which node and object each entity that takes commands is, and for a setting its
+    /// property (`None`: the water heater itself).
+    controls: BTreeMap<UniqueId, (SocketAddr, Eoj, Option<u8>)>,
     /// Addresses anything has been heard from.
     heard: BTreeSet<IpAddr>,
     searches: u32,
@@ -476,7 +477,7 @@ fn heard(
 
 /// Hands a command to the task of the node it's for. Nothing here waits on a device.
 fn command(call: IncomingCall, nodes: &Nodes) {
-    let Some((addr, eoj)) = nodes.heaters.get(&call.call.unique_id).copied() else {
+    let Some((addr, eoj, setting)) = nodes.controls.get(&call.call.unique_id).copied() else {
         call.reply(Err(ServiceError::failed(NO_SUCH_ENTITY)));
         return;
     };
@@ -492,7 +493,7 @@ fn command(call: IncomingCall, nodes: &Nodes) {
         call.reply(Err(ServiceError::unavailable(NOT_READY)));
         return;
     };
-    let properties = match map::command(object, &call.call.service) {
+    let properties = match map::command(object, setting, &call.call.service) {
         Ok(properties) => properties,
         Err(why) => {
             call.reply(Err(ServiceError::failed(why)));
@@ -525,6 +526,7 @@ async fn apply(ctx: &ProtocolContext, nodes: &mut Nodes, event: Event) {
             eoj,
             values,
             caused_by,
+            commanded,
         } => {
             let Some(entry) = nodes.by_addr.get_mut(&addr) else {
                 return;
@@ -551,10 +553,6 @@ async fn apply(ctx: &ProtocolContext, nodes: &mut Nodes, event: Event) {
                     return;
                 }
             };
-            // Commands only go to the water heater entity, so it is the one the core waits on.
-            let commanded = caused_by
-                .as_ref()
-                .and_then(|_| map::heater_id(&setup.id, object).ok());
             for (unique_id, state) in states {
                 // A state that changed is reported. So is the commanded entity even when its
                 // state is the same: the core is waiting for the device's answer to the call.
@@ -575,7 +573,7 @@ async fn apply(ctx: &ProtocolContext, nodes: &mut Nodes, event: Event) {
         }
         Event::Gone { addr } => {
             nodes.by_addr.remove(&addr);
-            nodes.heaters.retain(|_, (at, _)| *at != addr);
+            nodes.controls.retain(|_, (at, _, _)| *at != addr);
             nodes.full = false;
         }
         Event::Offline { addr } => {
@@ -632,7 +630,7 @@ async fn ready(ctx: &ProtocolContext, nodes: &mut Nodes, addr: SocketAddr, setup
         if let Some(entry) = nodes.by_addr.remove(&other) {
             entry.handle.abort();
         }
-        nodes.heaters.retain(|_, (at, _)| *at != other);
+        nodes.controls.retain(|_, (at, _, _)| *at != other);
     }
     let described = match map::describe(&setup) {
         Ok(described) => described,
@@ -660,7 +658,17 @@ async fn ready(ctx: &ProtocolContext, nodes: &mut Nodes, addr: SocketAddr, setup
                 .iter()
                 .any(|entity| entity.unique_id == heater)
         {
-            nodes.heaters.insert(heater, (addr, object.eoj));
+            nodes.controls.insert(heater, (addr, object.eoj, None));
+        }
+        match map::controls(&setup.id, object) {
+            Ok(controls) => {
+                for (entity, code) in controls {
+                    nodes
+                        .controls
+                        .insert(entity, (addr, object.eoj, Some(code)));
+                }
+            }
+            Err(error) => tracing::warn!("an ECHONET Lite setting couldn't be used: {error}"),
         }
     }
     if let Some(entry) = nodes.by_addr.get_mut(&addr) {

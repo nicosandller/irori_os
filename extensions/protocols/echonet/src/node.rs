@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use irori_protocol::{IncomingCall, ServiceError};
-use irori_types::ContextId;
+use irori_types::{ContextId, UniqueId};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -104,6 +104,9 @@ pub enum Event {
         eoj: Eoj,
         values: BTreeMap<u8, Vec<u8>>,
         caused_by: Option<ContextId>,
+        /// The entity a command was for: reported even when its state didn't change, since the
+        /// core waits on it.
+        commanded: Option<UniqueId>,
     },
     Offline {
         addr: SocketAddr,
@@ -252,6 +255,7 @@ impl Node {
                             eoj: *eoj,
                             values: answer.values,
                             caused_by: None,
+                            commanded: None,
                         };
                         if self.events.send(event).await.is_err() {
                             return;
@@ -559,6 +563,7 @@ impl Node {
             return true;
         }
         let caused_by = Some(command.call.call.context.id.clone());
+        let commanded = Some(command.call.call.unique_id.clone());
         let values = command
             .properties
             .into_iter()
@@ -571,6 +576,7 @@ impl Node {
             eoj: command.eoj,
             values,
             caused_by,
+            commanded,
         };
         self.events.send(event).await.is_ok()
     }
@@ -613,6 +619,7 @@ impl Node {
             eoj: frame.seoj,
             values,
             caused_by: None,
+            commanded: None,
         };
         self.events.send(event).await.is_ok()
     }

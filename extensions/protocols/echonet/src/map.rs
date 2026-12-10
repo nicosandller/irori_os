@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 
 use irori_types::{
     BinarySensorCapabilities, BinarySensorState, Capabilities, DeviceDescription,
-    EntityDescription, Name, SensorCapabilities, SensorState, SensorValue, SensorValueType,
-    Service, State, UniqueId, WaterHeaterCapabilities, WaterHeaterMode, WaterHeaterState,
+    EntityDescription, Name, NumberCapabilities, NumberMode, NumberState, SelectCapabilities,
+    SelectState, SensorCapabilities, SensorState, SensorValue, SensorValueType, Service, State,
+    StateClass, SwitchCapabilities, SwitchState, UniqueId, WaterHeaterCapabilities,
+    WaterHeaterMode, WaterHeaterState,
 };
 
-use crate::classes::{self, COMMON, Kind, Reading, Value, heater};
+use crate::classes::{self, COMMON, Control, Kind, Reading, Setting, SettingValue, Value, heater};
 use crate::frame::{Property, epc};
 use crate::node::{Object, Setup};
 
@@ -60,6 +62,119 @@ fn readings(object: &Object) -> impl Iterator<Item = &'static Reading> + '_ {
         .filter(|reading| object.get_map.contains(&reading.epc))
 }
 
+/// The settings an object has: its class's, those it lists in its Get map.
+fn settings(object: &Object) -> impl Iterator<Item = &'static Setting> + '_ {
+    classes::class(object.eoj.class)
+        .map(|class| class.settings)
+        .unwrap_or_default()
+        .iter()
+        .filter(|setting| object.get_map.contains(&setting.epc))
+}
+
+/// The id of a setting's entity.
+pub fn setting_id(node: &str, object: &Object, setting: &Setting) -> Result<UniqueId, String> {
+    id(format!("{}-{}", device_key(node, object), setting.suffix))
+}
+
+/// The settings that can be changed, by entity: those in the object's Set map.
+pub fn controls(node: &str, object: &Object) -> Result<Vec<(UniqueId, u8)>, String> {
+    settings(object)
+        .filter(|setting| object.set_map.contains(&setting.epc))
+        .map(|setting| Ok((setting_id(node, object, setting)?, setting.epc)))
+        .collect()
+}
+
+fn setting_capabilities(setting: &Setting, settable: bool) -> Capabilities {
+    match (setting.control, settable) {
+        (Control::Toggle { .. }, true) => {
+            Capabilities::Switch(SwitchCapabilities { device_class: None })
+        }
+        (Control::Toggle { .. }, false) => Capabilities::BinarySensor(BinarySensorCapabilities {
+            device_class: setting.binary_class,
+        }),
+        (Control::Choice(choices), true) => Capabilities::Select(SelectCapabilities {
+            options: choices.iter().map(|(_, name)| (*name).to_owned()).collect(),
+        }),
+        (Control::Choice(choices), false) => Capabilities::Sensor(SensorCapabilities {
+            value_type: SensorValueType::Text,
+            device_class: None,
+            unit: None,
+            state_class: None,
+            options: choices.iter().map(|(_, name)| (*name).to_owned()).collect(),
+        }),
+        (
+            Control::Number {
+                min,
+                max,
+                unit,
+                class,
+                ..
+            },
+            true,
+        ) => Capabilities::Number(NumberCapabilities {
+            min,
+            max,
+            step: 1.0,
+            unit: unit.map(str::to_owned),
+            device_class: class,
+            mode: NumberMode::Box,
+        }),
+        (Control::Number { unit, class, .. }, false) => Capabilities::Sensor(SensorCapabilities {
+            value_type: SensorValueType::Number,
+            device_class: class,
+            unit: unit.map(str::to_owned),
+            state_class: Some(StateClass::Measurement),
+            options: Vec::new(),
+        }),
+    }
+}
+
+fn setting_state(setting: &Setting, settable: bool, edt: &[u8]) -> Option<State> {
+    Some(match (setting.read(edt)?, settable) {
+        (SettingValue::On(on), true) => State::Switch(SwitchState { on }),
+        (SettingValue::On(on), false) => State::BinarySensor(BinarySensorState { on }),
+        (SettingValue::Choice(name), true) => State::Select(SelectState {
+            option: name.to_owned(),
+        }),
+        (SettingValue::Choice(name), false) => State::Sensor(SensorState {
+            value: SensorValue::Text(name.to_owned()),
+        }),
+        (SettingValue::Number(value), true) => State::Number(NumberState { value }),
+        (SettingValue::Number(value), false) => State::Sensor(SensorState {
+            value: SensorValue::Number(value),
+        }),
+    })
+}
+
+/// The bytes that set `setting` as `service` asks, or why it can't be sent.
+fn set_setting(setting: &Setting, service: &Service) -> Result<Vec<u8>, String> {
+    match (setting.control, service) {
+        (Control::Toggle { on, .. }, Service::SwitchTurnOn) => Ok(vec![on]),
+        (Control::Toggle { off, .. }, Service::SwitchTurnOff) => Ok(vec![off]),
+        (Control::Choice(choices), Service::SelectSelectOption(data)) => choices
+            .iter()
+            .find(|(_, name)| *name == data.option)
+            .map(|(code, _)| vec![*code])
+            .ok_or_else(|| format!("{} has no option {}.", setting.name, data.option)),
+        (
+            Control::Number {
+                min, max, bytes, ..
+            },
+            Service::NumberSetValue(data),
+        ) => {
+            let value = data.value.round();
+            if !(min..=max).contains(&value) {
+                return Err(format!("{} must be between {min} and {max}.", setting.name));
+            }
+            // In range, so the cast keeps the value.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let raw = value as u32;
+            Ok(raw.to_be_bytes()[4 - bytes..].to_vec())
+        }
+        _ => Err(format!("{} does not support this command.", setting.name)),
+    }
+}
+
 fn is_heater(object: &Object) -> bool {
     object.eoj.class == classes::WATER_HEATER && object.get_map.contains(&heater::HEATING)
 }
@@ -67,7 +182,9 @@ fn is_heater(object: &Object) -> bool {
 /// Whether the object becomes a device: it has something this extension shows.
 pub fn shown(object: &Object) -> bool {
     !classes::is_skipped(object.eoj.class)
-        && (is_heater(object) || readings(object).next().is_some())
+        && (is_heater(object)
+            || readings(object).next().is_some()
+            || settings(object).next().is_some())
 }
 
 /// What to read from an object at every poll.
@@ -91,7 +208,10 @@ pub fn wanted(object: &Object) -> Vec<u8> {
         .iter()
         .copied()
         .filter(|code| object.get_map.contains(code));
-    for code in heater_codes.chain(readings(object).map(|reading| reading.epc)) {
+    let codes = heater_codes
+        .chain(readings(object).map(|reading| reading.epc))
+        .chain(settings(object).map(|setting| setting.epc));
+    for code in codes {
         if !out.contains(&code) {
             out.push(code);
         }
@@ -192,6 +312,16 @@ pub fn describe(setup: &Setup) -> Result<Described, String> {
                 },
             });
         }
+        for setting in settings(object) {
+            entities.push(EntityDescription {
+                unique_id: setting_id(&setup.id, object, setting)?,
+                name: Some(name(setting.name)?),
+                device_unique_id: Some(device.clone()),
+                suggested_object_id: None,
+                capabilities: setting_capabilities(setting, object.set_map.contains(&setting.epc)),
+                entity_category: setting.category,
+            });
+        }
     }
     Ok(Described { devices, entities })
 }
@@ -263,13 +393,39 @@ pub fn states(
             });
         out.insert(id(format!("{key}-{}", reading.suffix))?, state);
     }
+    for setting in settings(object) {
+        let settable = object.set_map.contains(&setting.epc);
+        let state = values
+            .get(&setting.epc)
+            .and_then(|edt| setting_state(setting, settable, edt));
+        out.insert(setting_id(node, object, setting)?, state);
+    }
     Ok(out)
 }
 
 /// The properties a command sets on the heater, or why it can't be sent. Only what the object
 /// lists in its Set map is ever sent.
-pub fn command(object: &Object, service: &Service) -> Result<Vec<Property>, String> {
+pub fn command(
+    object: &Object,
+    setting: Option<u8>,
+    service: &Service,
+) -> Result<Vec<Property>, String> {
     let settable = |code: u8| object.set_map.contains(&code);
+    if let Some(code) = setting {
+        let setting = settings(object)
+            .find(|setting| setting.epc == code)
+            .ok_or_else(|| "This setting is not available.".to_owned())?;
+        if !settable(code) {
+            return Err(format!(
+                "{} can't be changed over ECHONET Lite.",
+                setting.name
+            ));
+        }
+        return Ok(vec![Property {
+            epc: code,
+            edt: set_setting(setting, service)?,
+        }]);
+    }
     let power = |on: bool| -> Result<Property, String> {
         if !settable(epc::OPERATION_STATUS) {
             return Err(if on {
@@ -479,7 +635,7 @@ mod tests {
     #[test]
     fn the_heating_mode_is_the_only_thing_set_when_that_is_all_it_takes() {
         let tank = heater(&[0xB0]);
-        let set = |service: Service| command(&tank, &service);
+        let set = |service: Service| command(&tank, None, &service);
         let mode = |name: &str| {
             Service::WaterHeaterSetOperationMode(WaterHeaterOperationMode {
                 operation_mode: WaterHeaterMode::named(name).expect("mode"),
@@ -524,7 +680,7 @@ mod tests {
         );
         // A heater that doesn't list the heating mode as settable takes nothing.
         let fixed = heater(&[]);
-        assert!(command(&fixed, &mode("auto")).is_err());
+        assert!(command(&fixed, None, &mode("auto")).is_err());
     }
 
     #[test]
@@ -539,6 +695,7 @@ mod tests {
         assert_eq!(
             command(
                 &tank,
+                None,
                 &Service::WaterHeaterSetOperationMode(WaterHeaterOperationMode {
                     operation_mode: WaterHeaterMode::named("manual_no_heating").expect("a mode"),
                 })
@@ -549,7 +706,7 @@ mod tests {
             }])
         );
         assert_eq!(
-            command(&tank, &Service::WaterHeaterTurnOff),
+            command(&tank, None, &Service::WaterHeaterTurnOff),
             Ok(vec![Property {
                 epc: 0x80,
                 edt: vec![OFF]
@@ -558,6 +715,7 @@ mod tests {
         assert_eq!(
             command(
                 &tank,
+                None,
                 &Service::WaterHeaterSetTemperature(WaterHeaterSetTemperature {
                     temperature: 64.6,
                     operation_mode: None,
@@ -575,6 +733,125 @@ mod tests {
             panic!("a heater state");
         };
         assert_eq!(state.operation_mode, WaterHeaterMode::Off);
+    }
+
+    /// The SK376U's maps: a setting in the Set map is a control, one only in the Get map is a
+    /// state, and only Set-map codes are ever sent.
+    #[test]
+    fn a_heater_setting_is_a_control_only_when_it_can_be_set() {
+        let tank = object(
+            classes::WATER_HEATER,
+            &[0x80, 0xB0, 0x88, 0xB6, 0xC0, 0xD1, 0xE5, 0xEA, 0xEE],
+            &[0xB0, 0xB6, 0xC0, 0xD1, 0xEE],
+        );
+        let described = describe(&setup(vec![tank.clone()])).expect("valid");
+        let kind = |suffix: &str| {
+            described
+                .entities
+                .iter()
+                .find(|entity| entity.unique_id.as_str().ends_with(suffix))
+                .map(|entity| entity.capabilities.kind())
+                .unwrap_or_else(|| panic!("{suffix} described"))
+        };
+        use irori_types::EntityKind;
+        assert_eq!(kind("-tank_mode"), EntityKind::Select);
+        assert_eq!(kind("-daytime_reheating"), EntityKind::Switch);
+        assert_eq!(kind("-supplied_water_temperature"), EntityKind::Number);
+        assert_eq!(kind("-bath_hot_water_addition"), EntityKind::BinarySensor);
+        assert_eq!(kind("-bath_status"), EntityKind::Sensor);
+        assert_eq!(kind("-bath_volume"), EntityKind::Number);
+        assert!(wanted(&tank).contains(&0xEE));
+
+        let values: BTreeMap<u8, Vec<u8>> = [
+            (0x88, vec![0x42]),
+            (0xB6, vec![0x41]),
+            (0xC0, vec![0x41]),
+            (0xD1, vec![41]),
+            (0xE5, vec![0x42]),
+            (0xEA, vec![0x42]),
+            (0xEE, vec![0x00, 0xA0]),
+        ]
+        .into();
+        let states = states(NODE, &tank, &values).expect("states");
+        let state = |suffix: &str| {
+            states
+                .iter()
+                .find(|(id, _)| id.as_str().ends_with(suffix))
+                .and_then(|(_, state)| state.clone())
+                .unwrap_or_else(|| panic!("{suffix} read"))
+        };
+        assert_eq!(
+            state("-tank_mode"),
+            State::Select(SelectState {
+                option: "standard".into()
+            })
+        );
+        assert_eq!(
+            state("-daytime_reheating"),
+            State::Switch(SwitchState { on: true })
+        );
+        assert_eq!(
+            state("-supplied_water_temperature"),
+            State::Number(NumberState { value: 41.0 })
+        );
+        assert_eq!(
+            state("-bath_status"),
+            State::Sensor(SensorState {
+                value: SensorValue::Text("no_operation".into())
+            })
+        );
+        assert_eq!(
+            state("-bath_volume"),
+            State::Number(NumberState { value: 160.0 })
+        );
+
+        let set = |code: u8, service: Service| command(&tank, Some(code), &service);
+        assert_eq!(
+            set(
+                0xEE,
+                Service::NumberSetValue(irori_types::NumberSetValue { value: 180.0 })
+            ),
+            Ok(vec![Property {
+                epc: 0xEE,
+                edt: vec![0x00, 0xB4]
+            }])
+        );
+        assert_eq!(
+            set(
+                0xB6,
+                Service::SelectSelectOption(irori_types::SelectOption {
+                    option: "saving".into()
+                })
+            ),
+            Ok(vec![Property {
+                epc: 0xB6,
+                edt: vec![0x42]
+            }])
+        );
+        assert_eq!(
+            set(0xC0, Service::SwitchTurnOff),
+            Ok(vec![Property {
+                epc: 0xC0,
+                edt: vec![0x42]
+            }])
+        );
+        assert!(
+            set(
+                0xD1,
+                Service::NumberSetValue(irori_types::NumberSetValue { value: 101.0 })
+            )
+            .is_err()
+        );
+        // Readable, not settable: never sent.
+        assert!(set(0xE5, Service::SwitchTurnOn).is_err());
+        assert_eq!(
+            controls(NODE, &tank)
+                .expect("controls")
+                .into_iter()
+                .map(|(_, code)| code)
+                .collect::<Vec<_>>(),
+            [0xB6, 0xC0, 0xD1, 0xEE]
+        );
     }
 
     #[test]

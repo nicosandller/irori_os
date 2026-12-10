@@ -71,6 +71,28 @@ temperature (`0xC1`), the target is `0xB3`.
 | `0xC3` | Supplying hot water | on/off |
 | `0x84`, `0x85` | Power, Energy | W, kWh |
 
+Its settings and bath states, each a control when the heater lists the property in its Set map
+and a read-only entity when it doesn't. Options keep the names Home Assistant's ECHONET Lite
+integration gives them.
+
+| Property | Entity | Control | Values |
+|---|---|---|---|
+| `0xB6` | Tank operation mode | select | `standard`, `saving`, `extra` |
+| `0xC0` | Daytime reheating | switch | `0x41` on, `0x42` off |
+| `0xC7` | Energy shift participation | switch | `0x01` on, `0x00` off |
+| `0xC9` | Energy shifts per day | number | 1 to 2 |
+| `0xCA` | Daytime heating shift time 1 | select | `cleared`, `at0900` … `at1700` |
+| `0xD1` | Supplied water temperature | number | 0 to 100 °C |
+| `0xD3` | Bath water temperature | number | 0 to 100 °C |
+| `0xE3` | Automatic bath | switch | `0x41` on, `0x42` off |
+| `0xE5` | Bath hot water addition | switch | `0x41` on, `0x42` off |
+| `0xE6` | Bath lukewarm water | switch | `0x41` on, `0x42` off |
+| `0xEA` | Bath | sensor | `running_hot_water`, `no_operation`, `keeping_temperature` |
+| `0xEE` | Bath water volume | number | 0 to 65533 L |
+
+On the SK376U, `0xB6`, `0xC0`, `0xC7`, `0xCA`, `0xD1`, `0xD3`, `0xE3` and `0xEE` are controls;
+`0xC9`, `0xE5`, `0xE6` and `0xEA` are read-only. A command sets that one property alone.
+
 ### Solar power generation (`0x0279`)
 
 | Property | Sensor | Unit |
@@ -120,6 +142,9 @@ without answers.
 - **The board's channels** (`0xB3`, `0xB7` and their ranges): reading them needs a Set of the
   channel range first, and this extension never sends a Set by itself.
 - **Setting the clock** of a device, and every Set but the water heater's.
+- **The water heater's fault status** (`0x88`), which is never asked; its installation location,
+  remote control setting and clock (`0x81`, `0x93`, `0x97`); and its energy-shift forecasts
+  (`0xC8`, `0xCB`, `0xCC`).
 - **The generator meter** (`0x028E`) a solar unit carries beside it, unless it reports power or
   energy of its own.
 - **Other classes' own properties**: air conditioners, batteries, EV chargers, lights and the

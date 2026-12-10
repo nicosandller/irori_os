@@ -57,6 +57,9 @@ pub struct Class {
     /// The device's name, before its model.
     pub name: &'static str,
     pub readings: &'static [Reading],
+    /// Settings and states with a fixed set of values: a control when the object lists the
+    /// property in its Set map, a read-only entity when it doesn't.
+    pub settings: &'static [Setting],
     /// Read once when the object is set up, for its [`Context`].
     pub setup: &'static [u8],
 }
@@ -75,6 +78,226 @@ pub mod heater {
     /// Measured temperature of the water in the tank, °C.
     pub const WATER: u8 = 0xC1;
 }
+
+/// How a setting's bytes read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Control {
+    /// One byte, one code for on and one for off: a switch.
+    Toggle { on: u8, off: u8 },
+    /// One byte from a fixed list, each code by the name Home Assistant's ECHONET Lite
+    /// integration gives it, so a flow brought over keeps working.
+    Choice(&'static [(u8, &'static str)]),
+    /// An unsigned whole number of `bytes` (1 or 2), big-endian, from `min` to `max`.
+    Number {
+        min: f64,
+        max: f64,
+        bytes: usize,
+        unit: Option<&'static str>,
+        class: Option<SensorClass>,
+    },
+}
+
+/// One property shown as a setting, or as a state when it can't be set.
+#[derive(Debug, Clone, Copy)]
+pub struct Setting {
+    pub epc: u8,
+    /// The end of the entity's unique id.
+    pub suffix: &'static str,
+    pub name: &'static str,
+    pub control: Control,
+    pub category: Option<EntityCategory>,
+    /// For a toggle shown read-only.
+    pub binary_class: Option<BinarySensorClass>,
+}
+
+impl Setting {
+    /// The value in `edt`, or `None` when it isn't one this setting has.
+    pub fn read(&self, edt: &[u8]) -> Option<SettingValue> {
+        match self.control {
+            Control::Toggle { on, off } => match edt {
+                [code] if *code == on => Some(SettingValue::On(true)),
+                [code] if *code == off => Some(SettingValue::On(false)),
+                _ => None,
+            },
+            Control::Choice(choices) => match edt {
+                [code] => choices
+                    .iter()
+                    .find(|(known, _)| known == code)
+                    .map(|(_, name)| SettingValue::Choice(name)),
+                _ => None,
+            },
+            Control::Number {
+                min, max, bytes, ..
+            } => {
+                if edt.len() != bytes {
+                    return None;
+                }
+                let raw = edt
+                    .iter()
+                    .fold(0u32, |sum, byte| (sum << 8) | u32::from(*byte));
+                let value = f64::from(raw);
+                (min..=max)
+                    .contains(&value)
+                    .then_some(SettingValue::Number(value))
+            }
+        }
+    }
+}
+
+/// A setting's value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SettingValue {
+    On(bool),
+    Choice(&'static str),
+    Number(f64),
+}
+
+const ON_OFF: Control = Control::Toggle {
+    on: 0x41,
+    off: 0x42,
+};
+
+const fn celsius_setting() -> Control {
+    Control::Number {
+        min: 0.0,
+        max: 100.0,
+        bytes: 1,
+        unit: Some("°C"),
+        class: Some(SensorClass::Temperature),
+    }
+}
+
+/// An electric water heater's settings and states besides its heating mode, as Home
+/// Assistant's ECHONET Lite integration reads them (the MRA's `0x026B`). Not its fault status
+/// (`0x88`), which is never asked (`node.rs`).
+const HEATER_SETTINGS: &[Setting] = &[
+    Setting {
+        epc: 0xB6,
+        suffix: "tank_mode",
+        name: "Tank operation mode",
+        control: Control::Choice(&[(0x41, "standard"), (0x42, "saving"), (0x43, "extra")]),
+        category: Some(EntityCategory::Config),
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xC0,
+        suffix: "daytime_reheating",
+        name: "Daytime reheating",
+        control: ON_OFF,
+        category: Some(EntityCategory::Config),
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xC7,
+        suffix: "energy_shift",
+        name: "Energy shift participation",
+        control: Control::Toggle {
+            on: 0x01,
+            off: 0x00,
+        },
+        category: Some(EntityCategory::Config),
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xC9,
+        suffix: "energy_shifts",
+        name: "Energy shifts per day",
+        control: Control::Number {
+            min: 1.0,
+            max: 2.0,
+            bytes: 1,
+            unit: None,
+            class: None,
+        },
+        category: Some(EntityCategory::Diagnostic),
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xCA,
+        suffix: "shift_time_1",
+        name: "Daytime heating shift time 1",
+        control: Control::Choice(&[
+            (0x00, "cleared"),
+            (0x09, "at0900"),
+            (0x0A, "at1000"),
+            (0x0B, "at1100"),
+            (0x0C, "at1200"),
+            (0x0D, "at1300"),
+            (0x0E, "at1400"),
+            (0x0F, "at1500"),
+            (0x10, "at1600"),
+            (0x11, "at1700"),
+        ]),
+        category: Some(EntityCategory::Config),
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xD1,
+        suffix: "supplied_water_temperature",
+        name: "Supplied water temperature",
+        control: celsius_setting(),
+        category: None,
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xD3,
+        suffix: "bath_temperature",
+        name: "Bath water temperature",
+        control: celsius_setting(),
+        category: None,
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xE3,
+        suffix: "automatic_bath",
+        name: "Automatic bath",
+        control: ON_OFF,
+        category: None,
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xE5,
+        suffix: "bath_hot_water_addition",
+        name: "Bath hot water addition",
+        control: ON_OFF,
+        category: None,
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xE6,
+        suffix: "bath_lukewarm_water",
+        name: "Bath lukewarm water",
+        control: ON_OFF,
+        category: None,
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xEA,
+        suffix: "bath_status",
+        name: "Bath",
+        control: Control::Choice(&[
+            (0x41, "running_hot_water"),
+            (0x42, "no_operation"),
+            (0x43, "keeping_temperature"),
+        ]),
+        category: None,
+        binary_class: None,
+    },
+    Setting {
+        epc: 0xEE,
+        suffix: "bath_volume",
+        name: "Bath water volume",
+        control: Control::Number {
+            min: 0.0,
+            max: 65533.0,
+            bytes: 2,
+            unit: Some("L"),
+            class: Some(SensorClass::Volume),
+        },
+        category: None,
+        binary_class: None,
+    },
+];
 
 /// The distribution board's unit for its energy totals.
 pub const BOARD_ENERGY_UNIT: u8 = 0xC2;
@@ -179,6 +402,7 @@ pub static CLASSES: &[Class] = &[
                 decode: yes_no,
             },
         ],
+        settings: HEATER_SETTINGS,
         setup: &[],
     },
     Class {
@@ -207,6 +431,7 @@ pub static CLASSES: &[Class] = &[
                 decode: kwh_milli,
             },
         ],
+        settings: &[],
         setup: &[],
     },
     Class {
@@ -265,6 +490,7 @@ pub static CLASSES: &[Class] = &[
                 decode: |edt, _| deci_u16(edt.get(2..4)?),
             },
         ],
+        settings: &[],
         setup: &[BOARD_ENERGY_UNIT],
     },
 ];
