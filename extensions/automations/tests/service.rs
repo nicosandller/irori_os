@@ -932,7 +932,7 @@ async fn a_regular_user_has_their_own_flows_and_only_what_they_can_reach() {
     )
     .await
     .expect_err("not his to write over");
-    assert!(overwritten.contains("exists already"), "{overwritten}");
+    assert!(overwritten.contains("already exists"), "{overwritten}");
     assert!(
         service
             .store
@@ -1075,7 +1075,7 @@ async fn a_regular_user_has_their_own_flows_and_only_what_they_can_reach() {
         )
         .await
         .expect_err(method);
-        assert!(taken.contains("exists already"), "{method}: {taken}");
+        assert!(taken.contains("already exists"), "{method}: {taken}");
     }
 
     // His motion sensor leaves his rooms: the flow is turned off, and the log is told once.
@@ -1298,7 +1298,7 @@ async fn a_regular_user_cannot_take_what_a_deleted_or_unreadable_flow_left() {
     )
     .await
     .expect_err("not free");
-    assert!(taken.contains("exists already"), "{taken}");
+    assert!(taken.contains("already exists"), "{taken}");
     assert!(
         service
             .store
@@ -1334,7 +1334,7 @@ async fn a_regular_user_cannot_take_what_a_deleted_or_unreadable_flow_left() {
         )
         .await
         .expect_err(method);
-        assert!(taken.contains("exists already"), "{method}: {taken}");
+        assert!(taken.contains("already exists"), "{method}: {taken}");
     }
     // A name nothing has used is free, and a dry run of a draft that is not saved yet works.
     rpc::handle(

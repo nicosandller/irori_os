@@ -2998,7 +2998,7 @@ async fn a_protocol_answers_only_the_extensions_it_names() {
         .await;
     assert_eq!(
         refused,
-        Err("`bridge` does not answer `someone`".to_owned())
+        Err("`bridge` does not accept requests from `someone`".to_owned())
     );
     let nobody = core
         .ask_extension(

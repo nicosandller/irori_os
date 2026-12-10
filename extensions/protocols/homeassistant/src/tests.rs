@@ -641,7 +641,7 @@ async fn a_refused_token_says_so_and_commands_meanwhile_are_unavailable() {
     let world = world_with(settings).await;
     world
         .until("health saying so", |log| match log.health.last() {
-            Some(Health::Degraded(why)) if why.contains("refused the access token") => Some(()),
+            Some(Health::Degraded(why)) if why.contains("rejected the access token") => Some(()),
             _ => None,
         })
         .await;

@@ -412,6 +412,6 @@ mod tests {
         )
         .await
         .expect_err("too big");
-        assert!(why.contains("bigger"), "{why}");
+        assert!(why.contains("larger"), "{why}");
     }
 }

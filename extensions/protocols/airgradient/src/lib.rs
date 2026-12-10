@@ -107,8 +107,8 @@ impl Monitors {
         }
         match self.hosts.iter().filter(|host| host.silent).count() {
             0 => Health::Running,
-            1 => Health::Degraded("1 AirGradient monitor is not answering".to_owned()),
-            n => Health::Degraded(format!("{n} AirGradient monitors are not answering")),
+            1 => Health::Degraded("1 AirGradient monitor is not responding".to_owned()),
+            n => Health::Degraded(format!("{n} AirGradient monitors are not responding")),
         }
     }
 }

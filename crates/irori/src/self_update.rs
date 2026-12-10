@@ -130,7 +130,7 @@ fn parse_release(body: &serde_json::Value) -> Result<Release, String> {
         notes
             .lines()
             .map(|line| line.trim().trim_start_matches(['#', '*', '-', ' ']))
-            .find(|line| !line.is_empty() && !line.eq_ignore_ascii_case("what is changed"))
+            .find(|line| !line.is_empty() && !line.eq_ignore_ascii_case("what's changed"))
             .map(|line| line.chars().take(255).collect())
     });
     Ok(Release {

@@ -325,7 +325,7 @@ async fn after_a_drop_a_different_certificate_gets_no_access_code() {
 async fn a_wrong_access_code_says_so_without_repeating_it() {
     let fake = Fake::start(SERIAL, CODE).await;
     let world = world(settings(&fake, "13572468", None), None).await;
-    let why = world.health("refused the access code").await;
+    let why = world.health("rejected the access code").await;
     assert!(!why.contains("13572468"), "{why}");
     let log = world.log.lock().expect("log");
     assert!(log.devices.is_empty());

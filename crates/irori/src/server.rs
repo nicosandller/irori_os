@@ -6844,7 +6844,7 @@ mod tests {
         assert!(
             body["error"]
                 .as_str()
-                .is_some_and(|why| why.contains("nothing to unpair"))
+                .is_some_and(|why| why.contains("cannot be unpaired"))
         );
         let written = std::fs::read_to_string(server.config_dir().join("devices.toml"))?;
         assert!(
@@ -12368,7 +12368,7 @@ mod tests {
         assert!(
             why["error"]
                 .as_str()
-                .is_some_and(|e| e.contains("do not go together"))
+                .is_some_and(|e| e.contains("incorrect user name or password"))
         );
         // Somebody who isn't there gets the same answer: it doesn't say which was wrong.
         let (status, same, _) = ask(
@@ -12891,7 +12891,7 @@ mod tests {
                 serde_json::json!({
                     "name": "Mia", "password": "let me in!", "role": "owner", "areas": ["hall"],
                 }),
-                "owner has the whole home",
+                "owner has access to the whole home",
             ),
         ] {
             let (status, why, _) = add(body).await?;
@@ -13026,7 +13026,7 @@ mod tests {
             ),
             (
                 serde_json::json!({ "name": "nico", "password": "let me in!" }),
-                "already somebody",
+                "already exists",
             ),
         ] {
             let (status, why, _) =
@@ -13549,7 +13549,7 @@ mod tests {
         assert!(
             why["error"]
                 .as_str()
-                .is_some_and(|error| error.contains("already a token")),
+                .is_some_and(|error| error.contains("already exists")),
             "{why}"
         );
 
@@ -13638,7 +13638,7 @@ mod tests {
         assert!(
             why["error"]
                 .as_str()
-                .is_some_and(|error| error.contains("cannot change how the home is set up")),
+                .is_some_and(|error| error.contains("cannot change the home's configuration")),
             "{why}"
         );
 
@@ -13967,7 +13967,7 @@ mod tests {
         assert!(
             why["error"]
                 .as_str()
-                .is_some_and(|error| error.contains("could not write it down")),
+                .is_some_and(|error| error.contains("could not save the change")),
             "{why}"
         );
         let (status, _) = bearer(&app, "GET", "/api/states", None, &secret).await?;

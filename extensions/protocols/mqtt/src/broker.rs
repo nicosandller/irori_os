@@ -362,8 +362,8 @@ mod tests {
         assert_eq!(oversized(&error), Some(51_233));
         assert_eq!(
             too_big(51_233, 10 * 1024),
-            "a message of 51 KB is over the 10 KB limit (max_message_kib), so the broker \
-             connection drops each time it is sent"
+            "a message of 51 KB exceeds the 10 KB limit (max_message_kib), so the broker \
+             connection closes each time it is sent"
         );
 
         let other = ConnectionError::MqttState(StateError::Deserialization(

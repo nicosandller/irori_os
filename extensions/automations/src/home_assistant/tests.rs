@@ -291,7 +291,7 @@ fn an_entity_home_assistant_didnt_bring_over_is_named() {
     .expect_err("not brought over");
     assert_eq!(
         missing,
-        ["`person.ana` is not brought over from Home Assistant"]
+        ["`person.ana` is not imported from Home Assistant"]
     );
 }
 

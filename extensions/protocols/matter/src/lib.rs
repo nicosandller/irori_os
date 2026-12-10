@@ -565,7 +565,7 @@ impl Home {
         let health = match unreachable {
             0 => Health::Running,
             1 if self.nodes.len() == 1 => {
-                Health::Degraded("the Matter device is not answering".to_owned())
+                Health::Degraded("the Matter device is not responding".to_owned())
             }
             _ => Health::Degraded(format!(
                 "{unreachable} of {} Matter devices are not responding",
@@ -820,7 +820,7 @@ impl Home {
         let node = tracked.node.id;
         if !tracked.node.available {
             call.reply(Err(ServiceError::unavailable(
-                "The Matter device is not answering",
+                "The Matter device is not responding",
             )));
             return;
         }
@@ -1488,7 +1488,7 @@ mod tests {
             .await;
         running
             .told
-            .until("health the Matter device is not answering")
+            .until("health the Matter device is not responding")
             .await;
     }
 
@@ -1558,7 +1558,7 @@ mod tests {
         assert!(
             refused
                 .expect_err("one at a time")
-                .contains("being added already")
+                .contains("already being added")
         );
         assert!(answer.try_recv().is_err(), "the first is still going");
 
@@ -1636,7 +1636,7 @@ mod tests {
                 .await
                 .expect("answered")
                 .expect_err("through the bridge")
-                .contains("reached through Mock Bridge")
+                .contains("connected through Mock Bridge")
         );
 
         let whole = UniqueId::try_from(device(99)).expect("valid");
@@ -1647,7 +1647,7 @@ mod tests {
                 .await
                 .expect("answered")
                 .expect_err("not answering")
-                .contains("is not answering")
+                .contains("is not responding")
         );
     }
 
@@ -1828,7 +1828,7 @@ mod tests {
         )
         .await;
         let refused = answered(answer).await.expect_err("not answering");
-        assert!(refused.message.contains("is not answering"), "{refused:?}");
+        assert!(refused.message.contains("is not responding"), "{refused:?}");
         assert!(running.server.commands.try_recv().is_err());
     }
 
@@ -2005,7 +2005,7 @@ mod tests {
             )
         };
         let not_found = refused(Some(1), Some("not-discovered"), "Commission failed");
-        assert!(not_found.contains("No Matter device on this network answered"));
+        assert!(not_found.contains("No Matter device on this network responded"));
         assert_eq!(
             refused(None, Some(client::TIMED_OUT), "did not answer in time"),
             not_found,
@@ -2023,7 +2023,7 @@ mod tests {
                 "Commission failed: discovery of node with discriminator 15 failed: No device \
                  could be commissioned (2 of 2 started attempt(s) failed, 2 discovered)"
             )
-            .contains("answered, but not to this code")
+            .contains("responded, but rejected this code")
         );
     }
 

@@ -436,7 +436,7 @@ mod tests {
             store
                 .problems()
                 .iter()
-                .any(|p| p.reason.contains("has to match the id"))
+                .any(|p| p.reason.contains("must match the ID"))
         );
     }
 

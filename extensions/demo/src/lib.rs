@@ -268,10 +268,7 @@ mod tests {
                 .start(serde_json::json!({ "sensor_interval_secs": secs }), ctx)
                 .err()
                 .expect("not a whole number from 1 to 3600");
-            assert!(
-                err.contains("must be a whole number from 1 to 3600"),
-                "{err}"
-            );
+            assert!(err.contains("must be an integer from 1 to 3600"), "{err}");
         }
         for secs in [serde_json::json!(60), serde_json::json!(60.0)] {
             let (ctx, _host) = irori_protocol::host::connect();
