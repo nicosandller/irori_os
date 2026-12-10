@@ -326,6 +326,12 @@ pub struct ProtocolContribution {
     /// first, and the device is gone rather than back among what was found.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unpairs: bool,
+    /// What to check when a device isn't found, shown on its "+ Add device" screen with a
+    /// button to its settings: "A device on Wi-Fi may not answer the search. Add its IP address
+    /// to Known hosts.", say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 300))]
+    pub missing_hint: Option<String>,
     /// Whether it can read the history the system it bridges kept before Irori did
     /// (`docs/specs/protocols.md` §5.7). With this set, a page or an engine asking for an
     /// entity's history from before Irori began recording it is sent `past_history`. Nothing

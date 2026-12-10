@@ -735,6 +735,15 @@
           "description": "Where its devices live and how it hears about changes. Shown as a badge.",
           "$ref": "#/$defs/IotClass"
         },
+        "missing_hint": {
+          "description": "What to check when a device isn't found, shown on its \"+ Add device\" screen with a\nbutton to its settings: \"A device on Wi-Fi may not answer the search. Add its IP address\nto Known hosts.\", say.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 300,
+          "minLength": 1
+        },
         "run": {
           "description": "How to start it, for external extensions. Built-in extensions leave this out.",
           "anyOf": [

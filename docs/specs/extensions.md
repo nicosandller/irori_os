@@ -205,6 +205,7 @@ One list per contribution kind, written as TOML arrays of tables (`[[contributes
 | `entity_kinds` | list of entity kinds, at least one, no repeats | yes | The kinds it creates. It must handle the standard services of each ([protocols.md](protocols.md) §6) |
 | `run` | `{ command = <package path>, args = [<string>…] }` | external only | How the core starts it. Built-in extensions leave it out |
 | `unpairs` | bool | no | Removing one of its devices takes it off the protocol's network too ([protocols.md](protocols.md) §5.1) |
+| `missing_hint` | string (1–300) | no | What to check when a device isn't found. Shown on its "+ Add device" screen with a button that opens its settings |
 | `answers` | list of extension ids, no repeats | no | The extensions that may ask it questions about what it bridges, e.g. `["automations"]` ([protocols.md](protocols.md) §5.5). Nobody else may. Needs `irori = ">=1.9.0"`: an older core refuses the field |
 | `tidies_up` | bool | no | Removing it first asks it to undo what it changed outside Irori; an error keeps it installed unless the owner uninstalls it anyway ([protocols.md](protocols.md) §5.6). Needs `irori = ">=1.9.0"`: an older core refuses the field |
 | `history` | bool | no | It can lend the history the system it bridges kept before Irori did, and is asked for it ([protocols.md](protocols.md) §5.7) |

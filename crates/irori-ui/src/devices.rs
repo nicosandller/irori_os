@@ -776,6 +776,7 @@ fn ProtocolStep(id: ExtensionId, #[prop(into)] on_back: Callback<()>) -> impl In
         })
     };
     let open_now = move || closing.with(|closing| !closing.is_empty());
+    let missing = move || extension.with(|e| e.as_ref().is_some_and(|e| e.missing_hint.is_some()));
     let unpairs = move || extension.with(|e| e.as_ref().is_some_and(|e| e.unpairs));
     // The found device being unpaired, while its window is up.
     let unpairing = RwSignal::new(None::<crate::api::HeldDevice>);
@@ -1133,6 +1134,23 @@ fn ProtocolStep(id: ExtensionId, #[prop(into)] on_back: Callback<()>) -> impl In
                 </div>
                 <crate::layout_offer::LayoutOffer extension=id.clone() />
                 <crate::waiting::WaitingFor extension=id.clone() />
+                {
+                    let id = id.clone();
+                    move || {
+                        let hint = extension.with(|e| e.as_ref().and_then(|e| e.missing_hint.clone()))?;
+                        Some(view! {
+                            <div class="missing-hint">
+                                <p class="muted small">{hint}</p>
+                                <A
+                                    href=format!("/extensions?settings={id}")
+                                    attr:class="quiet-button"
+                                >
+                                    "Open settings"
+                                </A>
+                            </div>
+                        })
+                    }
+                }
                 {move || {
                     let nothing = drawn.with(Vec::is_empty) && {
                         let waiting = extension.with(|e| e.as_ref().is_some_and(|e| !e.waiting.is_empty()));
@@ -1160,6 +1178,9 @@ fn ProtocolStep(id: ExtensionId, #[prop(into)] on_back: Callback<()>) -> impl In
                                         "Devices in the account show up here once it answers. "
                                     } else if nearby() {
                                         "Anything it hears nearby shows up here within a few seconds. "
+                                    } else if missing() {
+                                        // Its own note, below, says what to check.
+                                        ""
                                     } else {
                                         "Anything it finds shows up here within a few seconds of joining. "
                                     }}

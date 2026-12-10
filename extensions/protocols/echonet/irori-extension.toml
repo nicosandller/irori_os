@@ -13,6 +13,7 @@ config_schema = "config.schema.json"
 iot_class = "local_polling"
 entity_kinds = ["sensor", "binary_sensor", "water_heater"]
 run = { command = "bin/irori-ext-echonet" }
+missing_hint = "A device on Wi-Fi may not answer the network search. If one is missing, add its IP address to Known hosts in the settings."
 
 # Searches the network each time its "+ Add device" page opens. It has no button.
 [[contributes.protocol.actions]]
