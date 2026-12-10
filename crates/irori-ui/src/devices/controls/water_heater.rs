@@ -69,12 +69,7 @@ pub(crate) fn water_heater_control(
     let chosen = current.as_ref().map(|heater| heater.operation_mode.clone());
     let options = modes
         .iter()
-        .map(|mode| {
-            (
-                mode.as_str().to_owned(),
-                operation_mode_words(mode),
-            )
-        })
+        .map(|mode| (mode.as_str().to_owned(), operation_mode_words(mode)))
         .collect();
     let switch = capabilities.on_off;
     let mode = {

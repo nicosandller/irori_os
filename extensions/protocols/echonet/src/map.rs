@@ -302,18 +302,12 @@ pub fn command(object: &Object, service: &Service) -> Result<Vec<Property>, Stri
                 "This water heater does not accept a heating mode over ECHONET Lite.".into(),
             );
         }
-        let mut out = vec![Property {
+        // The heating mode alone, even on a heater with its own switch: choosing a mode never
+        // turns on a heater its owner switched off. That is a separate command.
+        Ok(vec![Property {
             epc: heater::HEATING,
             edt: vec![*code],
-        }];
-        // Choosing a mode on a heater with its own switch turns it on, as Home Assistant does.
-        if settable(epc::OPERATION_STATUS) {
-            out.push(Property {
-                epc: epc::OPERATION_STATUS,
-                edt: vec![ON],
-            });
-        }
-        Ok(out)
+        }])
     };
     match service {
         Service::WaterHeaterSetOperationMode(data) => mode(&data.operation_mode),
@@ -541,6 +535,19 @@ mod tests {
             panic!("a water heater");
         };
         assert!(caps.on_off && caps.target_temperature);
+        // A mode is the mode alone, though the heater also takes a switch.
+        assert_eq!(
+            command(
+                &tank,
+                &Service::WaterHeaterSetOperationMode(WaterHeaterOperationMode {
+                    operation_mode: WaterHeaterMode::named("manual_no_heating").expect("a mode"),
+                })
+            ),
+            Ok(vec![Property {
+                epc: 0xB0,
+                edt: vec![0x43]
+            }])
+        );
         assert_eq!(
             command(&tank, &Service::WaterHeaterTurnOff),
             Ok(vec![Property {

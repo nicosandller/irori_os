@@ -38,7 +38,7 @@ pub struct Timing {
     pub poll: Duration,
     /// A command, inside the time the core waits for its answer.
     pub set: Duration,
-    /// After a node couldn't be set up, before it is tried again.
+    /// Between requests to a node that is not responding.
     pub retry: Duration,
 }
 
@@ -56,6 +56,8 @@ const MAX_OBJECTS: usize = 16;
 /// The most properties asked in one request before a node has shown how many it takes.
 const FIRST_BATCH: usize = 12;
 /// Missed readings in a row before a node is marked unavailable.
+/// Notifications kept while a request waits for its answer: the inbox's size.
+const HELD: usize = 32;
 const MISSES: u32 = 2;
 /// Never asked: reading it makes some devices answer very slowly.
 const FAULT_STATUS: u8 = 0x88;
@@ -73,6 +75,13 @@ pub struct Object {
 }
 
 /// A node, once it has said what it is.
+/// Why an object's setup failed: it is left out, or the whole node is set up again later.
+#[derive(Debug)]
+enum ObjectError {
+    Skip(String),
+    Retry(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Setup {
     /// Its identification number (`0x83`) in hex: what its devices are known by, whatever its
@@ -97,6 +106,10 @@ pub enum Event {
         caused_by: Option<ContextId>,
     },
     Offline {
+        addr: SocketAddr,
+    },
+    /// Its setup failed: its slot is freed, and its next answer to a search starts it again.
+    Gone {
         addr: SocketAddr,
     },
 }
@@ -164,16 +177,18 @@ impl Node {
         wanted: fn(&Object) -> Vec<u8>,
         mut commands: mpsc::Receiver<Command>,
     ) {
-        let setup = loop {
-            match self.setup().await {
-                Ok(setup) => break setup,
-                Err(why) => {
-                    tracing::info!(
-                        "the ECHONET Lite node at {} couldn't be set up ({why}); trying again later",
-                        self.link.addr.ip()
-                    );
-                    tokio::time::sleep(self.timing.retry).await;
-                }
+        let addr = self.link.addr;
+        let setup = match self.setup().await {
+            Ok(setup) => setup,
+            Err(why) => {
+                // Not retried here: the slot is freed, and the next search (every five minutes)
+                // starts the node again if it still answers.
+                tracing::info!(
+                    "ECHONET Lite node at {} not set up ({why}); retrying at the next search",
+                    addr.ip()
+                );
+                let _ = self.events.send(Event::Gone { addr }).await;
+                return;
             }
         };
         let read: Vec<(Eoj, Vec<u8>)> = setup
@@ -182,7 +197,6 @@ impl Node {
             .map(|object| (object.eoj, wanted(object)))
             .filter(|(_, epcs)| !epcs.is_empty())
             .collect();
-        let addr = self.link.addr;
         if self
             .events
             .send(Event::Ready { addr, setup })
@@ -195,6 +209,8 @@ impl Node {
         let mut ticks = tokio::time::interval(poll);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut misses = 0;
+        // While it doesn't answer, it is asked only every `retry`, not at every poll.
+        let mut quiet_until: Option<Instant> = None;
         loop {
             if let Some(frame) = self.held.pop_front() {
                 if !self.notified(frame).await {
@@ -212,11 +228,18 @@ impl Node {
                 }
                 frame = self.link.inbox.recv() => {
                     let Some(frame) = frame else { return };
+                    // It is talking again: polled at the usual interval.
+                    if is_notification(frame.esv) {
+                        quiet_until = None;
+                    }
                     if !self.notified(frame).await {
                         return;
                     }
                 }
                 _ = ticks.tick() => {
+                    if quiet_until.is_some_and(|until| Instant::now() < until) {
+                        continue;
+                    }
                     let mut answered = false;
                     for (eoj, epcs) in &read {
                         let answer = self.get(*eoj, epcs, self.timing.poll, false).await;
@@ -236,8 +259,12 @@ impl Node {
                     }
                     if answered || read.is_empty() {
                         misses = 0;
+                        quiet_until = None;
                     } else {
                         misses += 1;
+                        if misses >= MISSES {
+                            quiet_until = Some(Instant::now() + self.timing.retry);
+                        }
                         if misses == MISSES && self.events.send(Event::Offline { addr }).await.is_err() {
                             return;
                         }
@@ -289,10 +316,11 @@ impl Node {
                     id = id.or(object_id);
                     objects.push(object);
                 }
-                Err(why) => tracing::info!(
+                Err(ObjectError::Skip(why)) => tracing::info!(
                     "ECHONET Lite object {eoj:?} at {} skipped: {why}",
                     self.link.addr.ip()
                 ),
+                Err(ObjectError::Retry(why)) => return Err(format!("object {eoj:?}: {why}")),
             }
         }
         let id = id.ok_or("no identification number (0x83)")?;
@@ -303,7 +331,7 @@ impl Node {
         })
     }
 
-    async fn object(&mut self, eoj: Eoj) -> Result<(Object, Option<String>), String> {
+    async fn object(&mut self, eoj: Eoj) -> Result<(Object, Option<String>), ObjectError> {
         let asked = [
             epc::GET_MAP,
             epc::SET_MAP,
@@ -314,7 +342,7 @@ impl Node {
         ];
         let answer = self.get(eoj, &asked, self.timing.setup, true).await;
         if answer.silent {
-            return Err("no response".into());
+            return Err(ObjectError::Skip("no response".into()));
         }
         let map = |code: u8| {
             answer
@@ -322,7 +350,8 @@ impl Node {
                 .get(&code)
                 .and_then(|edt| frame::property_map(edt))
         };
-        let get_map = map(epc::GET_MAP).ok_or("no Get property map (0x9F)")?;
+        let get_map = map(epc::GET_MAP)
+            .ok_or_else(|| ObjectError::Skip("no Get property map (0x9F)".into()))?;
         let mut object = Object {
             eoj,
             manufacturer: answer
@@ -351,10 +380,18 @@ impl Node {
             .collect();
         if !setup.is_empty() {
             let answer = self.get(eoj, &setup, self.timing.setup, true).await;
-            object.context.energy_exponent = answer
-                .values
-                .get(&classes::BOARD_ENERGY_UNIT)
-                .and_then(|edt| classes::energy_exponent(edt));
+            if setup.contains(&classes::BOARD_ENERGY_UNIT) {
+                // Listed but not read: without it every energy total would be off by a power of
+                // ten, so the node's setup fails and is tried again rather than guessing.
+                let exponent = answer
+                    .values
+                    .get(&classes::BOARD_ENERGY_UNIT)
+                    .and_then(|edt| classes::energy_exponent(edt))
+                    .ok_or(ObjectError::Retry(
+                        "energy unit (0xC2) listed but not read".into(),
+                    ))?;
+                object.context.energy_exponent = Some(exponent);
+            }
         }
         Ok((object, id))
     }
@@ -387,6 +424,11 @@ impl Node {
                 return Some(answer);
             }
             if is_notification(answer.esv) {
+                // Bounded like the inbox: a sender that floods notifications during a request
+                // loses its oldest ones, never memory.
+                if self.held.len() >= HELD {
+                    self.held.pop_front();
+                }
                 self.held.push_back(answer);
             }
         }
@@ -399,28 +441,44 @@ impl Node {
             silent: true,
             ..Answer::default()
         };
-        let mut queue: VecDeque<Vec<u8>> = VecDeque::new();
+        // Each batch, and whether it came from halving a bigger one the node didn't take.
+        let mut queue: VecDeque<(Vec<u8>, bool)> = VecDeque::new();
         let wanted: Vec<u8> = epcs
             .iter()
             .copied()
             .filter(|code| *code != FAULT_STATUS)
             .collect();
         let limit = self.limits.get(&eoj).copied().unwrap_or(FIRST_BATCH);
-        queue.extend(wanted.chunks(limit.max(1)).map(<[u8]>::to_vec));
-        while let Some(batch) = queue.pop_front() {
+        queue.extend(
+            wanted
+                .chunks(limit.max(1))
+                .map(|batch| (batch.to_vec(), false)),
+        );
+        while let Some((batch, halved)) = queue.pop_front() {
+            // A limit learned meanwhile applies to what is still waiting.
+            if let Some(&limit) = self.limits.get(&eoj)
+                && batch.len() > limit.max(1)
+            {
+                for chunk in batch.chunks(limit.max(1)).rev() {
+                    queue.push_front((chunk.to_vec(), false));
+                }
+                continue;
+            }
             let tid = self.next_tid();
             let Some(reply) = self.request(Frame::get(tid, eoj, &batch), wait).await else {
                 // Not even one property answered, and nothing heard yet: it isn't there, and
                 // halving further would only wait longer.
                 if answer.silent && batch.len() == 1 {
                     answer.missing.extend(batch);
-                    answer.missing.extend(queue.drain(..).flatten());
+                    answer
+                        .missing
+                        .extend(queue.drain(..).flat_map(|(batch, _)| batch));
                     break;
                 }
                 if learning && batch.len() > 1 {
                     let (first, second) = batch.split_at(batch.len().div_ceil(2));
-                    queue.push_front(second.to_vec());
-                    queue.push_front(first.to_vec());
+                    queue.push_front((second.to_vec(), true));
+                    queue.push_front((first.to_vec(), true));
                 } else {
                     answer.missing.extend(batch);
                 }
@@ -435,19 +493,27 @@ impl Node {
             let all_empty = answered.iter().all(|property| property.edt.is_empty());
             if learning && !known && batch.len() > 1 && all_empty {
                 let (first, second) = batch.split_at(batch.len().div_ceil(2));
-                queue.push_front(second.to_vec());
-                queue.push_front(first.to_vec());
+                queue.push_front((second.to_vec(), true));
+                queue.push_front((first.to_vec(), true));
                 continue;
             }
             answer.silent = false;
             // A device that took fewer than asked answers the first few: the rest go again.
             let taken = reply.properties.len().min(batch.len());
-            if taken > 0 && taken < batch.len() && reply.esv == esv::GET_RES {
-                queue.push_front(batch[taken..].to_vec());
+            let cut_short = taken > 0 && taken < batch.len();
+            if cut_short && reply.esv == esv::GET_RES {
+                queue.push_front((batch[taken..].to_vec(), false));
             }
-            if learning && taken > 0 {
+            // The limit is learned only where the node showed it: an answer cut short is at most
+            // what it takes, and a halved batch it answered after refusing the bigger one is at
+            // least what it takes (the odd half may be smaller). A short request answered in full
+            // says nothing.
+            if learning && cut_short {
                 let limit = self.limits.entry(eoj).or_insert(taken);
                 *limit = (*limit).min(taken);
+            } else if learning && halved && taken == batch.len() {
+                let limit = self.limits.entry(eoj).or_insert(taken);
+                *limit = (*limit).max(taken);
             }
             for property in answered {
                 if property.edt.is_empty() {

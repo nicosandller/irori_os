@@ -108,6 +108,8 @@ async fn world_with(search: Vec<SocketAddr>, poll: Duration, anyone: bool) -> Wo
         known: search.clone(),
         search,
         anyone,
+        // Every fake is on 127.0.0.1, told apart by its port.
+        exact_ports: true,
     };
     let drive = tokio::spawn(drive(options, ctx, socket));
     World {
@@ -402,10 +404,52 @@ async fn a_device_that_takes_few_properties_at_once_is_still_read() {
     let states = world.states(&want).await;
     assert_eq!(number(&states[&want[0]]), 13723.949);
     assert_eq!(number(&states[&want[1]]), 101.8);
-    // Once it showed what it takes, nothing bigger is asked.
+    // Once it showed what it takes, every reading is asked two at a time: not more, which it
+    // refuses, and not fewer, which would only make more requests.
     let gets = board.gets();
-    let late = &gets[gets.len().saturating_sub(4)..];
-    assert!(late.iter().all(|(_, codes)| codes.len() <= 2), "{gets:?}");
+    // Five readings: one poll is 2 + 2 + 1.
+    let late: Vec<usize> = gets[gets.len().saturating_sub(3)..]
+        .iter()
+        .map(|(_, codes)| codes.len())
+        .collect();
+    assert_eq!(late, [2, 2, 1], "{gets:?}");
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_device_that_answers_everything_is_read_in_one_request() {
+    let id = fake::identification(0x0B, 0x17);
+    let board = fake::start(id.clone(), home::board()).await;
+    let world = world(&[&board]).await;
+    let grid = key(&id, home::BOARD, "energy_from_grid");
+    world.states(std::slice::from_ref(&grid)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A one-property setup request answered in full doesn't shrink what a poll asks.
+    let gets = board.gets();
+    let (_, last) = gets.last().expect("polled");
+    assert!(last.len() > 2, "{gets:?}");
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_board_whose_energy_unit_isnt_read_waits_for_it() {
+    let id = fake::identification(0x0B, 0x18);
+    let board = fake::start(id.clone(), home::board()).await;
+    board.state.lock().expect("state").unanswered.insert(0xC2);
+    let world = world(&[&board]).await;
+    let grid = key(&id, home::BOARD, "energy_from_grid");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        world.log.lock().expect("log").devices.is_empty(),
+        "no device before its unit is known"
+    );
+    for report in world.reports.drain() {
+        assert_ne!(report.unique_id.as_str(), grid, "{report:?}");
+    }
+    // Once the unit answers, the total is read in it: never in 1 kWh.
+    board.state.lock().expect("state").unanswered.clear();
+    let states = world.states(std::slice::from_ref(&grid)).await;
+    assert_eq!(number(&states[&grid]), 13723.949);
     world.shutdown().await;
 }
 
@@ -480,4 +524,111 @@ async fn a_node_that_announces_itself_is_read_only_while_searching() {
     let generating = key(&id, home::SOLAR, "generating");
     open.states(std::slice::from_ref(&generating)).await;
     open.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mode_on_a_heater_with_a_switch_sends_the_mode_alone() {
+    let id = fake::identification(0x06, 0x19);
+    let objects: Vec<_> = home::heater()
+        .into_iter()
+        .map(|object| object.settable(&[0x80]))
+        .collect();
+    let heater = fake::start(id.clone(), objects).await;
+    // Switched off by its owner.
+    heater.set(home::HEATER, 0x80, &[0x31]);
+    let world = world(&[&heater]).await;
+    let entity = key(&id, home::HEATER, "water_heater");
+    let water = key(&id, home::HEATER, "water_temperature");
+    world.states(&[entity.clone(), water.clone()]).await;
+
+    let (answer, context) = world.ask(&entity, heating("manual_no_heating")).await;
+    assert_eq!(answer.await.expect("answered"), Ok(()));
+    assert_eq!(
+        heater.sets(),
+        [(
+            home::HEATER,
+            vec![Property {
+                epc: 0xB0,
+                edt: vec![0x43]
+            }]
+        )],
+        "the mode alone: it stays switched off"
+    );
+    // The heater entity carries the command; an unchanged reading isn't credited with it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let reports = world.reports.drain();
+    assert!(
+        reports
+            .iter()
+            .any(|report| report.unique_id.as_str() == entity
+                && report.caused_by.as_ref() == Some(&context)),
+        "{reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.unique_id.as_str() != water || report.caused_by.is_none()),
+        "{reports:?}"
+    );
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_second_address_claiming_a_known_node_doesnt_take_it_over() {
+    let id = fake::identification(0x06, 0x1A);
+    let heater = fake::start(id.clone(), home::heater()).await;
+    let impostor = fake::start(id.clone(), home::heater()).await;
+    let world = world(&[&heater]).await;
+    let entity = key(&id, home::HEATER, "water_heater");
+    world.states(std::slice::from_ref(&entity)).await;
+
+    // The impostor answers with the heater's identification number while the heater still does.
+    impostor.introduce(world.address).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (answer, _) = world.ask(&entity, heating("manual_heating")).await;
+    assert_eq!(answer.await.expect("answered"), Ok(()));
+    assert_eq!(heater.sets().len(), 1, "the command went to the heater");
+    assert!(impostor.sets().is_empty(), "{:?}", impostor.sets());
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_silent_node_is_asked_less_often() {
+    let id = fake::identification(0x0B, 0x1B);
+    let solar = fake::start(id.clone(), home::solar()).await;
+    // Polled every 50 ms; once silent, asked only every `retry` (300 ms).
+    let world = world_with(vec![solar.address], Duration::from_millis(50), true).await;
+    let device = format!("{}-{}", fake::id_hex(&id), home::SOLAR);
+    world
+        .states(std::slice::from_ref(&key(&id, home::SOLAR, "generating")))
+        .await;
+    solar.silent(true);
+    world
+        .until("unavailable", |log| {
+            log.availability
+                .contains(&(device.clone(), Availability::Unavailable))
+        })
+        .await;
+    let before = solar.gets().len();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let asked = solar.gets().len() - before;
+    // At most one poll every 300 ms (about 3 in a second), each up to three Gets, and the
+    // search: far fewer than the 20 polls of a 50 ms interval.
+    assert!(asked <= 12, "asked {asked} times while silent");
+    world.shutdown().await;
+}
+
+#[test]
+fn a_node_is_its_address_and_the_echonet_port() {
+    let options = Options {
+        poll: Duration::from_secs(30),
+        timing: FAST,
+        search_every: Duration::from_secs(300),
+        search: Vec::new(),
+        known: Vec::new(),
+        anyone: true,
+        exact_ports: false,
+    };
+    let node = options.node("192.168.1.40:50000".parse().expect("address"));
+    assert_eq!(node, "192.168.1.40:3610".parse().expect("address"));
 }

@@ -20,20 +20,28 @@ and tested against fake nodes in the test code.
   announces). Only properties in an object's Get map are ever asked.
 - **A device is one ECHONET object**, identified by its node's identification number and the
   object's code, so it survives a new address. One node with a water heater and a meter is two
-  devices.
+  devices. A node is its IP address, asked on port 3610 whatever port it answers from. A second
+  address that reports a known node's identification number is ignored while the first still
+  responds; it takes over only once the first has stopped responding.
 - **Reads every `poll_seconds`** (30 by default), one request at a time per node, and reports
   what changed. A value a device announces (`INF`, `INFC`) is taken at once; an `INFC` is
   acknowledged as the specification asks.
 - **Learns how much a device answers at once.** A device that times out or answers every value
-  empty is asked for half as many at a time, and that size is kept.
+  empty is asked for half as many at a time, and the largest size it answered is kept. A
+  device that answers only some of a request sets the size to what it answered.
+- **A node whose setup fails** (no answer, or no energy unit on a distribution board) is not
+  kept: it is set up again when it next answers a search.
 - **A node that misses two readings** is marked unavailable and shown in the extension's health.
-  It is asked again every five minutes and comes back on its next answer. A known host that has
-  never answered is named in the health.
+  While it does not respond it is asked every five minutes instead of every `poll_seconds`, and
+  it comes back on its next answer or notification. A known host that has never answered is
+  named in the health.
 - **Never sends a Set by itself.** The only Set it ever sends is the one a user's command asks
   for, and only for a property in the object's Set map. It never reads the fault code (`0x88`),
   which slows some devices down.
-- **Everything a device sends is bounded:** 1500 bytes a frame, 64 nodes, 16 objects a node, 32
-  known hosts. Only frames from a private, loopback or link-local IPv4 address are read.
+- **Everything a device sends is bounded:** 1500 bytes a frame, 64 nodes (one per IP address),
+  16 objects a node, 32 notifications held while a request waits, 32 known hosts. Only frames
+  from a private, loopback or link-local IPv4 address are read. ECHONET Lite has no
+  authentication: any host on the local network can send frames that look like a device's.
 
 ## Devices
 

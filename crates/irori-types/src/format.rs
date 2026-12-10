@@ -50,6 +50,12 @@ use crate::{Capabilities, Entity, EntityKind, EntityState, State, WaterHeaterMod
 pub const ENTITY_FORMAT: u32 = 29;
 
 /// A water heater naming a mode of its own, which format 29 added.
+/// Whether a reader of `format` is never sent this entity, nor any of its states, whatever kind
+/// it is: a water heater with modes of its own, before format 29.
+pub fn hides(format: u32, capabilities: &Capabilities) -> bool {
+    format < 29 && has_own_modes(capabilities)
+}
+
 fn has_own_modes(capabilities: &Capabilities) -> bool {
     matches!(capabilities, Capabilities::WaterHeater(caps) if caps.operation_modes.iter().any(WaterHeaterMode::is_own))
 }
@@ -181,7 +187,7 @@ pub fn entity_for(format: u32, entity: &Entity) -> Option<serde_json::Value> {
     if !readable(format, entity.id.kind()) {
         return None;
     }
-    if format < 29 && has_own_modes(&entity.capabilities) {
+    if hides(format, &entity.capabilities) {
         return None;
     }
     let mut value = serde_json::to_value(entity).ok()?;
@@ -236,7 +242,7 @@ pub fn state_for(format: u32, state: &EntityState) -> Option<serde_json::Value> 
         return None;
     }
     // An older reader can't parse a mode of the heater's own. Its entity isn't sent either
-    // (`entity_for`); a state in one of Home Assistant's modes is harmless and still goes.
+    // (`entity_for`); callers that have the entity also drop its other states (`hides`).
     if format < 29
         && let Some(State::WaterHeater(heater)) = &state.state
         && heater.operation_mode.is_own()

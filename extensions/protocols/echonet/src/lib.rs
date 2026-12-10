@@ -75,6 +75,7 @@ impl Protocol for Echonet {
             search,
             known,
             anyone: settings.search,
+            exact_ports: false,
         };
         drive(options, ctx, Arc::new(socket)).await
     }
@@ -137,6 +138,20 @@ pub(crate) struct Options {
     /// Whether any node on the local network that makes itself known is read, or only known
     /// hosts: off when the search is.
     pub anyone: bool,
+    /// Whether a node is its source address and port (tests: fakes share 127.0.0.1), or its
+    /// address alone, asked on port 3610 whatever port it answers from.
+    pub exact_ports: bool,
+}
+
+impl Options {
+    /// The node a frame from `from` belongs to, and where its requests go.
+    fn node(&self, from: SocketAddr) -> SocketAddr {
+        if self.exact_ports {
+            from
+        } else {
+            SocketAddr::from((from.ip(), frame::PORT))
+        }
+    }
 }
 
 struct Entry {
@@ -291,7 +306,11 @@ fn heard(
     socket: &Arc<UdpSocket>,
     events: &mpsc::Sender<Event>,
 ) {
-    nodes.heard.insert(from.ip());
+    // Only known hosts are said when silent, so only they are remembered.
+    if options.known.iter().any(|known| known.ip() == from.ip()) {
+        nodes.heard.insert(from.ip());
+    }
+    let from = options.node(from);
     if let Some(entry) = nodes.by_addr.get(&from) {
         // A node that is behind loses a frame, never the loop.
         let _ = entry.inbox.try_send(frame);
@@ -422,10 +441,16 @@ async fn apply(ctx: &ProtocolContext, nodes: &mut Nodes, event: Event) {
                     return;
                 }
             };
+            // Commands only go to the water heater entity, so it is the one the core waits on.
+            let commanded = caused_by
+                .as_ref()
+                .and_then(|_| map::heater_id(&setup.id, object).ok());
             for (unique_id, state) in states {
-                // What a command changed is reported even when it didn't change: the core is
-                // waiting to hear the device's answer to the call.
-                if caused_by.is_none() && entry.states.get(&unique_id) == Some(&state) {
+                // A state that changed is reported. So is the commanded entity even when its
+                // state is the same: the core is waiting for the device's answer to the call.
+                // Unchanged readings are not, so a command isn't credited with them.
+                let unchanged = entry.states.get(&unique_id) == Some(&state);
+                if unchanged && commanded.as_ref() != Some(&unique_id) {
                     continue;
                 }
                 ctx.report_state(StateReport {
@@ -437,6 +462,11 @@ async fn apply(ctx: &ProtocolContext, nodes: &mut Nodes, event: Event) {
                 });
                 entry.states.insert(unique_id, state);
             }
+        }
+        Event::Gone { addr } => {
+            nodes.by_addr.remove(&addr);
+            nodes.heaters.retain(|_, (at, _)| *at != addr);
+            nodes.full = false;
         }
         Event::Offline { addr } => {
             let Some(entry) = nodes.by_addr.get_mut(&addr) else {
@@ -461,7 +491,7 @@ async fn apply(ctx: &ProtocolContext, nodes: &mut Nodes, event: Event) {
 /// A node that has said what it is. One that was known at another address has moved: the old
 /// address's task stops, and its devices are the same ones.
 async fn ready(ctx: &ProtocolContext, nodes: &mut Nodes, addr: SocketAddr, setup: Setup) {
-    let moved: Vec<SocketAddr> = nodes
+    let same: Vec<(SocketAddr, bool)> = nodes
         .by_addr
         .iter()
         .filter(|(other, entry)| {
@@ -471,8 +501,23 @@ async fn ready(ctx: &ProtocolContext, nodes: &mut Nodes, addr: SocketAddr, setup
                     .as_ref()
                     .is_some_and(|known| known.id == setup.id)
         })
-        .map(|(other, _)| *other)
+        .map(|(other, entry)| (*other, entry.offline))
         .collect();
+    // ECHONET Lite has no authentication, so a second address claiming a node's
+    // identification number is not taken as a move while the first still answers: otherwise any
+    // host could take over a device's entities and its commands.
+    if let Some((other, _)) = same.iter().find(|(_, offline)| !offline) {
+        tracing::warn!(
+            "ECHONET Lite node at {} reports the identification number of the node at {}, which is still responding; ignored",
+            addr.ip(),
+            other.ip()
+        );
+        if let Some(entry) = nodes.by_addr.remove(&addr) {
+            entry.handle.abort();
+        }
+        return;
+    }
+    let moved: Vec<SocketAddr> = same.into_iter().map(|(other, _)| other).collect();
     for other in moved {
         if let Some(entry) = nodes.by_addr.remove(&other) {
             entry.handle.abort();

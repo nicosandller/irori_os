@@ -65,6 +65,8 @@ pub struct State {
     pub most_at_once: Option<usize>,
     /// Refuses every Set.
     pub refuse_sets: bool,
+    /// A Get that asks for any of these goes unanswered, as a dropped datagram.
+    pub unanswered: BTreeSet<u8>,
     /// Every Get: the object and the codes asked.
     pub gets: Vec<(Eoj, Vec<u8>)>,
     /// Every Set: the object and what was set.
@@ -225,6 +227,9 @@ fn answer(state: &Mutex<State>, from: SocketAddr, request: &Frame) -> Option<Fra
         esv::GET => {
             let codes: Vec<u8> = request.properties.iter().map(|p| p.epc).collect();
             state.gets.push((request.deoj, codes.clone()));
+            if codes.iter().any(|code| state.unanswered.contains(code)) {
+                return None;
+            }
             let too_many = state.most_at_once.is_some_and(|most| codes.len() > most);
             let properties: Vec<Property> = codes
                 .iter()
