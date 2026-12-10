@@ -292,7 +292,7 @@ pub struct ProtocolActionInfo {
     /// Where its button is: "+ Add device", or the network map (Zigbee's scan).
     #[serde(default)]
     pub place: irori_types::ActionPlace,
-    /// Run once when this protocol's "+ Add device" page opens (a search).
+    /// Run once when this protocol's "+ Add device" page opens (a search), with no button.
     #[serde(default)]
     pub on_open: bool,
 }

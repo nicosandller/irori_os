@@ -1440,11 +1440,11 @@ fn ProtocolActions(
     let trouble = RwSignal::new(None::<String>);
     let live = expect_context::<crate::Live>();
 
-    // The network map's buttons are on the map, not here.
+    // The network map's buttons are on the map, not here; one run on opening has no button.
     let actions: Vec<_> = extension
         .actions
         .iter()
-        .filter(|action| action.place != irori_types::ActionPlace::Network)
+        .filter(|action| action.place != irori_types::ActionPlace::Network && !action.on_open)
         .cloned()
         .collect();
     if actions.is_empty() {

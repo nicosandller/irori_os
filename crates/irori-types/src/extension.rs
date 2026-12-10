@@ -437,8 +437,8 @@ pub struct ProtocolAction {
     /// that's about the network rather than adding to it (Zigbee's scan).
     #[serde(default, skip_serializing_if = "ActionPlace::is_add_device")]
     pub place: ActionPlace,
-    /// Run once each time this protocol's "+ Add device" page opens, as well as on a press: a
-    /// search for devices, say. Only for a plain button (no `ways`).
+    /// Run once each time this protocol's "+ Add device" page opens, with no button: a search
+    /// for devices, say. Only for a plain action (no `ways`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_open: bool,
 }

@@ -668,7 +668,7 @@
           "pattern": "\\S"
         },
         "on_open": {
-          "description": "Run once each time this protocol's \"+ Add device\" page opens, as well as on a press: a\nsearch for devices, say. Only for a plain button (no `ways`).",
+          "description": "Run once each time this protocol's \"+ Add device\" page opens, with no button: a search\nfor devices, say. Only for a plain action (no `ways`).",
           "type": "boolean"
         },
         "place": {
