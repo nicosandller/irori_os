@@ -327,6 +327,7 @@ fn page(
     // goes and how to get the device back, which is the part worth reading before pressing it.
     let confirming = RwSignal::new(false);
     let removed = device.id.clone();
+    let handed = device.id.clone();
     // Whether its protocol keeps a network the device has to leave too, and what that's called.
     let (network, unpairs) = live.home.with_untracked(|home| {
         home.extensions
@@ -408,6 +409,9 @@ fn page(
                 }}
             </h1>
             <div class="page-actions">
+                {may_hand_over.then(|| view! {
+                    <crate::handover::HandoverButton device=handed.clone() />
+                })}
                 // Ask is quiet until a model is ready, and still a button: a disabled control
                 // would swallow the click that opens Settings.
                 <crate::assistant::Ask
@@ -587,8 +591,6 @@ fn page(
             }}
             {suggestion.map(|note| view! { <p class="muted small">{note}</p> })}
         </section>
-
-        {may_hand_over.then(|| view! { <crate::handover::HandoverCard device=device.id.clone() /> })}
 
         {cameras.into_iter().map(|camera| view! {
             <section class="card camera-card">

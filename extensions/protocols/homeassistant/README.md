@@ -186,7 +186,7 @@ control devices": every command is then answered "read-only" and no service call
 
 When one of Irori's own extensions (Zigbee, ESPHome, MQTT…) reaches a device this one brought
 over, both are recognised as one device (the same MAC, IEEE address or serial). The bridged one's
-page then offers to hand it over: it keeps its name, room, spot on the floorplan and history, and
+page then has a **Hand over to Irori** button beside Ask and Remove: the device keeps its name, room, spot on the floorplan and history, and
 the automations and helpers that use it are changed to use the native one. Nothing is changed in
 Home Assistant. It can be handed back from the native device's page. See
 `docs/specs/config.md` §3.11.

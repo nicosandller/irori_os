@@ -2,7 +2,7 @@
 //! tried through a bridge (Home Assistant) moves to the extension that reaches it directly, and
 //! can be handed back (`docs/specs/api.md` §3).
 //!
-//! The card asks Irori what handing over would do, and only offers it when there is somewhere to
+//! The button asks Irori what handing over would do, and only shows when there is somewhere to
 //! hand it to. The window says what moves, what follows it, and what can't, before anything is
 //! done: closing it is cancelling, since nothing was sent.
 
@@ -12,10 +12,11 @@ use leptos::task::spawn_local;
 
 use crate::api::{self, HandoverPlan};
 
-/// The card on a device's page that offers to hand it over, or back. Draws nothing when there is
-/// nothing to hand it over to.
+/// The button beside a device page's Ask and Remove that hands it over to Irori's own extension,
+/// or back. Draws nothing when there is nothing to hand it over to. What it does is said in the
+/// window it opens, before anything is done.
 #[component]
-pub fn HandoverCard(device: DeviceId) -> impl IntoView {
+pub fn HandoverButton(device: DeviceId) -> impl IntoView {
     let plan = LocalResource::new(move || {
         let device = device.clone();
         async move { api::fetch_handover(&device).await }
@@ -25,41 +26,21 @@ pub fn HandoverCard(device: DeviceId) -> impl IntoView {
         let Some(Ok(Some(plan))) = plan.get() else {
             return ().into_any();
         };
-        let (heading, said, button) = if plan.back {
-            (
-                "Handed over".to_owned(),
-                format!(
-                    "{} used to be reached through {}. You can hand it back: it keeps its name, \
-                     room, spot on the floorplan and history, and the automations that use it \
-                     follow it.",
-                    plan.name, plan.to.through
-                ),
-                format!("Hand back to {}…", plan.to.through),
-            )
+        // Forward, it goes to Irori: the extension that reaches it directly is Irori's own,
+        // whichever it is. Back, it goes to the bridge, named.
+        let button = if plan.back {
+            format!("Hand back to {}…", plan.to.through)
         } else {
-            (
-                format!("Use {} instead", plan.to.through),
-                format!(
-                    "{} reaches this device directly. Hand it over and the device keeps its \
-                     name, room, spot on the floorplan and history, and the automations that use \
-                     it follow it. Nothing is changed in {}, and you can hand it back later.",
-                    plan.to.through, plan.from.through
-                ),
-                format!("Hand over to {}…", plan.to.through),
-            )
+            "Hand over to Irori…".to_owned()
         };
         let shown = plan.clone();
         view! {
-            <section class="card handover-card">
-                <h2>{heading}</h2>
-                <p class="muted">{said}</p>
-                <button type="button" class="quiet-button" on:click=move |_| asking.set(true)>
-                    {button}
-                </button>
-                {move || asking.get().then(|| view! {
-                    <HandOver plan=shown.clone() on_close=move || asking.set(false) />
-                })}
-            </section>
+            <button type="button" class="handover-button" on:click=move |_| asking.set(true)>
+                {button}
+            </button>
+            {move || asking.get().then(|| view! {
+                <HandOver plan=shown.clone() on_close=move || asking.set(false) />
+            })}
         }
         .into_any()
     }
@@ -127,6 +108,15 @@ fn HandOver(plan: HandoverPlan, #[prop(into)] on_close: Callback<()>) -> impl In
     view! {
         <crate::modal::Modal title=title on_close=move || on_close.run(())>
             <div class="confirm handover">
+                <p>
+                    {if plan.back {
+                        format!("This moves everything in Irori that uses {} back to its \
+                                 {to_through} copy.", plan.name)
+                    } else {
+                        format!("This moves everything in Irori that uses {} to Irori's own \
+                                 copy of it, through {to_through}.", plan.name)
+                    }}
+                </p>
                 <p>
                     {format!("{} goes through {to_through} from now on. It keeps:", plan.name)}
                 </p>
