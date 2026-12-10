@@ -58,7 +58,7 @@ impl Protocol for PetKit {
     async fn run(settings: Settings, ctx: ProtocolContext) -> Result<(), ProtocolError> {
         let cloud = match settings.account() {
             Some(account) => {
-                let http = irori_cloud::client(concat!("irori-petkit/", env!("CARGO_PKG_VERSION")))
+                let http = cloud::http_client(concat!("irori-petkit/", env!("CARGO_PKG_VERSION")))
                     .map_err(|error| ProtocolError::new(format!("no HTTPS client: {error}")))?;
                 Some(passport_override(Cloud::new(
                     http,
@@ -106,19 +106,24 @@ impl Timing {
 /// Calls kept back from polling for feeds, out of every hundred.
 const COMMAND_RESERVE_PERCENT: u64 = 10;
 
-/// The most times a day Irori signs in. Past it, it waits for the next day (UTC) rather than
-/// keep signing another app out.
+/// The most times a day Irori tries to sign in, failed tries included. Past it, it waits for the
+/// next day (UTC) rather than keep signing another app out, or keep sending the password to a
+/// server that refuses it.
 pub const SIGN_INS_A_DAY: u64 = 6;
 
 /// What the extension keeps between runs, beside each device's reading.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Ledger {
     budget: Budget,
-    /// Successful sign-ins today.
+    /// Sign-in attempts today, failed ones included.
     sign_ins: Budget,
-    /// When it last signed in, in seconds since 1970: a restart doesn't sign in sooner.
+    /// When it last signed in, in seconds since 1970.
     #[serde(default)]
     signed_in_at: Option<u64>,
+    /// When it last tried to sign in, whether or not that worked. The gap between attempts is
+    /// counted from here, so neither failures nor a restart make it try sooner.
+    #[serde(default)]
+    tried_at: Option<u64>,
     #[serde(default)]
     session: Option<Session>,
     /// Which account the session is for (a hash of its email and region), so a change of
@@ -146,7 +151,16 @@ struct Known {
     firmware: Option<String>,
     available: bool,
     last_read: Option<Instant>,
+    /// Reads PetKit refused in a row.
+    refusals: u32,
 }
+
+/// Refused reads in a row after which a device is marked unavailable, so a reading that stopped
+/// updating doesn't keep looking current.
+const REFUSALS_BEFORE_UNAVAILABLE: u32 = 3;
+
+/// The shortest pause in reading after PetKit says it is busy.
+const BUSY_PAUSE: Duration = Duration::from_secs(30);
 
 /// What's keeping the extension from working as it should.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +169,9 @@ enum Trouble {
     BadLogin,
     NoRegion(String),
     StrangeGateway(String),
+    /// PetKit refused the sign-in with a code Irori doesn't know: perhaps a locked account or a
+    /// captcha. Trying again could make it worse, so it waits for the settings to be saved.
+    LoginRefused(String),
     /// Another app keeps ending Irori's session.
     Contested,
     /// No more sign-ins today.
@@ -212,6 +229,8 @@ struct World {
     /// Devices not read yet this run, read before the paced rotation.
     sweep: VecDeque<String>,
     quiet_until: Option<Instant>,
+    /// How long to pause reading after each busy or slow-down answer in a row.
+    read_backoff: Backoff,
     trouble: Option<Trouble>,
     reported: Option<Health>,
     signing_in: bool,
@@ -250,6 +269,7 @@ pub(crate) async fn drive(
             now,
         ),
         signed_in_at: stored.as_ref().and_then(|l| l.signed_in_at),
+        tried_at: stored.as_ref().and_then(|l| l.tried_at),
         session: stored
             .as_ref()
             .filter(|l| l.session_for.is_some() && l.session_for == account)
@@ -273,6 +293,7 @@ pub(crate) async fn drive(
         next_in_rotation: 0,
         sweep: VecDeque::new(),
         quiet_until: None,
+        read_backoff: Backoff::new(),
         reported: None,
         signing_in: false,
         sign_in_backoff: Backoff::new(),
@@ -382,6 +403,7 @@ impl World {
 
     /// A call went through: whatever kept PetKit from answering is over.
     fn worked(&mut self) {
+        self.read_backoff.succeeded();
         if matches!(self.trouble, Some(Trouble::Unreachable(_))) {
             self.trouble = None;
         }
@@ -414,12 +436,15 @@ impl World {
         if self.signing_in || self.ledger.session.is_some() {
             return;
         }
-        if matches!(
-            self.trouble,
-            Some(Trouble::BadLogin | Trouble::NoRegion(_) | Trouble::StrangeGateway(_))
-        ) {
+        if self.needs_settings() {
             // Another try would fail the same way, and a wrong password tried again and again
             // may lock the account. New settings restart the extension.
+            self.refuse_waiting_for_trouble();
+            return;
+        }
+        if self.next_sign_in.is_some_and(|at| at > Instant::now()) {
+            // Waiting out a back-off, or a time PetKit asked for; the timer tries again then.
+            self.refuse_waiting_for_trouble();
             return;
         }
         let now = self.now();
@@ -433,7 +458,8 @@ impl World {
         }
         let since = self
             .ledger
-            .signed_in_at
+            .tried_at
+            .max(self.ledger.signed_in_at)
             .map_or(u64::MAX, |at| now.saturating_sub(at));
         let gap = self.timing.sign_in_gap.as_secs();
         if since < gap {
@@ -442,6 +468,10 @@ impl World {
             return;
         }
         self.signing_in = true;
+        // Counted when tried, not when it works: a login that keeps failing is rationed too.
+        self.ledger.sign_ins.spend(1, now);
+        self.ledger.tried_at = Some(now);
+        self.ledger_dirty = true;
         // The passport server, then the login.
         self.spend(2);
         let done = self.done.clone();
@@ -456,7 +486,6 @@ impl World {
         match result {
             Ok(session) => {
                 self.sign_in_backoff.succeeded();
-                self.ledger.sign_ins.spend(1, now);
                 self.ledger.signed_in_at = Some(now);
                 self.ledger.session = Some(session);
                 self.save_ledger().await;
@@ -498,6 +527,10 @@ impl World {
                         );
                         self.trouble = Some(Trouble::StrangeGateway(host.clone()));
                     }
+                    CloudError::Refused { .. } => {
+                        tracing::warn!("PetKit refused the sign-in: {}", error.describe());
+                        self.trouble = Some(Trouble::LoginRefused(error.describe()));
+                    }
                     other => {
                         if !matches!(
                             self.trouble,
@@ -512,6 +545,30 @@ impl World {
                 self.refuse_waiting(&format!("PetKit sign-in failed: {}", error.describe()));
             }
         }
+    }
+
+    /// Whether signing in waits for the settings to be saved again.
+    fn needs_settings(&self) -> bool {
+        matches!(
+            self.trouble,
+            Some(
+                Trouble::BadLogin
+                    | Trouble::NoRegion(_)
+                    | Trouble::StrangeGateway(_)
+                    | Trouble::LoginRefused(_)
+            )
+        )
+    }
+
+    /// Answers every call waiting for a session with what's keeping Irori from signing in.
+    fn refuse_waiting_for_trouble(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let why = self
+            .trouble_message()
+            .unwrap_or_else(|| "Not signed in to PetKit. Sign-in is retried later".to_owned());
+        self.refuse_waiting(&why);
     }
 
     /// Answers every call waiting for a session.
@@ -547,9 +604,17 @@ impl World {
                 self.sign_in().await;
             }
             CloudError::TooMany(_) => {
-                self.quiet_until = Some(Instant::now() + self.wait_for(&error));
+                let pause = self.read_backoff.failed().max(self.wait_for(&error));
+                self.quiet_until = Some(Instant::now() + pause);
             }
-            CloudError::Busy | CloudError::Unreachable(_) if self.trouble.is_none() => {
+            CloudError::Busy => {
+                let pause = self.read_backoff.failed().max(BUSY_PAUSE);
+                self.quiet_until = Some(Instant::now() + pause);
+                if self.trouble.is_none() {
+                    self.trouble = Some(Trouble::Unreachable(error.describe()));
+                }
+            }
+            CloudError::Unreachable(_) if self.trouble.is_none() => {
                 self.trouble = Some(Trouble::Unreachable(error.describe()));
             }
             _ => {}
@@ -589,6 +654,7 @@ impl World {
                 firmware: None,
                 available: true,
                 last_read: None,
+                refusals: 0,
             };
             if self.describe(&mut known).await.is_ok() {
                 self.report(&known, None, true);
@@ -654,6 +720,7 @@ impl World {
                         firmware: None,
                         available: true,
                         last_read: None,
+                        refusals: 0,
                     }
                 }
             };
@@ -856,6 +923,7 @@ impl World {
                 };
                 let reading = Reading::from_detail(known.family, &detail);
                 let online = reading.online.unwrap_or(true);
+                known.refusals = 0;
                 let signal_before = known.reading.signal.map(|dbm| dbm.round() as i64);
                 known.reading.merge(reading);
                 self.readings_dirty = true;
@@ -881,7 +949,20 @@ impl World {
             }
             Err(error @ CloudError::Refused { .. }) => {
                 self.worked();
-                tracing::debug!("a PetKit read failed: {}", error.describe());
+                let Some(known) = self.devices.get_mut(id) else {
+                    return;
+                };
+                known.refusals += 1;
+                let refusals = known.refusals;
+                if refusals >= REFUSALS_BEFORE_UNAVAILABLE {
+                    tracing::warn!(
+                        "PetKit refused {refusals} reads of device {id} in a row ({}); marking it unavailable",
+                        error.describe()
+                    );
+                    self.set_available(id, false).await;
+                } else {
+                    tracing::debug!("a PetKit read failed: {}", error.describe());
+                }
             }
             Err(error) => self.failed(session, error).await,
         }
@@ -986,35 +1067,37 @@ impl World {
     }
 
     async fn report_health(&mut self) {
-        let health = match &self.trouble {
-            Some(Trouble::NoAccount) => Health::Degraded(
-                "Enter the PetKit account email address, password, country or region, and time zone in the extension settings.".into(),
-            ),
-            Some(Trouble::BadLogin) => Health::Degraded(
-                "PetKit rejected the email address or password. Check the extension settings.".into(),
-            ),
-            Some(Trouble::NoRegion(region)) => Health::Degraded(format!(
-                "No PetKit server exists for country or region {region:?}. Use the region shown for the account in the PetKit app, for example JP, US or DE."
-            )),
-            Some(Trouble::StrangeGateway(host)) => Health::Degraded(format!(
-                "PetKit returned an unrecognized server ({host}). The password was not sent."
-            )),
-            Some(Trouble::Contested) => Health::Degraded(
-                "PetKit ended the session shortly after sign-in. Another client, such as Home Assistant or the PetKit app, is likely signed in to the same account. Sign-in is retried at most every 15 minutes. To avoid this, use a second PetKit account with the devices shared to it.".into(),
-            ),
-            Some(Trouble::SignInsSpent) => Health::Degraded(format!(
-                "Daily sign-in limit reached ({SIGN_INS_A_DAY} sign-ins). The limit prevents repeatedly ending other clients' sessions. Sign-in resumes after 00:00 UTC."
-            )),
-            Some(Trouble::Spent) => Health::Degraded(
-                "Daily PetKit call budget used. Readings resume after 00:00 UTC. Feed commands are still sent.".into(),
-            ),
-            Some(Trouble::Unreachable(why)) => Health::Degraded(format!("{why}.")),
-            None => Health::Running,
-        };
+        let health = self
+            .trouble_message()
+            .map_or(Health::Running, Health::Degraded);
         if self.reported.as_ref() != Some(&health) {
             self.ctx.set_health(health.clone()).await;
             self.reported = Some(health);
         }
+    }
+
+    /// What the extension's health says, when something is wrong.
+    fn trouble_message(&self) -> Option<String> {
+        let message = match self.trouble.as_ref()? {
+            Trouble::NoAccount => "Enter the PetKit account email address, password, country or region, and time zone in the extension settings.".to_owned(),
+            Trouble::BadLogin => "PetKit rejected the email address or password. Check the extension settings.".to_owned(),
+            Trouble::NoRegion(region) => format!(
+                "No PetKit server exists for country or region {region:?}. Use the region shown for the account in the PetKit app, for example JP, US or DE."
+            ),
+            Trouble::StrangeGateway(host) => format!(
+                "PetKit returned an unrecognized server ({host}). The password was not sent."
+            ),
+            Trouble::LoginRefused(why) => format!(
+                "{why}. Sign-in is not retried. Check the account in the PetKit app, then save the extension settings to retry."
+            ),
+            Trouble::Contested => "PetKit ended the session shortly after sign-in. Another client, such as Home Assistant or the PetKit app, is likely signed in to the same account. Sign-in is retried at most every 15 minutes. To avoid this, use a second PetKit account with the devices shared to it.".to_owned(),
+            Trouble::SignInsSpent => format!(
+                "Daily sign-in limit reached ({SIGN_INS_A_DAY} attempts). The limit prevents repeatedly ending other clients' sessions. Sign-in resumes after 00:00 UTC."
+            ),
+            Trouble::Spent => "Daily PetKit call budget used. Readings resume after 00:00 UTC. Feed commands are still sent.".to_owned(),
+            Trouble::Unreachable(why) => format!("{why}."),
+        };
+        Some(message)
     }
 
     async fn save_ledger(&mut self) {
@@ -1067,7 +1150,8 @@ fn passport_override(cloud: Cloud) -> Cloud {
     cloud
 }
 
-/// Which account a session is for, without keeping its email in the clear.
+/// Which account a session is for: only to notice that the settings name another account. It
+/// isn't secret; an unsalted hash of an email address can be matched against a list of addresses.
 fn fingerprint(account: &Account) -> String {
     let digest = Md5::digest(format!("{}|{}", account.email, account.region).as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()

@@ -126,13 +126,25 @@ pub struct Listed {
     pub device_type: String,
 }
 
+/// The HTTPS client for PetKit: Irori's usual one, except that it never follows a redirect. A
+/// redirect would resend the login form, password hash included, to wherever it points.
+pub fn http_client(product: &str) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .user_agent(product)
+        .timeout(irori_cloud::REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 /// The account, as PetKit's servers see it.
 #[derive(Debug, Clone)]
 pub struct Cloud {
     http: reqwest::Client,
     passport: String,
-    /// Hosts a gateway may be on; tests add their own.
+    /// Hosts a gateway may be on, reached over HTTPS on the default port.
     gateway_hosts: Vec<String>,
+    /// Stand-in hosts that tests and debug builds add: plain HTTP and any port are allowed.
+    local_hosts: Vec<String>,
     account: Account,
 }
 
@@ -145,12 +157,13 @@ impl Cloud {
                 .iter()
                 .map(|host| (*host).to_owned())
                 .collect(),
+            local_hosts: Vec::new(),
             account,
         }
     }
 
-    /// Another passport server: a stand-in, for tests and debug builds.
-    #[cfg(any(test, debug_assertions))]
+    /// Another passport server: a stand-in, for debug builds.
+    #[cfg(debug_assertions)]
     pub fn with_passport(mut self, passport: String) -> Self {
         self.passport = passport;
         self
@@ -159,7 +172,7 @@ impl Cloud {
     /// Trusts one more gateway host: a stand-in's, for tests and debug builds.
     #[cfg(any(test, debug_assertions))]
     pub fn trusting(mut self, host: &str) -> Self {
-        self.gateway_hosts.push(host.to_owned());
+        self.local_hosts.push(host.to_owned());
         self
     }
 
@@ -238,11 +251,27 @@ impl Cloud {
         } else {
             format!("{gateway}/")
         };
-        let host = host_of(&gateway);
-        if !self.gateway_hosts.contains(&host) {
-            return Err(CloudError::StrangeGateway(host));
-        }
+        self.check_gateway(&gateway)?;
         Ok(gateway)
+    }
+
+    /// A gateway gets the password hash only when it is one of PetKit's hosts, over HTTPS, on
+    /// the default port, with nothing in the address that sends the request elsewhere.
+    fn check_gateway(&self, gateway: &str) -> Result<(), CloudError> {
+        let strange = || CloudError::StrangeGateway(gateway_label(gateway));
+        let url = reqwest::Url::parse(gateway).map_err(|_| strange())?;
+        let host = url.host_str().ok_or_else(strange)?.to_ascii_lowercase();
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(strange());
+        }
+        let known =
+            url.scheme() == "https" && url.port().is_none() && self.gateway_hosts.contains(&host);
+        let local = matches!(url.scheme(), "http" | "https") && self.local_hosts.contains(&host);
+        if known || local {
+            Ok(())
+        } else {
+            Err(strange())
+        }
     }
 
     /// The account's devices: its own, and those shared to it.
@@ -263,7 +292,13 @@ impl Cloud {
             .await?;
         let mut calls = 1;
         let mut devices = Vec::new();
-        for group in groups.as_array().cloned().unwrap_or_default() {
+        // Anything but a list is an answer Irori can't read, not an account with no devices:
+        // taken as "none", it would remove every PetKit device.
+        let groups = groups
+            .as_array()
+            .cloned()
+            .ok_or_else(|| unreadable("unreadable device list"))?;
+        for group in groups {
             let own: Vec<Value> = group
                 .get("deviceList")
                 .and_then(Value::as_array)
@@ -300,12 +335,12 @@ impl Cloud {
                     now,
                 )
                 .await?;
-            for entry in roster
+            let shared = roster
                 .get("devices")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default()
-            {
+                .ok_or_else(|| unreadable("unreadable shared device list"))?;
+            for entry in shared {
                 let data = entry.get("data").unwrap_or(&entry);
                 let (Some(id), Some(device_type)) = (
                     id_of(data, "id").or_else(|| id_of(&entry, "id")),
@@ -490,12 +525,12 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The host of a URL like `https://api.petkt.com/latest/`, without a port.
-fn host_of(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let host = rest.split(['/', '?']).next().unwrap_or_default();
-    host.rsplit_once(':')
-        .map_or(host, |(host, _)| host)
-        .to_ascii_lowercase()
+/// What to show of a refused gateway: its host when there is one, else the address, cut short.
+fn gateway_label(gateway: &str) -> String {
+    reqwest::Url::parse(gateway)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| gateway.chars().take(60).collect())
 }
 
 pub fn text(entry: &Value, key: &str) -> Option<String> {
@@ -538,11 +573,59 @@ mod tests {
         );
     }
 
+    fn cloud() -> Cloud {
+        let account = crate::settings::Account {
+            email: "cat@example.com".into(),
+            password: serde_json::from_value(json!("hunter2")).expect("a secret"),
+            region: "JP".into(),
+            time_zone: jiff::tz::TimeZone::UTC,
+            time_zone_name: "UTC".into(),
+        };
+        Cloud::new(http_client("test").expect("a client"), PASSPORT, account)
+    }
+
     #[test]
-    fn hosts_are_read_without_scheme_path_or_port() {
-        assert_eq!(host_of("https://api.eu-pet.com/latest/"), "api.eu-pet.com");
-        assert_eq!(host_of("http://127.0.0.1:4000/latest/"), "127.0.0.1");
-        assert_eq!(host_of("api.petkt.com"), "api.petkt.com");
+    fn only_petkit_hosts_over_https_get_the_password() {
+        let cloud = cloud();
+        for good in [
+            "https://api.eu-pet.com/latest/",
+            "https://API.PETKT.COM/latest/",
+            "https://api.petkit.cn/6/",
+        ] {
+            assert!(cloud.check_gateway(good).is_ok(), "{good}");
+        }
+        for bad in [
+            // The user name is "api.petkt.com", the host evil.example.
+            "https://api.petkt.com:x@evil.example/latest/",
+            "https://api.petkt.com@evil.example/latest/",
+            "http://api.petkt.com/latest/",
+            "https://api.petkt.com:8443/latest/",
+            "https://api.petkt.com.evil.example/latest/",
+            "https://evil.example/api.petkt.com/",
+            "ftp://api.petkt.com/",
+            "api.petkt.com",
+            "",
+        ] {
+            assert!(
+                matches!(cloud.check_gateway(bad), Err(CloudError::StrangeGateway(_))),
+                "{bad}"
+            );
+        }
+        let error = cloud
+            .check_gateway("https://api.petkt.com:x@evil.example/latest/")
+            .expect_err("refused");
+        assert_eq!(error, CloudError::StrangeGateway("evil.example".into()));
+    }
+
+    #[test]
+    fn a_stand_in_may_use_plain_http_on_any_port() {
+        let cloud = cloud().trusting("127.0.0.1");
+        assert!(cloud.check_gateway("http://127.0.0.1:4000/latest/").is_ok());
+        assert!(
+            cloud
+                .check_gateway("http://127.0.0.2:4000/latest/")
+                .is_err()
+        );
     }
 
     #[test]

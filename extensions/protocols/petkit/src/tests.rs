@@ -38,6 +38,17 @@ fn noon() -> u64 {
     1_792_843_200
 }
 
+/// A second before midnight UTC: the day's calls can all go now, so reads aren't paced out.
+fn last_second() -> u64 {
+    noon() + 12 * 3600 - 1
+}
+
+/// Reads as often as the minimum gap allows.
+const EAGER: Timing = Timing {
+    now: last_second,
+    ..FAST
+};
+
 #[derive(Debug, Default)]
 struct Log {
     health: Vec<Health>,
@@ -126,7 +137,7 @@ async fn world(fake: Option<&Fake>, stored: BTreeMap<String, Value>, timing: Tim
     });
     let cloud = fake.map(|fake| {
         Cloud::new(
-            irori_cloud::client("irori-petkit-test").expect("a client"),
+            crate::cloud::http_client("irori-petkit-test").expect("a client"),
             fake.passport.clone(),
             account(),
         )
@@ -494,7 +505,15 @@ async fn a_feed_whose_answer_is_unclear_is_not_sent_again() {
 #[tokio::test]
 async fn a_feed_refused_for_its_session_signs_in_and_goes_out_once() {
     let fake = home().await;
-    let mut world = world(Some(&fake), BTreeMap::new(), FAST).await;
+    // No reads after the first: only the feed can notice the session ended.
+    let still = Timing {
+        per_device: Duration::from_secs(3600),
+        ..FAST
+    };
+    let mut world = world(Some(&fake), BTreeMap::new(), still).await;
+    world
+        .state(&format!("{LITTER}:litter_level"), |r| number(r).is_some())
+        .await;
     world
         .state(&format!("{FEEDER}:fed_today"), |r| number(r).is_some())
         .await;
@@ -503,16 +522,13 @@ async fn a_feed_refused_for_its_session_signs_in_and_goes_out_once() {
         .feed("10 g")
         .await
         .expect("sent again after signing in");
-    // Refused once and sent again, or (when a read noticed first) sent once, signed in afresh.
-    let feeds = fake.to("feedermini/save_dailyfeed");
-    assert!((1..=2).contains(&feeds.len()), "{}", feeds.len());
-    assert_eq!(
-        feeds
-            .last()
-            .and_then(|f| f.headers.get("x-session"))
-            .map(String::as_str),
-        Some("session-3")
-    );
+    // Refused with code 5 on the old session, then sent once on the new one.
+    let sessions: Vec<_> = fake
+        .to("feedermini/save_dailyfeed")
+        .iter()
+        .map(|f| f.headers.get("x-session").cloned().unwrap_or_default())
+        .collect();
+    assert_eq!(sessions, ["session-1", "session-3"]);
     assert_eq!(fake.to("user/login").len(), 2);
     world.shutdown().await;
 }
@@ -602,7 +618,7 @@ async fn a_gateway_on_an_unknown_host_never_gets_the_password() {
     // The fake's own address isn't trusted here: it stands for a host Irori doesn't know.
     let (ctx, host) = host::connect();
     let cloud = Cloud::new(
-        irori_cloud::client("irori-petkit-test").expect("a client"),
+        crate::cloud::http_client("irori-petkit-test").expect("a client"),
         fake.passport.clone(),
         account(),
     );
@@ -759,5 +775,155 @@ async fn the_device_list_is_still_fetched_again_after_signing_in_afresh() {
             (listed(&fake) >= 1).then_some(())
         })
         .await;
+    world.shutdown().await;
+}
+
+fn saved_feeder() -> BTreeMap<String, Value> {
+    BTreeMap::from([(
+        "devices".to_owned(),
+        json!([{
+            "listed": { "id": FEEDER, "name": "Kitchen feeder", "device_type": "feedermini" },
+            "reading": { "food_low": false }
+        }]),
+    )])
+}
+
+#[tokio::test]
+async fn a_sign_in_that_keeps_failing_is_rationed_too() {
+    let gap = Timing {
+        sign_in_gap: Duration::from_secs(900),
+        ..FAST
+    };
+    for answer in [Answer::Http(500), Answer::Http(429), Answer::Error(1)] {
+        for stored in [BTreeMap::new(), saved_feeder()] {
+            let fake = home().await;
+            fake.with(|state| state.login = Some(answer.clone()));
+            let restored = !stored.is_empty();
+            let world = world(Some(&fake), stored, gap).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                fake.to("user/login").len(),
+                1,
+                "{answer:?}, restored devices: {restored}"
+            );
+            world.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_sign_in_counts_against_the_gap_after_a_restart() {
+    let fake = home().await;
+    let ledger = json!({
+        "budget": irori_cloud::Budget::new(irori_cloud::Period::Day, 3_000, noon()),
+        "sign_ins": irori_cloud::Budget::new(irori_cloud::Period::Day, SIGN_INS_A_DAY, noon()),
+        "tried_at": noon() - 60,
+    });
+    let gap = Timing {
+        sign_in_gap: Duration::from_secs(900),
+        ..FAST
+    };
+    let world = world(
+        Some(&fake),
+        BTreeMap::from([("ledger".to_owned(), ledger)]),
+        gap,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(fake.to("user/login").is_empty(), "tried a minute ago");
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_refused_with_an_unknown_code_is_not_tried_again() {
+    let fake = home().await;
+    fake.with(|state| state.login = Some(Answer::Error(9_999)));
+    let world = world(Some(&fake), BTreeMap::new(), FAST).await;
+    world.health("Sign-in is not retried").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.to("user/login").len(), 1);
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_feed_while_the_password_is_refused_is_answered_at_once() {
+    let fake = home().await;
+    fake.with(|state| state.login = Some(Answer::Error(122)));
+    let world = world(Some(&fake), saved_feeder(), FAST).await;
+    world.health("rejected the email address or password").await;
+    for _ in 0..2 {
+        let error = world.feed("10 g").await.expect_err("no session");
+        assert!(format!("{error:?}").contains("rejected"), "{error:?}");
+    }
+    assert!(fake.to("feedermini/save_dailyfeed").is_empty());
+    assert_eq!(fake.to("user/login").len(), 1);
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_device_list_that_isnt_a_list_is_unreadable_not_empty() {
+    let fake = home().await;
+    let cloud = Cloud::new(
+        crate::cloud::http_client("irori-petkit-test").expect("a client"),
+        fake.passport.clone(),
+        account(),
+    )
+    .trusting("127.0.0.1");
+    let session = cloud.sign_in(noon()).await.expect("signed in");
+    for groups in [json!({}), json!(null), json!("changed")] {
+        fake.with(|state| state.groups = groups.clone());
+        assert!(cloud.devices(&session, noon()).await.is_err(), "{groups}");
+    }
+    fake.with(|state| {
+        state.groups = json!([{ "groupId": 7, "deviceList": [] }]);
+        state.rosters.insert("7".into(), json!({ "changed": true }));
+    });
+    assert!(cloud.devices(&session, noon()).await.is_err(), "roster");
+    fake.with(|state| state.groups = json!([]));
+    assert_eq!(
+        cloud.devices(&session, noon()).await.expect("read").0.len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn reads_pause_while_petkit_is_busy() {
+    let fake = home().await;
+    fake.with(|state| {
+        state.details.insert(FEEDER.into(), Answer::Http(503));
+        state.details.insert(LITTER.into(), Answer::Http(503));
+    });
+    let world = world(Some(&fake), BTreeMap::new(), EAGER).await;
+    world.health("busy").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let reads = fake
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/device_detail"))
+        .count();
+    // Without the pause, about one read every 20 ms.
+    assert!(reads <= 3, "{reads} reads while busy");
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_device_whose_reads_keep_being_refused_turns_unavailable() {
+    let fake = home().await;
+    fake.with(|state| {
+        state.details.insert(FEEDER.into(), Answer::Error(9_999));
+    });
+    let world = world(Some(&fake), BTreeMap::new(), EAGER).await;
+    world
+        .until("the feeder unavailable", |log| {
+            log.availability
+                .iter()
+                .any(|(target, availability)| {
+                    matches!(target, AvailabilityTarget::Device(id) if id.as_str() == FEEDER)
+                        && *availability == Availability::Unavailable
+                })
+                .then_some(())
+        })
+        .await;
+    assert!(fake.to("feedermini/device_detail").len() >= 3);
     world.shutdown().await;
 }

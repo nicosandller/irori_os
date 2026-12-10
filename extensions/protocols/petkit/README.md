@@ -14,17 +14,19 @@ the calls, fields and codes are. PetKit can change any of it without notice.
 
 - **Signs in** with the account's email and password: the passport server names the account's
   regional server, which hands out a session. The password leaves the machine only as its MD5
-  hash, as the app sends it, and only to one of PetKit's hosts listed in the manifest, whatever
-  the passport server says.
+  hash, as the app sends it, and only over HTTPS to one of PetKit's hosts listed in the manifest,
+  whatever the passport server says. Redirects are never followed.
 - **Lists the account's devices** at start and every 6 hours: its own, and those shared to it
-  from another account. A device removed in the PetKit app is removed at the next listing.
+  from another account. A device removed in the PetKit app is removed at the next listing. An
+  answer Irori can't read is not taken as an empty account: the devices stay.
   Kinds it doesn't read yet (other feeders, fountains, purifiers) are listed as found but
   unusable.
 - **Reads each device** with one call, one at a time, every new one right after the listing.
   After that, reads are spread over the day so Irori's share of calls lasts until midnight UTC,
   and a device is never read more than once a minute. 10% of the share is kept back for feeds.
 - **Keeps the readings** between runs: at start they're reported as replayed straight away.
-- **Marks a device unavailable** when PetKit says it's offline.
+- **Marks a device unavailable** when PetKit says it's offline, or after PetKit refuses three
+  reads of it in a row, so a reading that stopped updating doesn't look current.
 
 ### Feeders (Fresh Element Mini)
 
@@ -83,9 +85,13 @@ per account and client: Home Assistant's PetKit integration and the PetKit app m
 when Irori signs in, and sign Irori out in turn when they sign in again. So:
 
 - The session is kept in the extension's store, so restarting the extension or Irori doesn't
-  sign in again while it lasts.
-- Irori signs in at most once every 15 minutes, and at most 6 times a day (UTC). A refused
-  password is never tried again until the settings change, so the account isn't locked.
+  sign in again while it lasts. Unlike the password, which is in `secrets.toml`, the session id
+  is in the store; it is enough to read and feed until it expires. Both are in Irori's
+  encrypted backup.
+- Irori tries to sign in at most once every 15 minutes, and at most 6 times a day (UTC). Failed
+  attempts count too, and the gap holds across restarts.
+- A refused password, or any other refusal of the sign-in itself (a locked account, say), is
+  never tried again until the settings are saved, so the account isn't locked.
 - When PetKit ends Irori's session within an hour of signing in, the extension's health says
   another app is probably signed in to the same account.
 
@@ -93,8 +99,10 @@ The way round it is a second PetKit account, with the feeders and litter boxes s
 the PetKit app; give Irori that one. Shared devices are found the same way.
 
 PetKit publishes no call limit. Home Assistant's integration reads every device once a minute, with
-several calls each, without trouble; `daily_calls` keeps Irori well below that, and PetKit asking to slow down
-(HTTP 429) or saying it's busy is honoured.
+several calls each, without trouble; `daily_calls` keeps Irori well below that. When PetKit asks
+to slow down (HTTP 429) or says it's busy (HTTP 502–504, or its own busy code), reading pauses for
+at least 30 seconds, or as long as PetKit asks, and longer while it continues. Feeds are not held
+back.
 
 ## Not yet
 
