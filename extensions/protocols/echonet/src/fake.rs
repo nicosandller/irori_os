@@ -167,9 +167,17 @@ impl Fake {
 
     /// Sends a notification (`INF`) of a value, as a device does when it changes.
     pub async fn announce(&self, eoj: Eoj, code: u8, edt: &[u8]) {
-        self.set(eoj, code, edt);
         let to = self.state.lock().expect("state").controller;
-        let Some(to) = to else { return };
+        let Some(to) = to else {
+            self.set(eoj, code, edt);
+            return;
+        };
+        self.announce_to(to, eoj, code, edt).await;
+    }
+
+    /// The same, to `to`, whether or not it has asked anything yet.
+    pub async fn announce_to(&self, to: SocketAddr, eoj: Eoj, code: u8, edt: &[u8]) {
+        self.set(eoj, code, edt);
         let frame = Frame {
             tid: 0,
             seoj: eoj,

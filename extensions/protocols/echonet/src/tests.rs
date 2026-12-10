@@ -541,6 +541,20 @@ async fn a_node_that_announces_itself_is_read_only_while_searching() {
     open.shutdown().await;
 }
 
+/// A device that only announces a value changing, never answering the search, is still found.
+#[tokio::test]
+async fn a_node_announcing_a_value_is_found() {
+    let id = fake::identification(0x06, 0x1D);
+    let stranger = fake::start(id.clone(), home::solar()).await;
+    let world = world_with(Vec::new(), Duration::from_millis(200), true).await;
+    stranger
+        .announce_to(world.address, home::SOLAR, 0x80, &[0x30])
+        .await;
+    let generating = key(&id, home::SOLAR, "generating");
+    world.states(std::slice::from_ref(&generating)).await;
+    world.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_mode_on_a_heater_with_a_switch_sends_the_mode_alone() {
     let id = fake::identification(0x06, 0x19);

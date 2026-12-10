@@ -367,12 +367,11 @@ fn heard(
         let _ = entry.inbox.try_send(frame);
         return;
     }
-    // A node makes itself known by answering the search, or announcing its objects.
-    let introduces = frame.seoj == NODE_PROFILE
-        && matches!(
-            frame.esv,
-            esv::GET_RES | esv::GET_SNA | esv::INF | esv::INFC
-        );
+    // A node makes itself known by answering the search, or by any announcement: of its
+    // objects, or of a value changing on one of them. A device the search doesn't reach (one
+    // on Wi-Fi that a mesh router doesn't pass multicast to, say) is found that way too.
+    let introduces = matches!(frame.esv, esv::INF | esv::INFC)
+        || (frame.seoj == NODE_PROFILE && matches!(frame.esv, esv::GET_RES | esv::GET_SNA));
     if !introduces {
         return;
     }
