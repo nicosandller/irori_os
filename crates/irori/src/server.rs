@@ -341,6 +341,10 @@ struct HomeView {
     /// Devices a person keeps out of the home, so they can be let back in.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     held: Vec<irori_core::HeldDevice>,
+    /// Devices their own extension said were gone, kept with their names, rooms and history
+    /// until they come back or are forgotten (`docs/specs/config.md` §3.2).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gone: Vec<GoneView>,
     /// The home as it's drawn. Left out entirely while nobody has drawn one, which is most
     /// homes: the Floorplan page then knows to offer a blank canvas rather than an empty plan.
     #[serde(skip_serializing_if = "Floorplan::is_empty")]
@@ -348,6 +352,36 @@ struct HomeView {
     /// Updates waiting their turn to install, behind another on the same protocol.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     installs: Vec<irori_core::QueuedInstall>,
+}
+
+/// A device kept as gone, as the Devices page lists it.
+#[derive(Debug, Serialize)]
+struct GoneView {
+    id: DeviceId,
+    name: irori_types::Name,
+    protocol: irori_types::ProtocolId,
+    /// When its extension said it was gone.
+    removed: irori_types::Timestamp,
+    /// When it's forgotten unless it comes back first.
+    expires: irori_types::Timestamp,
+    /// How many entities it had.
+    entities: usize,
+}
+
+impl GoneView {
+    fn all(core: &Core) -> Vec<GoneView> {
+        core.gone_devices()
+            .into_iter()
+            .map(|(id, gone)| GoneView {
+                id,
+                expires: gone.expires(),
+                name: gone.name,
+                protocol: gone.protocol,
+                removed: gone.removed,
+                entities: gone.entities.len(),
+            })
+            .collect()
+    }
 }
 
 impl HomeView {
@@ -374,6 +408,12 @@ impl HomeView {
             // Devices kept out of the home are the owner's to let back in.
             held: if whole {
                 core.held_devices()
+            } else {
+                Vec::new()
+            },
+            // Like held devices, the owner's to deal with.
+            gone: if whole {
+                GoneView::all(core)
             } else {
                 Vec::new()
             },
@@ -1466,6 +1506,9 @@ const LATE_UNPAIR_CHECKS: u32 = 120;
 /// the unpair is refused nothing else is touched, and the answer says `unpair_failed` so the
 /// page can offer `?force=true`. Forced, a device in the home leaves it whatever its network
 /// says, so removing never becomes impossible.
+///
+/// A device its extension said was gone (`gone` in `/api/home`) is forgotten for good: its
+/// rows and its history go now rather than when its time is up.
 async fn remove_device(
     State(state): State<AppState>,
     Path(id): Path<DeviceId>,
@@ -1477,6 +1520,18 @@ async fn remove_device(
     // whole-home: removing a device is an owner's
     let in_home = core.devices().iter().any(|device| device.id == id);
     let found = core.held_devices().iter().any(|device| device.id == id);
+    // Kept as gone: removing it is forgetting it, names, history and all.
+    if !in_home && !found && core.gone_devices().contains_key(&id) {
+        return match state.0.config.forget_gone(core, &id).await {
+            Ok(true) => StatusCode::NO_CONTENT.into_response(),
+            // Back in the home meanwhile: nothing was forgotten, and Remove is how it goes now.
+            Ok(false) => refused(
+                StatusCode::CONFLICT,
+                format!("device `{id}` is in the home again and was not deleted"),
+            ),
+            Err(e) => edit_failed(e),
+        };
+    }
     let unpairs = core.unpairs(&id);
     if !in_home && !(found && unpairs) {
         return refused(StatusCode::NOT_FOUND, format!("there's no device `{id}`"));
@@ -6324,7 +6379,11 @@ mod tests {
                     {
                         unpair.reply(Ok(()));
                     }
+                    // Its entity first, then the device, before answering: the order a
+                    // network may well take, and still the person's removal.
                     irori_protocol::Incoming::Unpair(unpair) => {
+                        ctx.remove_entity(format!("{}_switch", unpair.unique_id).parse()?)
+                            .await?;
                         ctx.remove_device(unpair.unique_id.clone()).await?;
                         unpair.reply(Ok(()));
                     }
@@ -6398,8 +6457,23 @@ mod tests {
     async fn removing_a_paired_device_takes_it_off_its_network() -> anyhow::Result<()> {
         let (core, host) = mesh().await?;
         let server = Server::new(core.clone())?;
+        // As the real server runs: a person's unpair must not be kept as gone (issue #95).
+        core.use_history(Arc::new(server.history.clone()));
+        tokio::spawn(server.config.clone().forget_retired(core.clone()));
         let home = server.read("/api/home").await?;
         assert_eq!(home["extensions"]["mesh"]["unpairs"], true, "{home}");
+        let bulb = core
+            .entities()
+            .into_iter()
+            .find(|entity| entity.unique_id.as_str() == "bulb_switch")
+            .ok_or_else(|| anyhow::anyhow!("no bulb"))?
+            .id;
+        server.history.record(
+            bulb.clone(),
+            core.state(&bulb)
+                .ok_or_else(|| anyhow::anyhow!("no state"))?,
+        );
+        assert!(!server.history.last_day(&bulb).states.is_empty());
 
         let (status, body) = server
             .json(
@@ -6426,40 +6500,38 @@ mod tests {
         );
         let written = std::fs::read_to_string(server.config_dir().join("devices.toml"))?;
         assert!(!written.contains("mesh_bulb"), "{written}");
+        assert!(
+            server.history.last_day(&bulb).states.is_empty(),
+            "its history went"
+        );
+        // The listener has had its turn and still didn't keep it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(core.gone_devices().is_empty());
+        let written = std::fs::read_to_string(server.config_dir().join("devices.toml"))?;
+        assert!(!written.contains("mesh_bulb"), "{written}");
 
         host.shutdown().await;
         Ok(())
     }
 
-    /// A protocol that retires its one device, as the demo does its old ones: told anything,
-    /// it removes the lamp for good.
+    /// A protocol whose lamp comes and goes, as a broker's discovery does when another tool
+    /// clears it and publishes it again. Its remote stays: switching the remote off takes the
+    /// lamp away, switching it on brings it back, and the lamp reports itself on each time.
     #[derive(Debug)]
-    struct Retiring;
+    struct Comes;
 
     #[derive(Debug, Deserialize, schemars::JsonSchema)]
     #[serde(deny_unknown_fields)]
-    struct RetiringSettings {}
+    struct ComesSettings {}
 
-    impl irori_protocol::Protocol for Retiring {
-        type Config = RetiringSettings;
-        const MANIFEST: &'static str = r#"
-            [extension]
-            id = "retiring"
-            name = "Retiring"
-            version = "0.1.0"
-            irori = ">=0.0.0"
-
-            [[contributes.protocol]]
-            iot_class = "local_push"
-            entity_kinds = ["switch"]
-        "#;
-        async fn run(
-            _: RetiringSettings,
-            mut ctx: irori_protocol::ProtocolContext,
+    impl Comes {
+        async fn describe(
+            ctx: &irori_protocol::ProtocolContext,
+            device: &str,
         ) -> Result<(), irori_protocol::ProtocolError> {
             ctx.describe_device(irori_types::DeviceDescription {
-                unique_id: "lamp".parse()?,
-                name: "Old lamp".parse()?,
+                unique_id: device.parse()?,
+                name: device.parse()?,
                 manufacturer: None,
                 model: None,
                 sw_version: None,
@@ -6471,9 +6543,9 @@ mod tests {
             })
             .await?;
             ctx.describe_entity(irori_types::EntityDescription {
-                unique_id: "lamp_switch".parse()?,
+                unique_id: format!("{device}_switch").parse()?,
                 name: None,
-                device_unique_id: Some("lamp".parse()?),
+                device_unique_id: Some(device.parse()?),
                 suggested_object_id: None,
                 capabilities: irori_types::Capabilities::Switch(irori_types::SwitchCapabilities {
                     device_class: None,
@@ -6481,63 +6553,222 @@ mod tests {
                 entity_category: None,
             })
             .await?;
+            ctx.report_state(irori_types::StateReport {
+                unique_id: format!("{device}_switch").parse()?,
+                state: Some(irori_types::State::Switch(irori_types::SwitchState {
+                    on: true,
+                })),
+                attributes: Default::default(),
+                caused_by: None,
+                replayed: false,
+            });
+            Ok(())
+        }
+    }
+
+    impl irori_protocol::Protocol for Comes {
+        type Config = ComesSettings;
+        const MANIFEST: &'static str = r#"
+            [extension]
+            id = "comes"
+            name = "Comes and goes"
+            version = "0.1.0"
+            irori = ">=0.0.0"
+
+            [[contributes.protocol]]
+            iot_class = "local_push"
+            entity_kinds = ["switch"]
+        "#;
+        async fn run(
+            _: ComesSettings,
+            mut ctx: irori_protocol::ProtocolContext,
+        ) -> Result<(), irori_protocol::ProtocolError> {
+            Self::describe(&ctx, "remote").await?;
+            Self::describe(&ctx, "lamp").await?;
             while let Some(call) = ctx.next_call().await {
-                let gone = ctx.remove_device("lamp".parse()?).await;
-                call.reply(gone.map_err(|e| irori_protocol::ServiceError::failed(e.to_string())));
+                let done = match call.call.service {
+                    // Its entity first, then the device, as the Home Assistant bridge and
+                    // Matter do.
+                    irori_types::Service::SwitchTurnOff => {
+                        match ctx.remove_entity("lamp_switch".parse()?).await {
+                            Ok(()) => ctx.remove_device("lamp".parse()?).await,
+                            Err(e) => Err(e),
+                        }
+                        .map_err(|e| e.to_string())
+                    }
+                    _ => Self::describe(&ctx, "lamp")
+                        .await
+                        .map_err(|e| e.to_string()),
+                };
+                call.reply(done.map_err(irori_protocol::ServiceError::failed));
             }
             Ok(())
         }
     }
 
-    /// A device its own protocol retires leaves the config files as one a person removes does:
-    /// its row, its entities' rows and its spot on the plan. Otherwise it would linger there.
-    #[tokio::test]
-    async fn a_device_its_protocol_retires_is_forgotten_by_the_files() -> anyhow::Result<()> {
+    /// The comes-and-goes lamp in a home that records history and follows removals, named by
+    /// a person, with a reading recorded.
+    async fn comes_home() -> anyhow::Result<(Core, Server, irori_core::ExtensionHost)> {
         let core = core();
-        let server = Server::new(core.clone())?;
-        tokio::spawn(server.config.clone().forget_retired(core.clone()));
         let host = irori_core::ExtensionHost::start(
             &core,
-            vec![irori_protocol::builtin::<Retiring>().map_err(anyhow::Error::msg)?],
+            vec![irori_protocol::builtin::<Comes>().map_err(anyhow::Error::msg)?],
             irori_core::Timing::default(),
         )
         .map_err(anyhow::Error::msg)?;
         for _ in 0..500 {
-            if known(&core, "retiring_lamp") {
+            if known(&core, "comes_lamp") && known(&core, "comes_remote") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // Written down as added, as a person adding both would.
+        let server = Server::new(core.clone())?;
+        core.use_history(Arc::new(server.history.clone()));
+        tokio::spawn(crate::history::record(
+            core.clone(),
+            server.history.clone(),
+            core.subscribe(),
+        ));
+        tokio::spawn(server.config.clone().forget_retired(core.clone()));
         let (status, body) = server
             .json(
                 "PATCH",
-                "/api/devices/retiring_lamp",
+                "/api/devices/comes_lamp",
                 serde_json::json!({"name": "Hall lamp"}),
             )
             .await?;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let devices = || std::fs::read_to_string(server.config_dir().join("devices.toml"));
-        assert!(devices()?.contains("retiring_lamp"), "{}", devices()?);
+        let lamp: EntityId = "switch.comes_lamp".parse()?;
+        // A reading of its own, recorded while it's in the home.
+        server.history.record(
+            lamp.clone(),
+            core.state(&lamp)
+                .ok_or_else(|| anyhow::anyhow!("the lamp has no state"))?,
+        );
+        Ok((core, server, host))
+    }
 
+    /// Asks the remote to switch, which takes the lamp away or brings it back.
+    async fn remote(server: &Server, command: &str) -> anyhow::Result<()> {
         let (status, body) = server
             .json(
                 "POST",
                 "/api/command",
-                serde_json::json!({"entity_id": "switch.retiring_lamp", "command": "turn_on"}),
+                serde_json::json!({"entity_id": "switch.comes_remote", "command": command}),
             )
             .await?;
+        anyhow::ensure!(status.is_success(), "{status} {body}");
+        Ok(())
+    }
+
+    /// A device its own protocol takes away (issue #95: a broker's discovery cleared by another
+    /// tool) is kept as gone: its name and history stay, it's listed under `gone`, and when it
+    /// comes back it's in the home as it was, under the same entity id, with its history.
+    #[tokio::test]
+    async fn a_device_its_protocol_takes_away_is_kept_and_comes_back_as_it_was()
+    -> anyhow::Result<()> {
+        let (core, server, host) = comes_home().await?;
+        let lamp: EntityId = "switch.comes_lamp".parse()?;
+        let file = |name: &str| std::fs::read_to_string(server.config_dir().join(name));
+
+        remote(&server, "turn_off").await?;
+        until("the lamp is written down as gone", || {
+            file("gone.toml").is_ok_and(|text| text.contains("[devices.comes_lamp]"))
+        })
+        .await?;
+        assert!(!known(&core, "comes_lamp"), "it left the home");
         assert!(
-            status.is_success() || status == StatusCode::NOT_FOUND,
-            "{status} {body}"
+            file("devices.toml")?.contains("Hall lamp"),
+            "its name stays"
         );
-        for _ in 0..500 {
-            if !devices()?.contains("retiring_lamp") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!devices()?.contains("retiring_lamp"), "{}", devices()?);
-        assert!(!known(&core, "retiring_lamp"));
+        assert!(file("gone.toml")?.contains("\"switch.comes_lamp\" = \"lamp_switch\""));
+        assert!(
+            !server.history.last_day(&lamp).states.is_empty(),
+            "its history stays"
+        );
+        let home = server.read("/api/home").await?;
+        assert_eq!(home["gone"][0]["id"], "comes_lamp", "{home}");
+        assert_eq!(home["gone"][0]["name"], "Hall lamp", "{home}");
+        assert_eq!(home["gone"][0]["entities"], 1, "{home}");
+
+        remote(&server, "turn_on").await?;
+        until("the lamp is back", || {
+            core.devices()
+                .iter()
+                .any(|device| device.id.as_str() == "comes_lamp")
+        })
+        .await?;
+        let back = core
+            .entity(&lamp)
+            .ok_or_else(|| anyhow::anyhow!("not back under its own id"))?;
+        assert_eq!(back.name.as_str(), "Hall lamp");
+        assert!(!server.history.last_day(&lamp).states.is_empty());
+        until("gone.toml no longer lists it", || {
+            file("gone.toml").is_ok_and(|text| !text.contains("comes_lamp"))
+        })
+        .await?;
+        assert!(server.read("/api/home").await?.get("gone").is_none());
+        host.shutdown().await;
+        Ok(())
+    }
+
+    /// Removing a device kept as gone forgets it for good: its rows and its history.
+    #[tokio::test]
+    async fn removing_a_gone_device_forgets_it_with_its_history() -> anyhow::Result<()> {
+        let (core, server, host) = comes_home().await?;
+        let lamp: EntityId = "switch.comes_lamp".parse()?;
+        let file = |name: &str| std::fs::read_to_string(server.config_dir().join(name));
+        remote(&server, "turn_off").await?;
+        until("the lamp is gone", || {
+            core.gone_devices()
+                .contains_key(&"comes_lamp".parse().expect("valid"))
+        })
+        .await?;
+
+        let (status, body) = server
+            .json("DELETE", "/api/devices/comes_lamp", serde_json::Value::Null)
+            .await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(!file("devices.toml")?.contains("comes_lamp"));
+        assert!(!file("gone.toml")?.contains("comes_lamp"));
+        assert!(server.history.last_day(&lamp).states.is_empty());
+        assert!(core.gone_devices().is_empty());
+        host.shutdown().await;
+        Ok(())
+    }
+
+    /// One gone for 30 days is forgotten; one gone for less is kept.
+    #[tokio::test]
+    async fn a_device_gone_thirty_days_is_forgotten() -> anyhow::Result<()> {
+        let (core, server, host) = comes_home().await?;
+        let lamp: EntityId = "switch.comes_lamp".parse()?;
+        remote(&server, "turn_off").await?;
+        until("the lamp is gone", || !core.gone_devices().is_empty()).await?;
+        let removed = core.gone_devices().values().next().expect("one").removed;
+        let day = 24 * 60 * 60;
+        let at = |days: i64| {
+            irori_types::Timestamp::from_second(removed.as_second() + days * day).expect("a time")
+        };
+
+        let forgotten = server
+            .config
+            .expire_gone(&core, at(29))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(forgotten, 0);
+        assert!(!server.history.last_day(&lamp).states.is_empty());
+
+        let forgotten = server
+            .config
+            .expire_gone(&core, at(irori_types::GONE_KEPT_DAYS))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(forgotten, 1);
+        assert!(core.gone_devices().is_empty());
+        let devices = std::fs::read_to_string(server.config_dir().join("devices.toml"))?;
+        assert!(!devices.contains("comes_lamp"), "{devices}");
+        assert!(server.history.last_day(&lamp).states.is_empty());
         host.shutdown().await;
         Ok(())
     }

@@ -109,6 +109,19 @@ pub(crate) struct Home {
     /// (`Settings::handovers`), taken out of the registry without losing their history: kept
     /// until they're in the registry again. Empty in a home that never handed one over.
     kept_history: std::collections::HashSet<EntityId>,
+    /// Entities their own protocol took away without a person asking, by what the protocol
+    /// calls them, with the id each had (`docs/specs/config.md` §3.2). Their history is kept,
+    /// and the id is theirs again if they come back: nobody else is given it meanwhile.
+    /// `settings.gone` says the same for whole devices, and survives a restart; this doesn't.
+    kept: HashMap<Key, Kept>,
+}
+
+/// An entity its protocol took away on its own: the id it had, and the device it was on, so
+/// the device going after it still writes it down (`Home::remove_device_keeping`).
+#[derive(Debug, Clone)]
+struct Kept {
+    id: EntityId,
+    device: Option<DeviceId>,
 }
 
 /// A device a protocol has found that isn't in the home (`docs/specs/config.md` §3.2): nobody has
@@ -209,10 +222,6 @@ impl Home {
         self.found.get(device).map(|found| found.protocol.clone())
     }
 
-    pub fn keeps_history(&self, entity: &EntityId) -> bool {
-        self.kept_history.contains(entity)
-    }
-
     /// Whether two devices are one piece of hardware reached by two extensions, as their
     /// connections, addresses and serial numbers say (`identity`), in the home or not.
     pub fn same_hardware(&self, one: &DeviceId, other: &DeviceId) -> bool {
@@ -231,6 +240,53 @@ impl Home {
         protocol.as_str() != SYSTEM_PROTOCOL
             && self.settings.ask_before_adding
             && !self.settings.devices.contains_key(id)
+    }
+
+    /// Whether an entity's history stays although it has left the home: its device was handed
+    /// over to another way of reaching it (§3.11), or its protocol took it away without a person
+    /// asking (`docs/specs/config.md` §3.2).
+    pub fn keeps_history(&self, entity: &EntityId) -> bool {
+        self.kept_history.contains(entity)
+            || self.kept.values().any(|kept| kept.id == *entity)
+            || self
+                .settings
+                .gone
+                .values()
+                .any(|gone| gone.entities.contains_key(entity))
+    }
+
+    /// The id an entity had when its protocol took it away, if it's coming back.
+    fn kept_id(&self, key: &Key) -> Option<EntityId> {
+        if let Some(kept) = self.kept.get(key) {
+            return Some(kept.id.clone());
+        }
+        self.settings
+            .gone
+            .values()
+            .filter(|gone| gone.protocol == key.0)
+            .find_map(|gone| {
+                gone.entities
+                    .iter()
+                    .find(|(_, unique_id)| **unique_id == key.1)
+                    .map(|(id, _)| id.clone())
+            })
+    }
+
+    /// Whether `id` is kept for an entity other than `key`, so a newcomer can't be given it.
+    fn kept_for_another(&self, id: &EntityId, key: &Key) -> bool {
+        self.kept
+            .iter()
+            .any(|(other, kept)| kept.id == *id && other != key)
+            || self.settings.gone.values().any(|gone| {
+                gone.entities
+                    .get(id)
+                    .is_some_and(|unique_id| gone.protocol != key.0 || *unique_id != key.1)
+            })
+    }
+
+    /// Lets go of what's kept for these entities: they have been forgotten for good.
+    pub fn release_kept(&mut self, entities: &[EntityId]) {
+        self.kept.retain(|_, kept| !entities.contains(&kept.id));
     }
 
     /// Every device found but not in the home, in id order.
@@ -932,10 +988,21 @@ impl Home {
             (None, _, None) => slugify(otherwise.as_str()),
         };
         let name: Name = chosen.unwrap_or(otherwise);
-        let object_id = unique_id_for(&base, kind.domain(), |c| {
-            EntityId::new(kind, c).is_ok_and(|id| self.entities.contains_key(&id))
-        });
-        let id = EntityId::new(kind, &object_id).expect("unique_id_for returns a slug");
+        let key = (protocol.clone(), description.unique_id.clone());
+        // Back after its protocol took it away: the id it had, so its history and everything
+        // that names it are its own again.
+        let id = match self.kept_id(&key) {
+            Some(kept) if kept.kind() == kind && !self.entities.contains_key(&kept) => kept,
+            _ => {
+                let object_id = unique_id_for(&base, kind.domain(), |c| {
+                    EntityId::new(kind, c).is_ok_and(|id| {
+                        self.entities.contains_key(&id) || self.kept_for_another(&id, &key)
+                    })
+                });
+                EntityId::new(kind, &object_id).expect("unique_id_for returns a slug")
+            }
+        };
+        self.kept.remove(&key);
         let entity = Entity {
             id: id.clone(),
             protocol: protocol.clone(),
@@ -1002,6 +1069,85 @@ impl Home {
         self.reported_entity_names.remove(&id);
         self.commanded.remove(&id);
         Ok(vec![Event::EntityRemoved { entity_id: id }])
+    }
+
+    /// [`Self::remove_entity`] for an entity its protocol took away on its own: its history and
+    /// its id are kept for it (`docs/specs/config.md` §3.2).
+    pub fn remove_entity_keeping(
+        &mut self,
+        protocol: &ProtocolId,
+        unique_id: &UniqueId,
+    ) -> Result<Vec<Event>, Rejected> {
+        let key = (protocol.clone(), unique_id.clone());
+        let id = self.entity_keys.get(&key).cloned();
+        let device = id
+            .as_ref()
+            .and_then(|id| self.entities.get(id))
+            .and_then(|entity| entity.device_id.clone());
+        let events = self.remove_entity(protocol, unique_id)?;
+        if let Some(id) = id {
+            self.kept.insert(key, Kept { id, device });
+        }
+        Ok(events)
+    }
+
+    /// The device an entity in the home is on.
+    pub fn entity_device(&self, protocol: &ProtocolId, unique_id: &UniqueId) -> Option<DeviceId> {
+        let id = self
+            .entity_keys
+            .get(&(protocol.clone(), unique_id.clone()))?;
+        self.entities.get(id)?.device_id.clone()
+    }
+
+    /// [`Self::remove_device`] for a device its protocol took away on its own: its entities'
+    /// history and ids are kept for them. Returns what to write down about it as well, unless
+    /// it was only found, which leaves nothing of a person's to keep.
+    pub fn remove_device_keeping(
+        &mut self,
+        protocol: &ProtocolId,
+        unique_id: &UniqueId,
+        now: Timestamp,
+    ) -> Result<(Vec<Event>, Option<irori_types::GoneDevice>), Rejected> {
+        let device_id = device_id_for(protocol, unique_id);
+        let gone = self.devices.get(&device_id).map(|device| {
+            // Its entities still here, and those its protocol took away just before it: the
+            // Home Assistant bridge and Matter drop a device's entities first.
+            let entities = self
+                .entities
+                .values()
+                .filter(|entity| entity.device_id.as_ref() == Some(&device_id))
+                .map(|entity| (entity.id.clone(), entity.unique_id.clone()))
+                .chain(
+                    self.kept
+                        .iter()
+                        .filter(|((kept_protocol, _), kept)| {
+                            kept_protocol == protocol && kept.device.as_ref() == Some(&device_id)
+                        })
+                        .map(|((_, unique_id), kept)| (kept.id.clone(), unique_id.clone())),
+                )
+                .collect();
+            irori_types::GoneDevice {
+                protocol: protocol.clone(),
+                name: device.name.clone(),
+                removed: now,
+                entities,
+            }
+        });
+        let events = self.remove_device(protocol, unique_id)?;
+        if let Some(gone) = &gone {
+            // Held here until `gone.toml` is written and read back, which holds them across a
+            // restart too.
+            for (id, entity) in &gone.entities {
+                self.kept.insert(
+                    (protocol.clone(), entity.clone()),
+                    Kept {
+                        id: id.clone(),
+                        device: Some(device_id.clone()),
+                    },
+                );
+            }
+        }
+        Ok((events, gone))
     }
 
     pub fn remove_device(
@@ -1740,6 +1886,132 @@ mod tests {
         )
         .expect("entity");
         home
+    }
+
+    /// A light that asks for the lamp's id, from another device.
+    fn stranger() -> EntityDescription {
+        EntityDescription {
+            suggested_object_id: Some("demo_lamp".parse().expect("valid")),
+            ..entity("stranger-light", Some("Stranger"), None, dimmable())
+        }
+    }
+
+    /// An entity its protocol takes away keeps its history, and its id is held for it: a
+    /// newcomer asking for the same id is given another, and the entity gets its own back
+    /// (issue #95).
+    #[test]
+    fn an_entity_its_protocol_takes_away_keeps_its_id_and_history() {
+        let mut home = home_with_lamp();
+        let events = home
+            .remove_entity_keeping(&protocol(), &uid("lamp-light"))
+            .expect("removed");
+        assert_eq!(
+            events,
+            [Event::EntityRemoved {
+                entity_id: lamp_id()
+            }]
+        );
+        assert!(home.keeps_history(&lamp_id()));
+
+        home.describe_entity(&protocol(), ALL, stranger(), &stamp(1))
+            .expect("stranger");
+        assert!(
+            home.entity(&"light.demo_lamp_2".parse().expect("valid"))
+                .is_some(),
+            "the stranger is given another id"
+        );
+
+        home.describe_entity(
+            &protocol(),
+            ALL,
+            entity("lamp-light", None, Some("lamp"), dimmable()),
+            &stamp(2),
+        )
+        .expect("back");
+        assert_eq!(
+            home.entity(&lamp_id()).map(|e| e.unique_id.as_str()),
+            Some("lamp-light")
+        );
+        assert!(
+            !home.keeps_history(&lamp_id()),
+            "it's back, nothing is kept"
+        );
+    }
+
+    /// A device its protocol takes away says what to write down, and after a restart what is
+    /// written down still holds its entities' ids for them.
+    #[test]
+    fn a_device_its_protocol_takes_away_is_written_down_and_its_ids_held() {
+        let mut home = home_with_lamp();
+        let (_, gone) = home
+            .remove_device_keeping(&protocol(), &uid("lamp"), stamp(5).now)
+            .expect("removed");
+        let gone = gone.expect("it was in the home");
+        assert_eq!(gone.name.as_str(), "Desk lamp");
+        assert_eq!(gone.removed, stamp(5).now);
+        assert_eq!(
+            gone.entities.get(&lamp_id()).map(|u| u.as_str()),
+            Some("lamp-light")
+        );
+        assert!(home.keeps_history(&lamp_id()));
+
+        // Irori starts again: only `gone.toml` remembers.
+        let mut restarted = Home::default();
+        restarted.settle(Settings {
+            gone: [(key("lamp"), gone)].into(),
+            ..Settings::default()
+        });
+        assert!(restarted.keeps_history(&lamp_id()));
+        restarted
+            .describe_entity(&protocol(), ALL, stranger(), &stamp(6))
+            .expect("stranger");
+        assert!(restarted.entity(&lamp_id()).is_none(), "not the stranger's");
+        restarted
+            .describe_device(&protocol(), device("lamp", "Desk lamp"))
+            .expect("device");
+        restarted
+            .describe_entity(
+                &protocol(),
+                ALL,
+                entity("lamp-light", None, Some("lamp"), dimmable()),
+                &stamp(7),
+            )
+            .expect("back");
+        assert!(restarted.entity(&lamp_id()).is_some(), "its own id again");
+    }
+
+    /// The Home Assistant bridge and Matter take a device's entities away before the device:
+    /// what's written down about the device still lists them.
+    #[test]
+    fn a_device_whose_entities_went_first_is_written_down_with_them() {
+        let mut home = home_with_lamp();
+        home.remove_entity_keeping(&protocol(), &uid("lamp-light"))
+            .expect("entity removed");
+        let (_, gone) = home
+            .remove_device_keeping(&protocol(), &uid("lamp"), stamp(5).now)
+            .expect("removed");
+        let gone = gone.expect("it was in the home");
+        assert_eq!(
+            gone.entities.get(&lamp_id()).map(|u| u.as_str()),
+            Some("lamp-light")
+        );
+        assert!(home.keeps_history(&lamp_id()));
+    }
+
+    /// Only found, it leaves nothing of a person's to keep.
+    #[test]
+    fn a_found_device_taken_away_leaves_nothing_to_keep() {
+        let mut home = Home::default();
+        home.settle(Settings {
+            ask_before_adding: true,
+            ..Settings::default()
+        });
+        home.describe_device(&protocol(), device("lamp", "Desk lamp"))
+            .expect("device");
+        let (_, gone) = home
+            .remove_device_keeping(&protocol(), &uid("lamp"), stamp(1).now)
+            .expect("removed");
+        assert!(gone.is_none());
     }
 
     impl Home {
@@ -2965,6 +3237,7 @@ mod tests {
     fn a_device_that_arrives_later_is_named_and_placed_as_it_appears() {
         let mut home = Home::default();
         home.settle(Settings {
+            gone: Default::default(),
             ask_before_adding: false,
             handovers: std::collections::BTreeMap::new(),
             floors: Vec::new(),

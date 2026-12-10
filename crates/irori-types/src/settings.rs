@@ -31,6 +31,39 @@ pub struct Settings {
     /// Devices handed over to another way of reaching the same hardware (`handovers.toml`), by
     /// the id of the one that stepped aside. Empty in a home that never handed one over.
     pub handovers: BTreeMap<DeviceId, Handover>,
+    /// Devices their own protocol said were gone, kept with their names, rooms and history
+    /// until they come back, a person forgets them, or [`GONE_KEPT_DAYS`] pass (`gone.toml`,
+    /// `docs/specs/config.md` §3.2).
+    pub gone: BTreeMap<DeviceId, GoneDevice>,
+}
+
+/// How long a device its protocol said was gone is kept before it's forgotten for good.
+pub const GONE_KEPT_DAYS: i64 = 30;
+
+/// A device in the home that its own protocol said was gone, without a person asking.
+///
+/// Its rows in `devices.toml` and `entities.toml` and its spot on the floorplan are left as
+/// they are, and so is its history: this only says when it went and what it had, so that it
+/// can be listed, reattached to the same entity ids if it comes back, and forgotten
+/// completely once a person says so or the time is up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoneDevice {
+    /// The protocol that had it.
+    pub protocol: ProtocolId,
+    /// What it was called when it went: a person's name for it, or its protocol's.
+    pub name: Name,
+    /// When its protocol said it was gone.
+    pub removed: Timestamp,
+    /// Its entities, by id, with the protocol's own id for each.
+    pub entities: BTreeMap<EntityId, UniqueId>,
+}
+
+impl GoneDevice {
+    /// When it is forgotten unless it comes back first.
+    pub fn expires(&self) -> Timestamp {
+        Timestamp::from_second(self.removed.as_second() + GONE_KEPT_DAYS * 24 * 60 * 60)
+            .unwrap_or(self.removed)
+    }
 }
 
 impl Settings {
