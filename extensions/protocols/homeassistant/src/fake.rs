@@ -97,6 +97,15 @@ impl World {
         self
     }
 
+    /// Gives the entity added last the name its integration gave it, as a real one has
+    /// ("Power"), in place of its entity id.
+    pub fn named(&mut self, original_name: &str) -> &mut Self {
+        if let Some(entity) = self.entities.last_mut() {
+            entity["original_name"] = json!(original_name);
+        }
+        self
+    }
+
     /// An automation: its state (`on` or `off`), and its setup under `id` when it has one (one
     /// written in YAML without an `id` has none to read).
     pub fn automation(
