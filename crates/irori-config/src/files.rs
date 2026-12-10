@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use irori_types::{
     Area, AreaId, Description, DeviceId, DeviceSettings, EntityId, EntitySettings, ExtensionId,
-    ExtensionSettings, Floor, FloorId, Floorplan, Handover, HomeSettings, Name, Placement, Role,
-    Settings, SettingsKey, Timestamp, User, UserId,
+    ExtensionSettings, Floor, FloorId, Floorplan, GoneDevice, Handover, HomeSettings, Name,
+    Placement, ProtocolId, Role, Settings, SettingsKey, Timestamp, UniqueId, User, UserId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,12 +25,13 @@ pub enum File {
     Secrets,
     Home,
     Users,
+    Gone,
     Handovers,
 }
 
 impl File {
     /// Every file, in the order they're read.
-    pub const ALL: [File; 9] = [
+    pub const ALL: [File; 10] = [
         File::Irori,
         File::Areas,
         File::Floorplan,
@@ -39,23 +40,26 @@ impl File {
         File::Secrets,
         File::Home,
         File::Users,
+        File::Gone,
         File::Handovers,
     ];
 
-    /// The files that make up [`Settings`], which are saved together. `handovers.toml` is one of
-    /// them, but only written once there is something to say in it ([`File::only_when_needed`]).
-    pub const SETTINGS: [File; 5] = [
+    /// The files that make up [`Settings`], which are saved together. `gone.toml` and
+    /// `handovers.toml` are among them, but only written once there is something to say in
+    /// them ([`File::only_when_needed`]).
+    pub const SETTINGS: [File; 6] = [
         File::Areas,
         File::Floorplan,
         File::Devices,
         File::Entities,
+        File::Gone,
         File::Handovers,
     ];
 
-    /// Whether this file is left uncreated while it would say nothing: a home that never handed
-    /// a device over has no `handovers.toml`, as it had before there was one.
+    /// Whether this file is left uncreated while it would say nothing: a home where no device
+    /// has gone or been handed over has no `gone.toml` or `handovers.toml`, as before.
     pub fn only_when_needed(self) -> bool {
-        matches!(self, File::Handovers)
+        matches!(self, File::Gone | File::Handovers)
     }
 
     pub fn name(self) -> &'static str {
@@ -68,6 +72,7 @@ impl File {
             File::Secrets => "secrets.toml",
             File::Home => "home.toml",
             File::Users => "users.toml",
+            File::Gone => "gone.toml",
             File::Handovers => "handovers.toml",
         }
     }
@@ -222,6 +227,51 @@ struct EntitiesFile {
 struct RawEntity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<Name>,
+}
+
+/// `gone.toml`: devices their own protocol said were gone, kept until they come back
+/// (`docs/specs/config.md` §3.2). A file of its own rather than a field in `devices.toml`, whose
+/// unknown fields an older Irori refuses: going back a version leaves this file unread, and
+/// the devices simply stay out of the home.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoneFile {
+    #[serde(default)]
+    devices: BTreeMap<DeviceId, RawGone>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGone {
+    protocol: ProtocolId,
+    name: Name,
+    /// When its protocol said so, in RFC 3339.
+    removed: String,
+    /// Each entity's id, with the protocol's own id for it.
+    #[serde(default)]
+    entities: BTreeMap<EntityId, UniqueId>,
+}
+
+pub fn read_gone(text: &str) -> Result<BTreeMap<DeviceId, GoneDevice>, String> {
+    let file: GoneFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    file.devices
+        .into_iter()
+        .map(|(id, raw)| {
+            let removed = raw
+                .removed
+                .parse()
+                .map_err(|e| format!("`{id}`: `removed`: {e}"))?;
+            Ok((
+                id,
+                GoneDevice {
+                    protocol: raw.protocol,
+                    name: raw.name,
+                    removed,
+                    entities: raw.entities,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// The plan in `floorplan.toml`: the shape of the home, as somebody drew it.
@@ -796,6 +846,23 @@ pub fn write(file: File, settings: &Settings) -> String {
         File::Irori => unreachable!("irori.toml is only ever read"),
         File::Home => unreachable!("home.toml is written by `write_home`"),
         File::Users => unreachable!("users.toml is written by `write_users`"),
+        File::Gone => toml::to_string_pretty(&GoneFile {
+            devices: settings
+                .gone
+                .iter()
+                .map(|(id, gone)| {
+                    (
+                        id.clone(),
+                        RawGone {
+                            protocol: gone.protocol.clone(),
+                            name: gone.name.clone(),
+                            removed: gone.removed.to_string(),
+                            entities: gone.entities.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        }),
         File::Entities => toml::to_string_pretty(&EntitiesFile {
             entities: settings
                 .entities
@@ -837,6 +904,12 @@ fn preamble(file: File) -> String {
         File::Entities => {
             "What you've said about individual entities.\n\
              # Each key is `<protocol>/<the protocol's own id for the entity>`."
+        }
+        File::Gone => {
+            "Devices removed by their extension, not by a user. Each retains its name, room,\n\
+             # floorplan position and history until it is reported again, a user selects Forget\n\
+             # now on the Devices page, or 30 days pass. Deleting a table here deletes nothing:\n\
+             # the device is no longer listed, and its settings and history remain."
         }
         File::Handovers => {
             "Devices handed over to another way of reaching the same hardware, usually from a\n\
@@ -1162,6 +1235,7 @@ mod tests {
     #[test]
     fn what_is_written_reads_back_the_same() {
         let settings = Settings {
+            gone: Default::default(),
             ask_before_adding: false,
             floors: vec![Floor {
                 id: "ground".parse().expect("valid"),
