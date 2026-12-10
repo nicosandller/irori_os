@@ -65,22 +65,22 @@ impl CloudError {
     /// A sentence for a person, never repeating a credential.
     pub fn describe(&self) -> String {
         match self {
-            CloudError::SessionExpired => "PetKit ended Irori's session".into(),
-            CloudError::BadLogin => "PetKit refused the email and password".into(),
-            CloudError::NoRegion => "PetKit has no server for that country or region".into(),
+            CloudError::SessionExpired => "PetKit session expired".into(),
+            CloudError::BadLogin => "PetKit rejected the email address or password".into(),
+            CloudError::NoRegion => "No PetKit server exists for this country or region".into(),
             CloudError::StrangeGateway(host) => {
-                format!("PetKit named a server Irori doesn't know ({host})")
+                format!("PetKit returned an unrecognized server ({host})")
             }
-            CloudError::Busy => "PetKit is busy".into(),
-            CloudError::TooMany(_) => "PetKit asked Irori to slow down".into(),
-            CloudError::NotFound => "PetKit no longer has this device".into(),
+            CloudError::Busy => "PetKit server busy".into(),
+            CloudError::TooMany(_) => "PetKit rate limit reached".into(),
+            CloudError::NotFound => "Device not found in the PetKit account".into(),
             CloudError::Refused { code, message } if message.is_empty() => {
-                format!("PetKit refused it (code {code})")
+                format!("PetKit rejected the request (code {code})")
             }
             CloudError::Refused { code, message } => {
-                format!("PetKit refused it: {message} (code {code})")
+                format!("PetKit rejected the request: {message} (code {code})")
             }
-            CloudError::Unreachable(why) => format!("couldn't reach PetKit: {why}"),
+            CloudError::Unreachable(why) => format!("PetKit unreachable: {why}"),
         }
     }
 }

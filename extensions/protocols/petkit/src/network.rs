@@ -67,7 +67,7 @@ pub fn draw<'a>(devices: impl IntoIterator<Item = Drawn<'a>>) -> Network {
     }
     Network {
         name: Some("PetKit".to_owned()),
-        detail: Some("Through PetKit's cloud".to_owned()),
+        detail: Some("Via the PetKit cloud".to_owned()),
         scanned_at: None,
         nodes,
         links,

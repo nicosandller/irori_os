@@ -16,23 +16,24 @@ pub const MOST_DAILY_CALLS: u32 = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
 pub struct Settings {
-    /// The email address the PetKit app signs in with. Signing in here may sign out another app
-    /// using the same account (Home Assistant, often); a second PetKit account with the devices
-    /// shared to it avoids that.
+    /// Email address of the PetKit account. Signing in can end the session of another client
+    /// that uses the same account, such as Home Assistant. To avoid this, use a second PetKit
+    /// account with the devices shared to it.
     #[schemars(title = "Email", with = "String", default = "blank")]
     pub email: Option<String>,
-    /// The account's password.
+    /// Password of the PetKit account.
     #[schemars(title = "Password")]
     pub password: Option<Secret>,
-    /// The country or region the account was made in, as the PetKit app lists it: `JP`, `US`,
-    /// `DE`… It picks which of PetKit's servers holds the account.
+    /// Country or region where the account was registered, as listed in the PetKit app, for
+    /// example `JP`, `US` or `DE`. Determines which PetKit server holds the account.
     #[schemars(title = "Country or region", with = "String", default = "blank")]
     pub region: Option<String>,
-    /// The home's time zone, e.g. `Asia/Tokyo`. PetKit counts a feeder's day in it.
+    /// Time zone of the home, for example `Asia/Tokyo`. PetKit counts daily feed totals in this
+    /// time zone.
     #[schemars(title = "Time zone", with = "String", default = "blank")]
     pub time_zone: Option<String>,
-    /// How many calls a day Irori may make to PetKit. PetKit publishes no limit; another app on
-    /// the same account (Home Assistant) makes its own. Reading each device once takes one call.
+    /// Maximum PetKit API calls per day. PetKit publishes no limit. Other clients on the same
+    /// account, such as Home Assistant, make their own calls. Each device reading uses one call.
     #[schemars(
         title = "Calls a day",
         default = "default_daily_calls",
@@ -111,19 +112,19 @@ impl<'de> Deserialize<'de> for Settings {
         ];
         if given.iter().any(|given| *given) && !given.iter().all(|given| *given) {
             return Err(serde::de::Error::custom(
-                "give the email, password, country or region, and time zone together, or none of them",
+                "enter the email address, password, country or region, and time zone together, or leave all of them empty",
             ));
         }
         if let Some(zone) = &time_zone
             && jiff::tz::db().get(zone).is_err()
         {
             return Err(serde::de::Error::custom(format!(
-                "{zone:?} isn't a time zone Irori knows: use a name like Asia/Tokyo"
+                "{zone:?} is not a known time zone. Use an IANA name such as Asia/Tokyo"
             )));
         }
         if !(FEWEST_DAILY_CALLS..=MOST_DAILY_CALLS).contains(&raw.daily_calls) {
             return Err(serde::de::Error::custom(format!(
-                "calls a day has to be between {FEWEST_DAILY_CALLS} and {MOST_DAILY_CALLS}"
+                "calls a day must be between {FEWEST_DAILY_CALLS} and {MOST_DAILY_CALLS}"
             )));
         }
         Ok(Settings {
@@ -160,7 +161,11 @@ mod tests {
         assert_eq!(schema.get("required"), None, "{schema:#}");
         // Not nullable, so the settings form shows them rather than folding them away.
         for field in ["email", "region", "time_zone"] {
-            assert_eq!(schema["properties"][field]["type"], json!("string"), "{field}");
+            assert_eq!(
+                schema["properties"][field]["type"],
+                json!("string"),
+                "{field}"
+            );
         }
         let settings = load(json!({})).expect("valid");
         assert_eq!(settings.account(), None);

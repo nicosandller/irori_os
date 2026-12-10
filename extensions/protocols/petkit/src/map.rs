@@ -207,14 +207,16 @@ pub fn command(family: Family, key: &str, service: &Service) -> Result<Command, 
         (Family::FeederMini, "feed", Service::SelectSelectOption(choice)) => {
             let grams = grams_of(&choice.option).ok_or_else(|| {
                 ServiceError::failed(format!(
-                    "a feed is {} to {} g, in steps of {FEED_STEP}",
+                    "Feed amount must be {} to {} g, in steps of {FEED_STEP} g",
                     FEED_GRAMS.start(),
                     FEED_GRAMS.end()
                 ))
             })?;
             Ok(Command::Feed { grams })
         }
-        _ => Err(ServiceError::failed("PetKit can't do that on this device")),
+        _ => Err(ServiceError::failed(
+            "This device does not support this action",
+        )),
     }
 }
 

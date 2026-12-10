@@ -428,7 +428,7 @@ impl World {
             self.trouble = Some(Trouble::SignInsSpent);
             let wait = self.ledger.sign_ins.resets_at().saturating_sub(now) + 60;
             self.next_sign_in = Some(Instant::now() + Duration::from_secs(wait));
-            self.refuse_waiting("Irori has signed in to PetKit as often as it will today");
+            self.refuse_waiting("Daily PetKit sign-in limit reached");
             return;
         }
         let since = self
@@ -438,9 +438,7 @@ impl World {
         let gap = self.timing.sign_in_gap.as_secs();
         if since < gap {
             self.next_sign_in = Some(Instant::now() + Duration::from_secs(gap - since));
-            self.refuse_waiting(
-                "Irori isn't signed in to PetKit right now; it signs in again shortly",
-            );
+            self.refuse_waiting("Not signed in to PetKit. Sign-in is retried shortly");
             return;
         }
         self.signing_in = true;
@@ -511,7 +509,7 @@ impl World {
                         self.next_sign_in = Some(Instant::now() + wait);
                     }
                 }
-                self.refuse_waiting(&format!("couldn't sign in to PetKit: {}", error.describe()));
+                self.refuse_waiting(&format!("PetKit sign-in failed: {}", error.describe()));
             }
         }
     }
@@ -918,13 +916,13 @@ impl World {
         let unique_id = call.call.unique_id.as_str().to_owned();
         let Some((id, key)) = unique_id.rsplit_once(':') else {
             call.reply(Err(ServiceError::failed(
-                "no PetKit device has that entity",
+                "No PetKit device has this entity",
             )));
             return;
         };
         let Some(known) = self.devices.get(id) else {
             call.reply(Err(ServiceError::failed(
-                "no PetKit device has that entity",
+                "No PetKit device has this entity",
             )));
             return;
         };
@@ -938,7 +936,7 @@ impl World {
         let listed = known.listed.clone();
         let Some(cloud) = self.cloud.clone() else {
             call.reply(Err(ServiceError::unavailable(
-                "Add the PetKit account in this extension's settings first",
+                "Enter the PetKit account in the extension settings first",
             )));
             return;
         };
@@ -971,12 +969,12 @@ impl World {
                     let reply = match &error {
                         CloudError::Busy | CloudError::Unreachable(_) => {
                             ServiceError::failed(format!(
-                                "{}; the feeder may or may not have dispensed, so Irori didn't send it again",
+                                "{}. The feeder may have dispensed; the command was not resent",
                                 error.describe()
                             ))
                         }
                         CloudError::SessionExpired => ServiceError::unavailable(
-                            "PetKit ended Irori's session; another app may be signed in to the same account",
+                            "PetKit session expired. Another client may be signed in to the same account",
                         ),
                         _ => ServiceError::failed(error.describe()),
                     };
@@ -990,27 +988,27 @@ impl World {
     async fn report_health(&mut self) {
         let health = match &self.trouble {
             Some(Trouble::NoAccount) => Health::Degraded(
-                "Add the PetKit account's email, password, country or region, and time zone in this extension's settings.".into(),
+                "Enter the PetKit account email address, password, country or region, and time zone in the extension settings.".into(),
             ),
             Some(Trouble::BadLogin) => Health::Degraded(
-                "PetKit refused the email and password. Check them in this extension's settings.".into(),
+                "PetKit rejected the email address or password. Check the extension settings.".into(),
             ),
             Some(Trouble::NoRegion(region)) => Health::Degraded(format!(
-                "PetKit has no server for the country or region {region:?}. Use the one the PetKit app shows for the account: JP, US, DE…"
+                "No PetKit server exists for country or region {region:?}. Use the region shown for the account in the PetKit app, for example JP, US or DE."
             )),
             Some(Trouble::StrangeGateway(host)) => Health::Degraded(format!(
-                "PetKit named a server Irori doesn't know ({host}), so Irori didn't send it the password."
+                "PetKit returned an unrecognized server ({host}). The password was not sent."
             )),
             Some(Trouble::Contested) => Health::Degraded(
-                "PetKit keeps ending Irori's session soon after it signs in: another app, such as Home Assistant or the PetKit app, is probably signed in to the same account. Irori signs in again at most every 15 minutes. A second PetKit account with the devices shared to it avoids this.".into(),
+                "PetKit ended the session shortly after sign-in. Another client, such as Home Assistant or the PetKit app, is likely signed in to the same account. Sign-in is retried at most every 15 minutes. To avoid this, use a second PetKit account with the devices shared to it.".into(),
             ),
             Some(Trouble::SignInsSpent) => Health::Degraded(format!(
-                "Irori has signed in to PetKit {SIGN_INS_A_DAY} times today, the most it will, so as not to keep signing other apps out. It signs in again after midnight UTC."
+                "Daily sign-in limit reached ({SIGN_INS_A_DAY} sign-ins). The limit prevents repeatedly ending other clients' sessions. Sign-in resumes after 00:00 UTC."
             )),
             Some(Trouble::Spent) => Health::Degraded(
-                "Today's share of PetKit calls is used up; readings resume after midnight UTC. Feeds still go out.".into(),
+                "Daily PetKit call budget used. Readings resume after 00:00 UTC. Feed commands are still sent.".into(),
             ),
-            Some(Trouble::Unreachable(why)) => Health::Degraded(format!("Can't reach PetKit: {why}.")),
+            Some(Trouble::Unreachable(why)) => Health::Degraded(format!("{why}.")),
             None => Health::Running,
         };
         if self.reported.as_ref() != Some(&health) {

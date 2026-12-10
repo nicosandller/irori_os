@@ -478,7 +478,10 @@ async fn a_feed_whose_answer_is_unclear_is_not_sent_again() {
         .state(&format!("{FEEDER}:fed_today"), |r| number(r).is_some())
         .await;
     let error = world.feed("10 g").await.expect_err("PetKit was busy");
-    assert!(format!("{error:?}").contains("may or may not"), "{error:?}");
+    assert!(
+        format!("{error:?}").contains("may have dispensed"),
+        "{error:?}"
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         fake.to("feedermini/save_dailyfeed").len(),
@@ -550,12 +553,12 @@ async fn a_session_another_app_keeps_ending_signs_in_rarely_and_says_why() {
         .state(&format!("{FEEDER}:fed_today"), |r| number(r).is_some())
         .await;
     fake.sign_out();
-    world.health("another app").await;
+    world.health("Another client").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(fake.to("user/login").len(), 1, "not again within the gap");
     // A feed meanwhile says why it can't go out, rather than wait.
     let error = world.feed("10 g").await.expect_err("no session");
-    assert!(format!("{error:?}").contains("signs in again"), "{error:?}");
+    assert!(format!("{error:?}").contains("retried"), "{error:?}");
     world.shutdown().await;
 }
 
@@ -577,7 +580,7 @@ async fn sign_ins_stop_for_the_day_at_the_most_allowed() {
         FAST,
     )
     .await;
-    world.health("times today").await;
+    world.health("Daily sign-in limit").await;
     assert!(fake.to("user/login").is_empty());
     world.shutdown().await;
 }
@@ -587,7 +590,7 @@ async fn a_refused_password_is_not_tried_again() {
     let fake = home().await;
     fake.with(|state| state.login = Some(Answer::Error(122)));
     let world = world(Some(&fake), BTreeMap::new(), FAST).await;
-    world.health("refused the email and password").await;
+    world.health("rejected the email address or password").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(fake.to("user/login").len(), 1);
     world.shutdown().await;
@@ -627,7 +630,7 @@ async fn a_gateway_on_an_unknown_host_never_gets_the_password() {
             .lock()
             .expect("log")
             .iter()
-            .any(|h| matches!(h, Health::Degraded(why) if why.contains("doesn't know")));
+            .any(|h| matches!(h, Health::Degraded(why) if why.contains("unrecognized")));
         if said {
             break;
         }
@@ -646,7 +649,7 @@ async fn a_gateway_on_an_unknown_host_never_gets_the_password() {
 #[tokio::test]
 async fn without_an_account_it_asks_for_one() {
     let world = world(None, BTreeMap::new(), FAST).await;
-    world.health("Add the PetKit account").await;
+    world.health("Enter the PetKit account").await;
     world.shutdown().await;
 }
 
@@ -706,7 +709,7 @@ async fn polling_stops_at_the_days_share_and_feeds_still_go_out() {
         FAST,
     )
     .await;
-    world.health("share of PetKit calls").await;
+    world.health("call budget used").await;
     assert!(
         fake.requests()
             .iter()
