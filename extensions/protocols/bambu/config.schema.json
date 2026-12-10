@@ -5,13 +5,13 @@
   "properties": {
     "access_code": {
       "title": "Access code",
-      "description": "The access code the network settings on the printer's screen show. It is the\nprinter's local password, and it is only ever sent to the address above.\n\nThe printer shows a certificate of its own. On the first connection the extension takes\nthe certificate it is shown, sends the access code, and remembers that certificate: it\ndoes not check that Bambu Lab issued it. From then on the access code only goes to a\nprinter showing the same certificate.",
+      "description": "The printer's LAN access code. Find it under Settings → Network on the printer's screen.\nIt is sent only to the printer address above.\n\nOn first connection, the printer's certificate is saved. After that, the code is sent\nonly to a printer with the same certificate.",
       "$ref": "#/$defs/Secret",
       "x-irori-secret-for": "host"
     },
     "certificate": {
       "title": "Trust only this certificate",
-      "description": "Optional. The SHA-256 fingerprint of the printer's certificate, 64 hex digits. With it,\nthe access code is only ever sent to a printer showing that certificate, from the first\nconnection on. It is also how to accept a new certificate after the printer's changed:\nthe extension's card shows the fingerprint it was offered.",
+      "description": "Optional. The SHA-256 fingerprint of the printer's certificate (64 hex characters). If\nset, the access code is sent only to a printer with this certificate. To accept a new\ncertificate after a printer reset, paste the fingerprint shown on the extension's card.",
       "type": [
         "string",
         "null"
@@ -20,11 +20,11 @@
     },
     "host": {
       "title": "Printer address",
-      "description": "The printer's address on the local network, as the network settings on its screen show\nit. A private, loopback or link-local IP is accepted, as is a name under `.local`,\n`.home.arpa`, `.internal`, `.lan` or `.home`. A public address or an internet hostname\nis refused.",
+      "description": "The printer's IP address or local hostname. Find it under Settings → Network on the\nprinter's screen. Only local network addresses are accepted.",
       "type": "string"
     },
     "port": {
-      "description": "The printer's MQTT port. 8883 unless something in between changes it.",
+      "description": "The printer's MQTT port. Default: 8883.",
       "type": "integer",
       "format": "uint16",
       "default": 8883,
@@ -33,7 +33,7 @@
     },
     "serial": {
       "title": "Serial number",
-      "description": "The printer's serial number, as its screen or its label shows it.",
+      "description": "The printer's serial number, from its screen or label.",
       "type": "string"
     }
   },

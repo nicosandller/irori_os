@@ -21,34 +21,29 @@ pub const DEFAULT_PORT: u16 = 8883;
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// The printer's address on the local network, as the network settings on its screen show
-    /// it. A private, loopback or link-local IP is accepted, as is a name under `.local`,
-    /// `.home.arpa`, `.internal`, `.lan` or `.home`. A public address or an internet hostname
-    /// is refused.
+    /// The printer's IP address or local hostname. Find it under Settings → Network on the
+    /// printer's screen. Only local network addresses are accepted.
     #[schemars(title = "Printer address")]
     #[serde(deserialize_with = "local_host")]
     pub host: String,
-    /// The printer's serial number, as its screen or its label shows it.
+    /// The printer's serial number, from its screen or label.
     #[schemars(title = "Serial number")]
     #[serde(deserialize_with = "serial")]
     pub serial: String,
-    /// The access code the network settings on the printer's screen show. It is the
-    /// printer's local password, and it is only ever sent to the address above.
+    /// The printer's LAN access code. Find it under Settings → Network on the printer's screen.
+    /// It is sent only to the printer address above.
     ///
-    /// The printer shows a certificate of its own. On the first connection the extension takes
-    /// the certificate it is shown, sends the access code, and remembers that certificate: it
-    /// does not check that Bambu Lab issued it. From then on the access code only goes to a
-    /// printer showing the same certificate.
+    /// On first connection, the printer's certificate is saved. After that, the code is sent
+    /// only to a printer with the same certificate.
     #[schemars(title = "Access code", extend("x-irori-secret-for" = "host"))]
     pub access_code: Secret,
-    /// Optional. The SHA-256 fingerprint of the printer's certificate, 64 hex digits. With it,
-    /// the access code is only ever sent to a printer showing that certificate, from the first
-    /// connection on. It is also how to accept a new certificate after the printer's changed:
-    /// the extension's card shows the fingerprint it was offered.
+    /// Optional. The SHA-256 fingerprint of the printer's certificate (64 hex characters). If
+    /// set, the access code is sent only to a printer with this certificate. To accept a new
+    /// certificate after a printer reset, paste the fingerprint shown on the extension's card.
     #[schemars(title = "Trust only this certificate")]
     #[serde(default, deserialize_with = "fingerprint")]
     pub certificate: Option<String>,
-    /// The printer's MQTT port. 8883 unless something in between changes it.
+    /// The printer's MQTT port. Default: 8883.
     #[serde(default = "default_port")]
     pub port: u16,
 }
