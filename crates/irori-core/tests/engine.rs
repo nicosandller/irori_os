@@ -187,7 +187,7 @@ async fn an_engine_acts_as_its_own_runs_within_its_scopes_and_answers_its_page()
     // What it didn't ask for, it doesn't get; and an engine has no devices to describe.
     eventually("the history request is answered", || said("history: ")).await;
     assert!(
-        said("this extension didn't ask for history:read"),
+        said("this extension did not ask for history:read"),
         "{:?}",
         core.log(&engine)
     );
@@ -539,7 +539,7 @@ async fn an_engine_that_limits_people_is_told_who_asks_and_the_others_are_not() 
     // The stranger isn't trusted: it is told it isn't one that limits people, and writes nothing.
     eventually("the stranger asked", || said(&stranger, "gone: ")).await;
     assert!(
-        said(&stranger, "isn't one that limits what people can do"),
+        said(&stranger, "is not one that limits what people can do"),
         "{:?}",
         core.log(&stranger)
     );

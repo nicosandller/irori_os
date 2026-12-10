@@ -840,7 +840,7 @@ impl ProtocolContext {
                         Incoming::Action(action) => return Some(action),
                         // A protocol that only reads actions never said it unpairs.
                         Incoming::Unpair(unpair) => {
-                            unpair.reply(Err("this protocol can't unpair a device".into()));
+                            unpair.reply(Err("this protocol cannot unpair a device".into()));
                         }
                         Incoming::Picture(picture) => {
                             picture.reply(Err("this protocol has no pictures".into()));
@@ -849,7 +849,7 @@ impl ProtocolContext {
                             live.feed.end(Some("this protocol has no live video".into()));
                         }
                         Incoming::Talk(talk) => {
-                            talk.line.end(Some("this protocol can't talk through a camera".into()));
+                            talk.line.end(Some("this protocol cannot talk through a camera".into()));
                         }
                         Incoming::History(history) => {
                             history.reply(Err("this protocol keeps no history".into()));
@@ -1025,17 +1025,17 @@ pub fn builtin<I: Protocol>() -> Result<Builtin, String> {
     match (&manifest.extension.icon, I::ICON) {
         (Some(_), Some(svg)) if svg.trim_start().starts_with("<svg") => {}
         (Some(_), Some(_)) => {
-            return Err(format!("extension `{id}`: its icon isn't an SVG document"));
+            return Err(format!("extension `{id}`: its icon is not an SVG document"));
         }
         (Some(path), None) => {
             return Err(format!(
                 "extension `{id}`: the manifest names the icon `{path}`, but the protocol \
-                 doesn't embed it (`const ICON`)"
+                 does not embed it (`const ICON`)"
             ));
         }
         (None, Some(_)) => {
             return Err(format!(
-                "extension `{id}`: the protocol embeds an icon the manifest doesn't name \
+                "extension `{id}`: the protocol embeds an icon the manifest does not name \
                  (`icon = \"icon.svg\"`)"
             ));
         }
@@ -1682,13 +1682,13 @@ mod tests {
         for (err, says) in [
             (
                 builtin::<NamedNotEmbedded>().expect_err("missing"),
-                "doesn't embed",
+                "does not embed",
             ),
             (
                 builtin::<EmbeddedNotNamed>().expect_err("unnamed"),
-                "doesn't name",
+                "does not name",
             ),
-            (builtin::<NotAnSvg>().expect_err("not svg"), "isn't an SVG"),
+            (builtin::<NotAnSvg>().expect_err("not svg"), "is not an SVG"),
         ] {
             assert!(err.contains(says), "{err}");
         }
