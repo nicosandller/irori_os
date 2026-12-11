@@ -75,7 +75,17 @@ fn settings(object: &Object) -> impl Iterator<Item = Setting> + '_ {
 
 /// The id of a setting's entity.
 pub fn setting_id(node: &str, object: &Object, setting: &Setting) -> Result<UniqueId, String> {
-    id(format!("{}-{}", device_key(node, object), setting.suffix))
+    // A number offered as a list is a select, and an entity can't change kind, so it has an id
+    // of its own: a model's profile can turn the one into the other.
+    let list = match setting.control {
+        Control::Number { limits, .. } if !limits.only.is_empty() => "_choice",
+        _ => "",
+    };
+    id(format!(
+        "{}-{}{list}",
+        device_key(node, object),
+        setting.suffix
+    ))
 }
 
 /// What the water heater entity is: its heating modes.
@@ -882,7 +892,7 @@ mod tests {
                 entity
                     .unique_id
                     .as_str()
-                    .ends_with("-supplied_water_temperature")
+                    .ends_with("-supplied_water_temperature_choice")
             })
             .map(|entity| entity.capabilities.clone());
         let Some(Capabilities::Select(SelectCapabilities { options })) = supplied else {
@@ -951,7 +961,7 @@ mod tests {
             Some(State::Number(NumberState { value: 30.0 }))
         );
         assert_eq!(
-            state("-supplied_water_temperature"),
+            state("-supplied_water_temperature_choice"),
             Some(State::Select(SelectState {
                 option: "42 °C".into()
             }))
@@ -959,10 +969,10 @@ mod tests {
         let values: BTreeMap<u8, Vec<u8>> = [(0xD1, vec![49])].into();
         let read = states(NODE, &tank, &values).expect("states");
         assert!(
-            read.iter().any(
-                |(id, state)| id.as_str().ends_with("-supplied_water_temperature")
-                    && state.is_none()
-            ),
+            read.iter().any(|(id, state)| id
+                .as_str()
+                .ends_with("-supplied_water_temperature_choice")
+                && state.is_none()),
             "{read:?}"
         );
 

@@ -671,7 +671,7 @@ async fn a_heater_setting_is_set_on_its_own() {
     let id = fake::identification(0x06, 0x1F);
     let heater = fake::start(id.clone(), home::heater()).await;
     let world = world(&[&heater]).await;
-    let supplied = key(&id, home::HEATER, "supplied_water_temperature");
+    let supplied = key(&id, home::HEATER, "supplied_water_temperature_choice");
     let water = key(&id, home::HEATER, "water_temperature");
     world.states(&[supplied.clone(), water.clone()]).await;
 
