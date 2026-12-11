@@ -801,7 +801,7 @@ mod tests {
         assert!(!off.lit && !off.active && off.reading.is_none());
 
         let silent = look_for(&[&lamp], &[]);
-        assert_eq!(silent.on, None, "it hasn't said");
+        assert_eq!(silent.on, None, "it has not said");
         assert!(silent.switch.is_some(), "but it can still be switched");
     }
 
@@ -855,7 +855,7 @@ mod tests {
         assert!(idle.reading.is_none() && idle.media.is_some());
         let off = look_for(&[&tv], &[playing(Playback::Off, None, None)]);
         assert!(off.reading.is_none());
-        assert!(off.media.is_none(), "a click doesn't turn a TV on");
+        assert!(off.media.is_none(), "a click does not turn a TV on");
 
         let speaker = player(MediaPlayerClass::Speaker);
         assert_eq!(look_for(&[&speaker], &[]).glyph, Icon::Speaker);
@@ -1150,7 +1150,7 @@ mod tests {
         assert_eq!(
             off.reading.as_deref(),
             Some("18.0°"),
-            "no aim while it's off"
+            "no aim while it is off"
         );
         assert_eq!(off.saying, "Off");
         assert!(

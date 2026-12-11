@@ -20,13 +20,13 @@
 - **Automations:** an extension you install. Flows are drawn on a canvas, every run is traced,
   near-misses are kept, and you get dry runs and a 24-hour backtest
   ([flows](docs/specs/flows.md)).
-- **People and rooms:** the first run asks who you are, with a password that locks the home to
-  you, and the home's time zone ([config §3.10](docs/specs/config.md)). Give a person only some
-  rooms and the rest of the home doesn't exist for them, on every page and address. A regular user
+- **People and rooms:** the first run creates an owner account with a password and sets the
+  home's time zone ([config §3.10](docs/specs/config.md)). A person who is given only
+  some rooms has no access to the rest of the home, on every page and address. A regular user
   can write automations that stay inside their rooms, and an owner-only activity log records every
   change and every refusal ([access](docs/specs/access.md)).
-- **API and command line:** other programs use scoped tokens, and the page hears changes over
-  `/api/ws` ([API](docs/specs/api.md)). The same binary talks to a running Irori
+- **API and command line:** other programs use scoped tokens, and the page receives changes over
+  `/api/ws` ([API](docs/specs/api.md)). The same binary controls a running Irori
   ([CLI](docs/specs/cli.md)).
 
 ## Install
