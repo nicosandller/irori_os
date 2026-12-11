@@ -835,6 +835,16 @@ mod tests {
             Err("Bath water volume takes from 100 to 400 L in steps of 20.".into())
         );
 
+        // A reading outside what it takes is still shown as it is.
+        let values: BTreeMap<u8, Vec<u8>> = [(0xD3, vec![30])].into();
+        let read = states(NODE, &tank, &values).expect("states");
+        assert!(
+            read.iter()
+                .any(|(id, state)| id.as_str().ends_with("-bath_temperature")
+                    && *state == Some(State::Number(NumberState { value: 30.0 }))),
+            "{read:?}"
+        );
+
         let mut other = tank.clone();
         other.manufacturer = Some(0x0B);
         assert_eq!(set_on(&other, 0xD3, 20.0).expect("taken")[0].edt, vec![20]);

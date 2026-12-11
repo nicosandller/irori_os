@@ -87,8 +87,12 @@ pub enum Control {
     /// One byte from a fixed list, each code by the name Home Assistant's ECHONET Lite
     /// integration gives it, so a flow brought over keeps working.
     Choice(&'static [(u8, &'static str)]),
-    /// An unsigned whole number of `bytes` (1 or 2), big-endian, within `limits`.
+    /// An unsigned whole number of `bytes` (1 or 2), big-endian. A reading counts from `min` to
+    /// `max`, the specification's range; a command must be within `limits`, which a model's
+    /// profile can narrow.
     Number {
+        min: f64,
+        max: f64,
         limits: Limits,
         bytes: usize,
         unit: Option<&'static str>,
@@ -125,7 +129,9 @@ impl Setting {
                     .map(|(_, name)| SettingValue::Choice(name)),
                 _ => None,
             },
-            Control::Number { limits, bytes, .. } => {
+            Control::Number {
+                min, max, bytes, ..
+            } => {
                 if edt.len() != bytes {
                     return None;
                 }
@@ -133,7 +139,7 @@ impl Setting {
                     .iter()
                     .fold(0u32, |sum, byte| (sum << 8) | u32::from(*byte));
                 let value = f64::from(raw);
-                (limits.min..=limits.max)
+                (min..=max)
                     .contains(&value)
                     .then_some(SettingValue::Number(value))
             }
@@ -278,6 +284,8 @@ const ON_OFF: Control = Control::Toggle {
 
 const fn celsius_setting() -> Control {
     Control::Number {
+        min: 0.0,
+        max: 100.0,
         limits: Limits::range(0.0, 100.0),
         bytes: 1,
         unit: Some("°C"),
@@ -321,6 +329,8 @@ const HEATER_SETTINGS: &[Setting] = &[
         suffix: "energy_shifts",
         name: "Energy shifts per day",
         control: Control::Number {
+            min: 1.0,
+            max: 2.0,
             limits: Limits::range(1.0, 2.0),
             bytes: 1,
             unit: None,
@@ -405,6 +415,8 @@ const HEATER_SETTINGS: &[Setting] = &[
         suffix: "bath_volume",
         name: "Bath water volume",
         control: Control::Number {
+            min: 0.0,
+            max: 65533.0,
             limits: Limits::range(0.0, 65533.0),
             bytes: 2,
             unit: Some("L"),

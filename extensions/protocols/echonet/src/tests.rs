@@ -615,6 +615,41 @@ async fn a_node_found_before_is_asked_after_a_restart() {
     again.shutdown().await;
 }
 
+/// A node that moved to a new address is remembered there, and no longer at the old one.
+#[tokio::test]
+async fn a_node_that_moved_is_forgotten_at_its_old_address() {
+    let id = fake::identification(0x0B, 0x21);
+    let old = fake::start(id.clone(), home::solar()).await;
+    let new = fake::start(id.clone(), home::solar()).await;
+    new.state.lock().expect("state").silent = true;
+    let kept = Kept::default();
+    let world = world_kept(
+        vec![old.address, new.address],
+        Duration::from_millis(100),
+        true,
+        Duration::from_millis(300),
+        Arc::clone(&kept),
+    )
+    .await;
+    let generating = key(&id, home::SOLAR, "generating");
+    world.states(std::slice::from_ref(&generating)).await;
+
+    old.state.lock().expect("state").silent = true;
+    new.state.lock().expect("state").silent = false;
+    let found = |kept: &Kept| kept.lock().expect("kept").get("found").cloned();
+    let want = serde_json::json!([new.address.to_string()]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while found(&kept).as_ref() != Some(&want) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "kept {:?}",
+            found(&kept)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    world.shutdown().await;
+}
+
 /// A device that only announces a value changing, never answering the search, is still found.
 #[tokio::test]
 async fn a_node_announcing_a_value_is_found() {

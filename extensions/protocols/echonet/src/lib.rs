@@ -184,6 +184,8 @@ struct Nodes {
     full: bool,
     /// Nodes found by the search, kept across restarts (`FOUND`) and asked directly.
     remembered: Vec<SocketAddr>,
+    /// An address was dropped from `remembered` and isn't kept yet.
+    forgot: bool,
 }
 
 impl Nodes {
@@ -331,10 +333,14 @@ async fn remember(ctx: &ProtocolContext, nodes: &mut Nodes, addr: SocketAddr) {
         .by_addr
         .get(&addr)
         .is_some_and(|entry| entry.setup.is_some());
-    if !set_up || nodes.remembered.contains(&addr) || nodes.remembered.len() >= MAX_NODES {
+    let add = set_up && !nodes.remembered.contains(&addr) && nodes.remembered.len() < MAX_NODES;
+    if !add && !nodes.forgot {
         return;
     }
-    nodes.remembered.push(addr);
+    if add {
+        nodes.remembered.push(addr);
+    }
+    nodes.forgot = false;
     let found: Vec<serde_json::Value> = nodes
         .remembered
         .iter()
@@ -631,6 +637,10 @@ async fn ready(ctx: &ProtocolContext, nodes: &mut Nodes, addr: SocketAddr, setup
             entry.handle.abort();
         }
         nodes.controls.retain(|_, (at, _, _)| *at != other);
+        // Its old address is forgotten, so a device that moved isn't asked there forever.
+        let before = nodes.remembered.len();
+        nodes.remembered.retain(|kept| *kept != other);
+        nodes.forgot |= nodes.remembered.len() != before;
     }
     let described = match map::describe(&setup) {
         Ok(described) => described,
