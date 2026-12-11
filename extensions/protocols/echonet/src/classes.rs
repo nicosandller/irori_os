@@ -187,6 +187,14 @@ pub fn reading_about(class: u16, epc: u8) -> Option<&'static str> {
              temperature at the tap, so it can be more than the tank capacity."
         }
         (WATER_HEATER, 0xE2) => "How much water the tank holds.",
+        (WATER_HEATER, 0xCB) => {
+            "The energy the heater expects to use if a daytime heating shift starts at this \
+             time. Reported while energy shift participation is on."
+        }
+        (WATER_HEATER, 0xCC) => {
+            "The energy per hour the heater expects to use during a daytime heating shift that \
+             starts at this time. Reported while energy shift participation is on."
+        }
         (WATER_HEATER, 0xB2) => "Whether the heat pump is heating the tank now.",
         (WATER_HEATER, 0xC3) => "Whether hot water is flowing to a tap, shower or the bath now.",
         _ => return None,
@@ -458,6 +466,14 @@ const HEATER_SETTINGS: &[Setting] = &[
 /// The distribution board's unit for its energy totals.
 pub const BOARD_ENERGY_UNIT: u8 = 0xC2;
 
+/// The energy a daytime heating shift is expected to take, in Wh: a forecast, not a total.
+const SHIFT_ENERGY: Kind = sensor(
+    SensorClass::Energy,
+    "Wh",
+    StateClass::Measurement,
+    Some(EntityCategory::Diagnostic),
+);
+
 const fn sensor(
     class: SensorClass,
     unit: &'static str,
@@ -556,6 +572,62 @@ pub static CLASSES: &[Class] = &[
                     class: Some(BinarySensorClass::Running),
                 },
                 decode: yes_no,
+            },
+            Reading {
+                epc: 0xCB,
+                suffix: "shift_expected_energy_10",
+                name: "Expected energy, shift at 10:00",
+                kind: SHIFT_ENERGY,
+                decode: wh_u32_slot::<0>,
+            },
+            Reading {
+                epc: 0xCC,
+                suffix: "shift_energy_per_hour_10",
+                name: "Energy per hour, shift at 10:00",
+                kind: SHIFT_ENERGY,
+                decode: wh_u16_slot::<0>,
+            },
+            Reading {
+                epc: 0xCB,
+                suffix: "shift_expected_energy_13",
+                name: "Expected energy, shift at 13:00",
+                kind: SHIFT_ENERGY,
+                decode: wh_u32_slot::<1>,
+            },
+            Reading {
+                epc: 0xCC,
+                suffix: "shift_energy_per_hour_13",
+                name: "Energy per hour, shift at 13:00",
+                kind: SHIFT_ENERGY,
+                decode: wh_u16_slot::<1>,
+            },
+            Reading {
+                epc: 0xCB,
+                suffix: "shift_expected_energy_15",
+                name: "Expected energy, shift at 15:00",
+                kind: SHIFT_ENERGY,
+                decode: wh_u32_slot::<2>,
+            },
+            Reading {
+                epc: 0xCC,
+                suffix: "shift_energy_per_hour_15",
+                name: "Energy per hour, shift at 15:00",
+                kind: SHIFT_ENERGY,
+                decode: wh_u16_slot::<2>,
+            },
+            Reading {
+                epc: 0xCB,
+                suffix: "shift_expected_energy_17",
+                name: "Expected energy, shift at 17:00",
+                kind: SHIFT_ENERGY,
+                decode: wh_u32_slot::<3>,
+            },
+            Reading {
+                epc: 0xCC,
+                suffix: "shift_energy_per_hour_17",
+                name: "Energy per hour, shift at 17:00",
+                kind: SHIFT_ENERGY,
+                decode: wh_u16_slot::<3>,
             },
         ],
         settings: HEATER_SETTINGS,
@@ -682,6 +754,20 @@ pub fn target_celsius(edt: &[u8]) -> Option<f64> {
     }
 }
 
+/// The `I`th of four values of four bytes each, in Wh (`0xCB`: one per shift start time).
+fn wh_u32_slot<const I: usize>(edt: &[u8], _: &Context) -> Option<Value> {
+    let all = exactly::<16>(edt)?;
+    let value = u32::from_be_bytes(all[I * 4..I * 4 + 4].try_into().ok()?);
+    (value <= 0xFFFF_FFFD).then(|| Value::Number(f64::from(value)))
+}
+
+/// The `I`th of four values of two bytes each, in Wh (`0xCC`: one per shift start time).
+fn wh_u16_slot<const I: usize>(edt: &[u8], _: &Context) -> Option<Value> {
+    let all = exactly::<8>(edt)?;
+    let value = u16::from_be_bytes(all[I * 2..I * 2 + 2].try_into().ok()?);
+    (value <= 65533).then_some(Value::Number(f64::from(value)))
+}
+
 fn u16_up_to_65533(edt: &[u8]) -> Option<f64> {
     let value = u16::from_be_bytes(exactly::<2>(edt)?);
     (value <= 65533).then_some(f64::from(value))
@@ -768,6 +854,37 @@ fn yes_no(edt: &[u8], _: &Context) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shift_forecast_is_read_one_start_time_at_a_time() {
+        let context = Context::default();
+        let mut expected = Vec::new();
+        for wh in [1200u32, 900, 0, 450] {
+            expected.extend(wh.to_be_bytes());
+        }
+        assert_eq!(
+            wh_u32_slot::<0>(&expected, &context),
+            Some(Value::Number(1200.0))
+        );
+        assert_eq!(
+            wh_u32_slot::<3>(&expected, &context),
+            Some(Value::Number(450.0))
+        );
+        let per_hour: Vec<u8> = [600u16, 300, 0, 0xFFFE]
+            .iter()
+            .flat_map(|wh| wh.to_be_bytes())
+            .collect();
+        assert_eq!(
+            wh_u16_slot::<1>(&per_hour, &context),
+            Some(Value::Number(300.0))
+        );
+        assert_eq!(wh_u16_slot::<3>(&per_hour, &context), None, "no data");
+        assert_eq!(
+            wh_u16_slot::<0>(&per_hour[..6], &context),
+            None,
+            "too short"
+        );
+    }
 
     fn read(class: u16, suffix: &str, edt: &[u8], context: &Context) -> Option<Value> {
         let reading = super::class(class)
