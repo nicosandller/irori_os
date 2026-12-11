@@ -4557,6 +4557,110 @@ mod tests {
         Server::new(core)?.json("POST", path, body).await
     }
 
+    /// Irori starting again (issue #92): before any extension runs, the home it had is back —
+    /// the same devices and entity ids, each unavailable with the value it last had, as the API
+    /// serves it — and when the extension describes it again it is available, with nothing
+    /// added twice. Through the real database, its stored values and its history.
+    #[tokio::test]
+    async fn the_home_is_back_before_its_extensions_after_a_restart() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let db = crate::db::open(data.path())?;
+        let storage: Arc<dyn irori_protocol::Storage> =
+            Arc::new(crate::db::SqliteStorage::open(&db)?);
+        let history =
+            crate::history::History::open(&db.path, irori_recorder::Retention::default())?;
+
+        let core = core();
+        core.use_storage(Arc::clone(&storage));
+        core.use_history(Arc::new(history.clone()));
+        let recording = tokio::spawn(crate::history::record(
+            core.clone(),
+            history.clone(),
+            core.subscribe(),
+        ));
+        core.restore_home([]);
+        let host = irori_core::ExtensionHost::start(
+            &core,
+            vec![
+                irori_protocol::builtin::<irori_protocol_demo::Demo>()
+                    .map_err(anyhow::Error::msg)?,
+            ],
+            irori_core::Timing::default(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let lamp = EntityId::try_from("light.living_room_lamp")?;
+        until("the lamp has a value", || {
+            core.state(&lamp).is_some_and(|s| s.state.is_some())
+        })
+        .await?;
+        host.shutdown().await;
+        core.flush_known();
+        let before = core.state(&lamp).expect("the lamp");
+        until("its last value is in the history", || {
+            irori_core::HistorySource::last(&history, &lamp)
+                .is_some_and(|s| s.state == before.state)
+        })
+        .await?;
+        let devices: Vec<String> = core.devices().iter().map(|d| d.id.to_string()).collect();
+        let entities: Vec<String> = core.entities().iter().map(|e| e.id.to_string()).collect();
+        recording.abort();
+
+        // Irori starting again, on the same database. No extension yet.
+        let again = self::core();
+        again.use_storage(Arc::clone(&storage));
+        again.use_history(Arc::new(history.clone()));
+        again.restore_home([]);
+        assert_eq!(
+            again
+                .devices()
+                .iter()
+                .map(|d| d.id.to_string())
+                .collect::<Vec<_>>(),
+            devices
+        );
+        assert_eq!(
+            again
+                .entities()
+                .iter()
+                .map(|e| e.id.to_string())
+                .collect::<Vec<_>>(),
+            entities
+        );
+        let server = Server::new(again.clone())?;
+        let states = server.read("/api/states").await?;
+        let served = states
+            .as_array()
+            .and_then(|all| all.iter().find(|s| s["entity_id"] == lamp.as_str()))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(served["availability"], "unavailable", "{served}");
+        assert_eq!(
+            served["state"],
+            serde_json::to_value(&before.state)?,
+            "{served}"
+        );
+
+        // The extension describes it again: available, the same entity, nothing new.
+        let host = irori_core::ExtensionHost::start(
+            &again,
+            vec![
+                irori_protocol::builtin::<irori_protocol_demo::Demo>()
+                    .map_err(anyhow::Error::msg)?,
+            ],
+            irori_core::Timing::default(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        until("the lamp is available again", || {
+            again
+                .state(&lamp)
+                .is_some_and(|s| s.availability == irori_types::Availability::Available)
+        })
+        .await?;
+        assert_eq!(again.entities().len(), entities.len());
+        host.shutdown().await;
+        Ok(())
+    }
+
     /// What a home on a native protocol is served, recorded once and held still: `/api/home`,
     /// `/api/session`, the found ("held") list and one device's page, for a demo home with one
     /// device added and the rest found. Work for bridged homes (milestone 11) adds to the core,

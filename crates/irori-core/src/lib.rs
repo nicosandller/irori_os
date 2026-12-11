@@ -20,7 +20,7 @@ mod talk;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -58,6 +58,10 @@ pub const SERVICE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often an install that was sent is looked in on ([`installs`]).
 const INSTALL_CHECKED_EVERY: Duration = Duration::from_secs(15);
+
+/// How long what the home keeps of itself waits before it's written, so a burst of changes
+/// (an extension describing every device as it starts) is one write, not one per change.
+const KEEP_AFTER: Duration = Duration::from_secs(2);
 
 /// Where the skipped versions of updates are kept, among the system extension's stored values.
 const SKIPPED_UPDATES: &str = "skipped_updates";
@@ -111,6 +115,13 @@ pub trait HistorySource: Send + Sync + fmt::Debug {
     /// depend on a listener keeping up with the event bus. Called from wherever the home
     /// changes, so it must not block.
     fn forget(&self, entity_id: &EntityId);
+
+    /// The newest state kept for this entity, however old: what it last was before a restart.
+    /// `None` when nothing is kept.
+    fn last(&self, entity_id: &EntityId) -> Option<EntityState> {
+        let _ = entity_id;
+        None
+    }
 }
 
 /// A question from an extension's page to its engine, on its way to the engine's process.
@@ -466,6 +477,11 @@ struct Shared {
     disabled: watch::Sender<BTreeSet<ExtensionId>>,
     /// Each protocol's small private values (`docs/specs/protocols.md` §5).
     storage: RwLock<Arc<dyn irori_protocol::Storage>>,
+    /// Held while what the home keeps of itself is taken and written, so two writers can't
+    /// land in the other order and leave the older one kept (`home::known`).
+    keeping: Mutex<()>,
+    /// A write of what the home keeps is waiting to happen (`KEEP_AFTER`).
+    keep_due: AtomicBool,
     /// The last lines each extension wrote to its own stderr, newest last. An extension that
     /// fails says why in its own words and nowhere else; keeping the tail is what lets the card
     /// show a real reason instead of an exit status, and what the log window reads.
@@ -567,6 +583,8 @@ impl Core {
             extension_settings: watch::Sender::new(ExtensionSettings::default()),
             disabled: watch::Sender::new(BTreeSet::new()),
             storage: RwLock::new(Arc::new(irori_protocol::MemoryStorage::default())),
+            keeping: Mutex::default(),
+            keep_due: AtomicBool::new(false),
             logs: RwLock::new(BTreeMap::new()),
             registry_revision: AtomicU64::new(0),
             reaches: Mutex::default(),
@@ -851,7 +869,121 @@ impl Core {
     pub fn apply_settings(&self, settings: Settings) {
         let stamp = self.stamp();
         let events = write(&self.0.home).apply_settings(settings, &stamp);
+        self.keep_known();
         self.publish(events);
+    }
+
+    /// Puts back every device and entity the home had when Irori last ran, before any
+    /// extension starts: unavailable, with the value it last had, under the id it had, until
+    /// its extension describes it again (`home::known`, issue #92). Call it once, after
+    /// [`Self::use_storage`], [`Self::use_history`], the settings and the turned-off extensions,
+    /// and before the extension host starts. `builtins` are the protocols built into Irori:
+    /// they describe everything as they start, so nothing of theirs is kept.
+    pub fn restore_home(&self, builtins: impl IntoIterator<Item = ProtocolId>) {
+        let Ok(system) = system_extension() else {
+            return;
+        };
+        let storage = Arc::clone(&read(&self.0.storage));
+        let keys = match storage.keys(&system, home::known::PREFIX) {
+            Ok(keys) => keys,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the stored device records; devices will appear when their extensions describe them");
+                return;
+            }
+        };
+        let mut kept = Vec::with_capacity(keys.len());
+        for key in keys {
+            if !key.starts_with(home::known::DEVICE_PREFIX)
+                && !key.starts_with(home::known::ENTITY_PREFIX)
+            {
+                continue;
+            }
+            match storage.load(&system, &key) {
+                Ok(Some(value)) => kept.push((key, value)),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%key, %error, "could not read a stored device record"),
+            }
+        }
+        let waiting: BTreeSet<ProtocolId> = self
+            .0
+            .disabled
+            .borrow()
+            .iter()
+            .filter_map(|extension| ProtocolId::try_from(extension.as_str()).ok())
+            .collect();
+        let history = read(&self.0.history).clone();
+        let last = |id: &EntityId| history.as_ref().and_then(|history| history.last(id));
+        let stamp = self.stamp();
+        let restored = write(&self.0.home).restore_known(
+            kept,
+            builtins.into_iter().collect(),
+            &waiting,
+            &last,
+            &stamp,
+        );
+        tracing::info!(
+            devices = restored.devices,
+            entities = restored.entities,
+            dropped = restored.dropped.len(),
+            "restored devices and entities from the previous run; each is unavailable until its extension describes it again"
+        );
+        let dropped: Vec<(String, Option<serde_json::Value>)> = restored
+            .dropped
+            .into_iter()
+            .map(|key| (key, None))
+            .collect();
+        if !dropped.is_empty()
+            && let Err(error) = storage.store_many(&system, &dropped)
+        {
+            tracing::warn!(%error, "could not delete expired device records");
+        }
+        self.keep_known();
+        self.publish(restored.events);
+    }
+
+    /// Writes what changed in what the home keeps of itself (`home::known`), soon: a moment later, together
+    /// with whatever else changes meanwhile, off the async runtime. With no runtime (a test),
+    /// at once.
+    fn keep_known(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.flush_known();
+            return;
+        };
+        if self.0.keep_due.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let core = self.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(KEEP_AFTER).await;
+            core.0.keep_due.store(false, Ordering::SeqCst);
+            let writing = tokio::task::spawn_blocking(move || core.flush_known());
+            if let Err(error) = writing.await {
+                tracing::warn!(%error, "could not save device records for the next start");
+            }
+        });
+    }
+
+    /// Writes what changed in what the home keeps of itself now, in one batch. Called as Irori
+    /// stops, so the last few changes aren't left waiting (`home::known`).
+    pub fn flush_known(&self) {
+        let _keeping = self
+            .0
+            .keeping
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = self.now();
+        let values = write(&self.0.home).known_to_store(now);
+        if values.is_empty() {
+            return;
+        }
+        let stored = system_extension().and_then(|system| {
+            read(&self.0.storage)
+                .store_many(&system, &values)
+                .map_err(Rejected)
+        });
+        if let Err(error) = stored {
+            tracing::warn!(%error, "could not save device records for the next start");
+        }
     }
 
     /// Says where the home is and what its time zone is. Engines that read the registry are
@@ -2136,6 +2268,7 @@ impl Core {
     ) -> Result<(), Rejected> {
         let stamp = self.stamp();
         let events = f(&mut write(&self.0.home), &stamp)?;
+        self.keep_known();
         self.publish(events);
         Ok(())
     }
@@ -2149,7 +2282,12 @@ impl Core {
     ) {
         let (result, reply) = match op {
             Op::DescribeDevice(device, reply) => (
-                self.change(|home, _| home.describe_device(protocol, device)),
+                self.change(|home, stamp| {
+                    let unique_id = device.unique_id.clone();
+                    let events = home.describe_device(protocol, device)?;
+                    home.heard_device(protocol, &unique_id, stamp.now);
+                    Ok(events)
+                }),
                 reply,
             ),
             Op::DescribeEntity(entity, reply) => (
@@ -2301,6 +2439,7 @@ impl Core {
     /// Removes every device this protocol brought in, including ignored ones.
     pub fn remove_protocol(&self, protocol: &ProtocolId) {
         let mut events = write(&self.0.home).remove_protocol(protocol);
+        self.keep_known();
         if self.installs().forget(protocol) {
             events.push(Event::InstallsChanged);
         }

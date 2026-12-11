@@ -16,6 +16,7 @@ use crate::Event;
 use crate::services::{CallError, Command};
 
 mod identity;
+pub(crate) mod known;
 pub(crate) mod updates;
 
 /// Adds `more` to `events`, folding a device's later update into the event already about it, and
@@ -105,6 +106,9 @@ pub(crate) struct Home {
     /// only once a device arrives that names its connections: until then, `None`, and nothing
     /// is compared (`identity`).
     identities: Option<identity::Identities>,
+    /// What the home keeps of itself for the next start, and what has changed since it was
+    /// last kept (`known`, issue #92).
+    known: known::Known,
     /// Entities of a device that was just handed over to another way of reaching it
     /// (`Settings::handovers`), taken out of the registry without losing their history: kept
     /// until they're in the registry again. Empty in a home that never handed one over.
@@ -735,8 +739,14 @@ impl Home {
             }
             self.reported_device_names
                 .insert(id.clone(), description.name.clone());
-            self.device_descriptions
-                .insert(id.clone(), description.clone());
+            if self
+                .device_descriptions
+                .insert(id.clone(), description.clone())
+                .as_ref()
+                != Some(&description)
+            {
+                self.known.changed(known::Record::Device(id.clone()));
+            }
             let name = self.name_for_device(&id, &description.name);
             let area_id = self.area_for_device(&id, description.suggested_area.as_ref());
             let device = self.devices.get_mut(&id).expect("keys and devices agree");
@@ -795,6 +805,7 @@ impl Home {
         }
         self.device_descriptions
             .insert(id.clone(), description.clone());
+        self.known.changed(known::Record::Device(id.clone()));
         let settings = self.settings.devices.get(&id);
         let name = settings
             .and_then(|settings| settings.name.clone())
@@ -851,6 +862,19 @@ impl Home {
         description: EntityDescription,
         stamp: &Stamp,
     ) -> Result<Vec<Event>, Rejected> {
+        self.describe_entity_as(protocol, kinds, description, stamp, None)
+    }
+
+    /// [`Self::describe_entity`], giving a new entity `preferred` as its id when that's free and
+    /// of its kind: the id it had before a restart (`known`).
+    fn describe_entity_as(
+        &mut self,
+        protocol: &ProtocolId,
+        kinds: &[EntityKind],
+        description: EntityDescription,
+        stamp: &Stamp,
+        preferred: Option<&EntityId>,
+    ) -> Result<Vec<Event>, Rejected> {
         description
             .validate()
             .map_err(|e| Rejected(e.to_string()))?;
@@ -904,7 +928,20 @@ impl Home {
                     self.reported_entity_names.remove(&id);
                 }
             }
-            self.entity_descriptions.insert(id.clone(), described);
+            if self
+                .entity_descriptions
+                .insert(id.clone(), described.clone())
+                .as_ref()
+                != Some(&described)
+            {
+                self.known.changed(known::Record::Entity(id.clone()));
+            }
+            self.known
+                .heard(known::Record::Entity(id.clone()), stamp.now);
+            if let Some(device) = &device_id {
+                self.known
+                    .heard(known::Record::Device(device.clone()), stamp.now);
+            }
             let name = self.name_for_entity(&id, device_id.as_ref());
             let entity = self.entities.get_mut(&id).expect("keys and entities agree");
             entity.name = name;
@@ -989,10 +1026,15 @@ impl Home {
         };
         let name: Name = chosen.unwrap_or(otherwise);
         let key = (protocol.clone(), description.unique_id.clone());
-        // Back after its protocol took it away: the id it had, so its history and everything
-        // that names it are its own again.
-        let id = match self.kept_id(&key) {
-            Some(kept) if kept.kind() == kind && !self.entities.contains_key(&kept) => kept,
+        // The id it had: put back at a start (`preferred`, `known`), or back after its protocol
+        // took it away (`kept`). Either way its history and everything that names it are its own
+        // again.
+        let usable = |id: &EntityId| {
+            id.kind() == kind && !self.entities.contains_key(id) && !self.kept_for_another(id, &key)
+        };
+        let id = match (preferred.filter(|id| usable(id)), self.kept_id(&key)) {
+            (Some(preferred), _) => preferred.clone(),
+            (None, Some(kept)) if kept.kind() == kind && !self.entities.contains_key(&kept) => kept,
             _ => {
                 let object_id = unique_id_for(&base, kind.domain(), |c| {
                     EntityId::new(kind, c).is_ok_and(|id| {
@@ -1028,6 +1070,7 @@ impl Home {
             self.reported_entity_names.insert(id.clone(), reported);
         }
         self.entity_descriptions.insert(id.clone(), described);
+        self.known.changed(known::Record::Entity(id.clone()));
         self.entity_keys
             .insert((protocol.clone(), description.unique_id), id.clone());
         self.entities.insert(id.clone(), entity.clone());
@@ -1064,6 +1107,7 @@ impl Home {
             ))
         })?;
         self.entity_descriptions.remove(&id);
+        self.known.changed(known::Record::Entity(id.clone()));
         self.entities.remove(&id);
         self.states.remove(&id);
         self.reported_entity_names.remove(&id);
@@ -1184,6 +1228,7 @@ impl Home {
             ))
         })?;
         self.device_descriptions.remove(&id);
+        self.known.changed(known::Record::Device(id.clone()));
         let mut events = Vec::new();
         let owned: Vec<Entity> = self
             .entities
@@ -1338,6 +1383,11 @@ impl Home {
 
         // The device has spoken, so what it was told to be doesn't matter any more.
         self.commanded.remove(&id);
+        self.known
+            .heard(known::Record::Entity(id.clone()), stamp.now);
+        if let Some(device) = self.entities[&id].device_id.clone() {
+            self.known.heard(known::Record::Device(device), stamp.now);
+        }
         let old = self.states[&id].clone();
         // A clock that steps backwards never moves a timestamp back.
         let now = stamp.now.max(old.last_updated).max(old.last_reported);
