@@ -146,6 +146,42 @@ pub struct Entity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 300))]
     pub description: Option<String>,
+    /// Where it sits in a table of its device's entities. A page draws the entities that share
+    /// a table's title as one grid instead of a row each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableCell>,
+}
+
+/// A place in a table of a device's entities: its title, and the row and column the entity's
+/// value is in. Each 1 to 60 characters. Rows and columns are drawn in the order their entities
+/// come.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TableCell {
+    #[schemars(length(min = 1, max = 60))]
+    pub title: String,
+    #[schemars(length(min = 1, max = 60))]
+    pub row: String,
+    #[schemars(length(min = 1, max = 60))]
+    pub column: String,
+}
+
+impl TableCell {
+    pub fn validate(&self, entity: &str) -> Result<(), InvariantError> {
+        for (field, text) in [
+            ("title", &self.title),
+            ("row", &self.row),
+            ("column", &self.column),
+        ] {
+            let count = text.chars().count();
+            if count == 0 || count > 60 {
+                return Err(InvariantError(format!(
+                    "entity `{entity}`: its table {field} must be 1 to 60 characters"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What an entity is to its device, when it isn't what the device is for: a light's power-on
@@ -178,6 +214,8 @@ struct RawEntity {
     entity_category: Option<EntityCategory>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    table: Option<TableCell>,
 }
 
 impl<'de> Deserialize<'de> for Entity {
@@ -200,6 +238,7 @@ impl TryFrom<RawEntity> for Entity {
             capabilities: raw.capabilities,
             entity_category: raw.entity_category,
             description: raw.description,
+            table: raw.table,
         };
         entity.validate()?;
         Ok(entity)
@@ -218,6 +257,9 @@ impl Entity {
             )));
         }
         check_description(self.id.as_ref(), self.description.as_deref())?;
+        if let Some(table) = &self.table {
+            table.validate(self.id.as_ref())?;
+        }
         self.capabilities.validate()
     }
 }

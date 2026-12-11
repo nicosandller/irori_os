@@ -321,6 +321,7 @@ pub fn describe(setup: &Setup) -> Result<Described, String> {
         });
         if is_heater(object) {
             entities.push(EntityDescription {
+                table: None,
                 description: Some(HEATER_ABOUT.to_owned()),
                 unique_id: heater_id(&setup.id, object)?,
                 // The device's main feature: it takes the device's name.
@@ -333,6 +334,7 @@ pub fn describe(setup: &Setup) -> Result<Described, String> {
         }
         for reading in readings(object) {
             entities.push(EntityDescription {
+                table: classes::reading_cell(object.eoj.class, reading),
                 description: classes::reading_about(object.eoj.class, reading.epc)
                     .map(str::to_owned),
                 unique_id: id(format!("{key}-{}", reading.suffix))?,
@@ -366,6 +368,7 @@ pub fn describe(setup: &Setup) -> Result<Described, String> {
         }
         for setting in settings(object) {
             entities.push(EntityDescription {
+                table: None,
                 description: Some(setting.about.to_owned()),
                 unique_id: setting_id(&setup.id, object, &setting)?,
                 name: Some(name(setting.name)?),
@@ -790,6 +793,23 @@ mod tests {
 
     /// The SK376U's maps: a setting in the Set map is a control, one only in the Get map is a
     /// state, and only Set-map codes are ever sent.
+    /// A heater's shift forecasts are one table: a row per start time, a column per value.
+    #[test]
+    fn a_heaters_shift_forecasts_are_one_table() {
+        let tank = object(classes::WATER_HEATER, &[0x80, 0xB0, 0xCB, 0xCC], &[0xB0]);
+        let described = describe(&setup(vec![tank])).expect("valid");
+        let cells: Vec<(String, String)> = described
+            .entities
+            .iter()
+            .filter_map(|entity| entity.table.as_ref())
+            .inspect(|cell| assert_eq!(cell.title, "Daytime heating shift forecast"))
+            .map(|cell| (cell.row.clone(), cell.column.clone()))
+            .collect();
+        assert_eq!(cells.len(), 8, "{cells:?}");
+        assert!(cells.contains(&("13:00".into(), "Energy per hour".into())));
+        assert!(cells.contains(&("17:00".into(), "Expected energy".into())));
+    }
+
     /// A model with a profile takes what its remote control offers, not the specification's
     /// whole range; any other model takes the specification's.
     #[test]

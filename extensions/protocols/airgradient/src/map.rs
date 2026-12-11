@@ -60,6 +60,7 @@ pub fn describe(reading: &Reading, seen: &BTreeSet<&'static str>) -> Result<Desc
     let entities = given(seen)
         .map(|sensor| {
             Ok(EntityDescription {
+                table: None,
                 description: None,
                 unique_id: entity_id(serial, sensor)?,
                 name: Some(name(sensor.name)?),

@@ -201,6 +201,23 @@ pub fn reading_about(class: u16, epc: u8) -> Option<&'static str> {
     })
 }
 
+/// Where a reading sits in a table of its device's entities: a water heater's daytime heating
+/// shift forecasts, by start time and what each value is.
+pub fn reading_cell(class: u16, reading: &Reading) -> Option<irori_types::TableCell> {
+    let column = match (class, reading.epc) {
+        (WATER_HEATER, 0xCB) => "Expected energy",
+        (WATER_HEATER, 0xCC) => "Energy per hour",
+        _ => return None,
+    };
+    // The start time is the end of its name: "… shift at 10:00".
+    let row = reading.name.rsplit(' ').next()?;
+    Some(irori_types::TableCell {
+        title: "Daytime heating shift forecast".to_owned(),
+        row: row.to_owned(),
+        column: column.to_owned(),
+    })
+}
+
 /// What one model takes differently from the specification.
 #[derive(Debug, Clone, Copy)]
 pub enum Override {

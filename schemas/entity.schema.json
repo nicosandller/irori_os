@@ -58,6 +58,17 @@
     "protocol": {
       "$ref": "#/$defs/ProtocolId"
     },
+    "table": {
+      "description": "Where it sits in a table of its device's entities. A page draws the entities that share\na table's title as one grid instead of a row each.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TableCell"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "unique_id": {
       "description": "The protocol's stable id for this entity. Survives renames of `id`.",
       "$ref": "#/$defs/UniqueId"
@@ -2565,6 +2576,33 @@
       "enum": [
         "outlet",
         "switch"
+      ]
+    },
+    "TableCell": {
+      "description": "A place in a table of a device's entities: its title, and the row and column the entity's\nvalue is in. Each 1 to 60 characters. Rows and columns are drawn in the order their entities\ncome.",
+      "type": "object",
+      "properties": {
+        "column": {
+          "type": "string",
+          "maxLength": 60,
+          "minLength": 1
+        },
+        "row": {
+          "type": "string",
+          "maxLength": 60,
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 60,
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "row",
+        "column"
       ]
     },
     "TextMode": {

@@ -367,6 +367,10 @@ pub struct EntityDescription {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 300))]
     pub description: Option<String>,
+    /// Where it sits in a table of its device's entities. A page draws the entities that share
+    /// a table's title as one grid instead of a row each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<crate::TableCell>,
 }
 
 #[derive(Deserialize)]
@@ -384,6 +388,8 @@ struct RawEntityDescription {
     entity_category: Option<EntityCategory>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    table: Option<crate::TableCell>,
 }
 
 impl<'de> Deserialize<'de> for EntityDescription {
@@ -397,6 +403,7 @@ impl<'de> Deserialize<'de> for EntityDescription {
             capabilities: raw.capabilities,
             entity_category: raw.entity_category,
             description: raw.description,
+            table: raw.table,
         };
         entity.validate().map_err(serde::de::Error::custom)?;
         Ok(entity)
@@ -413,6 +420,9 @@ impl EntityDescription {
             )));
         }
         crate::registry::check_description(self.unique_id.as_str(), self.description.as_deref())?;
+        if let Some(table) = &self.table {
+            table.validate(self.unique_id.as_str())?;
+        }
         self.capabilities
             .validate()
             .map_err(|e| InvariantError(format!("entity `{}`: {e}", self.unique_id)))

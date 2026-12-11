@@ -462,6 +462,7 @@ mod tests {
 
     fn entity(unique: &str, device: &str, capabilities: Capabilities) -> EntityDescription {
         EntityDescription {
+            table: None,
             description: None,
             unique_id: uid(unique),
             name: None,

@@ -6446,6 +6446,7 @@ mod tests {
                 })
                 .await?;
                 ctx.describe_entity(irori_types::EntityDescription {
+                    table: None,
                     description: None,
                     unique_id: format!("{device}_switch").parse()?,
                     name: None,
@@ -6648,6 +6649,7 @@ mod tests {
             })
             .await?;
             ctx.describe_entity(irori_types::EntityDescription {
+                table: None,
                 description: None,
                 unique_id: format!("{device}_switch").parse()?,
                 name: None,
@@ -7858,6 +7860,7 @@ mod tests {
         motion: Option<bool>,
     ) -> anyhow::Result<irori_types::EntityDescription> {
         Ok(irori_types::EntityDescription {
+            table: None,
             description: None,
             unique_id: unique_id.parse()?,
             name: Some(unique_id.rsplit('-').next().unwrap_or(unique_id).parse()?),
@@ -8886,6 +8889,7 @@ mod tests {
                 for entity in 0..entities {
                     let unique_id = format!("d{device}_e{entity}");
                     ctx.describe_entity(irori_types::EntityDescription {
+                        table: None,
                         description: None,
                         unique_id: unique_id.parse()?,
                         name: Some(format!("Switch {entity}").parse()?),
@@ -10032,6 +10036,7 @@ mod tests {
             })
             .await?;
             ctx.describe_entity(EntityDescription {
+                table: None,
                 description: None,
                 unique_id: uid("gate-camera"),
                 name: None,
@@ -10282,6 +10287,7 @@ mod tests {
             };
             let uid = |id: &str| irori_types::UniqueId::try_from(id).expect("valid");
             ctx.describe_entity(EntityDescription {
+                table: None,
                 description: None,
                 unique_id: uid("porch-camera"),
                 name: Some(Name::try_from("Porch")?),

@@ -28,6 +28,7 @@ pub fn device(parsed: &ParsedConfig) -> Option<DeviceDescription> {
 /// have to make up themselves.
 pub fn entity(parsed: &ParsedConfig, object_id_hint: &str) -> EntityDescription {
     EntityDescription {
+        table: None,
         description: None,
         unique_id: parsed.unique_id.clone(),
         name: parsed.name.clone(),

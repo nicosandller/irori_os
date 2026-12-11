@@ -109,6 +109,7 @@ A physical or virtual thing a protocol talks to. It has one or more entities.
 | `unique_id` | `UniqueId` | yes | Unique within `protocol` |
 | `name` | `Name` | yes | Its one name: a person's, else what the protocol reports. Never two side by side |
 | `description` | `Description` | no | What it's for, in a person's words |
+| `table` | `{title, row, column}`, each 1–60 characters | no | Its place in a table of its device's entities: pages draw the entities that share a title as one grid, rows and columns in the order the entities come. Set by the protocol; entity format 30 |
 | `manufacturer`, `model`, `sw_version`, `hw_version`, `serial_number` | string | no | As reported; informational only |
 | `area_id` | `AreaId` | no | |
 | `suggested_area` | `Name` | no | The room the device says it's in; used only while no one has placed it ([config.md](config.md) §5) |

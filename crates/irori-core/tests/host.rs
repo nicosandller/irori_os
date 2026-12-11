@@ -44,6 +44,7 @@ async fn describe_lamp(ctx: &ProtocolContext) -> Result<(), ProtocolError> {
     })
     .await?;
     ctx.describe_entity(EntityDescription {
+        table: None,
         description: None,
         unique_id: uid("lamp-light"),
         name: None,
@@ -1992,6 +1993,7 @@ async fn a_long_message_interrupted_by_a_call_still_arrives_whole() {
     }) + &line(&FromExt::DescribeEntity {
         id: 2,
         entity: EntityDescription {
+            table: None,
             description: None,
             unique_id: uid("lamp-light"),
             name: None,
@@ -2199,6 +2201,7 @@ fn flooding_lamp(dir: &std::path::Path) {
     }) + &line(&FromExt::DescribeEntity {
         id: 2,
         entity: EntityDescription {
+            table: None,
             description: None,
             unique_id: uid("lamp-light"),
             name: None,
@@ -2879,6 +2882,7 @@ impl Protocol for SilentLender {
     async fn run(_: NoSettings, mut ctx: ProtocolContext) -> Result<(), ProtocolError> {
         for n in ["one", "two", "three"] {
             ctx.describe_entity(EntityDescription {
+                table: None,
                 description: None,
                 unique_id: uid(n),
                 name: Some(Name::try_from(n)?),

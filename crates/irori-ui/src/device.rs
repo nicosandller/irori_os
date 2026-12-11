@@ -637,16 +637,44 @@ fn page(
                 let (settings, diagnostics): (Vec<_>, Vec<_>) = rest
                     .into_iter()
                     .partition(|e| e.entity_category == Some(EntityCategory::Config));
+                // Entities that share a table are drawn as one grid, where the first of them
+                // would have been; the rest are a row each.
+                let rows = move |group: Vec<Entity>| {
+                    let mut tables: Vec<(String, Vec<Entity>)> = Vec::new();
+                    let mut order: Vec<Result<Entity, usize>> = Vec::new();
+                    for entity in group {
+                        match entity.table.as_ref().map(|cell| cell.title.clone()) {
+                            None => order.push(Ok(entity)),
+                            Some(title) => match tables.iter().position(|(t, _)| *t == title) {
+                                Some(at) => tables[at].1.push(entity),
+                                None => {
+                                    order.push(Err(tables.len()));
+                                    tables.push((title, vec![entity]));
+                                }
+                            },
+                        }
+                    }
+                    order
+                        .into_iter()
+                        .map(|item| match item {
+                            Ok(entity) => row(entity).into_any(),
+                            Err(at) => {
+                                let (title, members) = tables[at].clone();
+                                entity_table(title, members)
+                            }
+                        })
+                        .collect_view()
+                };
                 let section = move |title: &'static str, group: Vec<Entity>| {
                     (!group.is_empty()).then(|| {
                         view! {
                             <h3 class="entity-group">{title}</h3>
-                            {group.into_iter().map(row).collect_view()}
+                            {rows(group)}
                         }
                     })
                 };
                 view! {
-                    {main.into_iter().map(row).collect_view()}
+                    {rows(main)}
                     {section("Settings", settings)}
                     {section("Diagnostics", diagnostics)}
                 }
@@ -656,6 +684,117 @@ fn page(
         </section>
     }
 }
+
+/// A "?" beside a name: what the thing is, in a bubble that grows out of it on hover, focus or
+/// a tap (a touch screen has no hover), and goes on leaving, a second tap or Escape.
+pub(crate) fn about(label: String, text: String) -> AnyView {
+    let open = RwSignal::new(false);
+    view! {
+        <span
+            class="about-wrap"
+            on:mouseleave=move |_| open.set(false)
+            on:keydown=move |ev| {
+                if ev.key() == "Escape" {
+                    open.set(false);
+                }
+            }
+        >
+            <button
+                type="button"
+                class="about"
+                aria-label=label
+                aria-expanded=move || open.get().to_string()
+                on:click=move |_| open.update(|on| *on = !*on)
+                on:blur=move |_| open.set(false)
+            >
+                "?"
+            </button>
+            <span class="about-pop" class:open=move || open.get() role="tooltip">
+                {text}
+            </span>
+        </span>
+    }
+    .into_any()
+}
+
+/// Entities that share a table, as one grid: a row per `row`, a column per `column`, in the
+/// order they come, each cell the entity's latest value. A column's "?" says what it is.
+fn entity_table(title: String, members: Vec<Entity>) -> AnyView {
+    let live = expect_context::<crate::Live>();
+    let mut rows: Vec<String> = Vec::new();
+    let mut columns: Vec<(String, Option<String>)> = Vec::new();
+    for entity in &members {
+        let Some(cell) = &entity.table else { continue };
+        if !rows.contains(&cell.row) {
+            rows.push(cell.row.clone());
+        }
+        match columns.iter_mut().find(|(name, _)| *name == cell.column) {
+            Some((_, about)) => {
+                if about.is_none() {
+                    about.clone_from(&entity.description);
+                }
+            }
+            None => columns.push((cell.column.clone(), entity.description.clone())),
+        }
+    }
+    let members = std::sync::Arc::new(members);
+    let head = columns.clone();
+    view! {
+        <div class="entity-table">
+            <h4>{title.clone()}</h4>
+            <div class="history-scroll">
+                <table class="history">
+                    <thead>
+                        <tr>
+                            <th scope="col"></th>
+                            {head.into_iter().map(|(name, text)| view! {
+                                <th scope="col">
+                                    <span class="name-line">
+                                        {name.clone()}
+                                        {text.map(|text| about(format!("About {name}"), text))}
+                                    </span>
+                                </th>
+                            }).collect_view()}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {rows.into_iter().map(|row| {
+                            let cells = columns.iter().map(|(column, _)| {
+                                let entity = members
+                                    .iter()
+                                    .find(|entity| entity.table.as_ref().is_some_and(|cell| {
+                                        cell.row == row && cell.column == *column
+                                    }))
+                                    .cloned();
+                                let value = move || {
+                                    let Some(entity) = &entity else { return String::new() };
+                                    live.home.with(|home| {
+                                        home.states
+                                            .iter()
+                                            .find(|state| state.entity_id == entity.id)
+                                            .map_or_else(|| UNKNOWN_READING.to_owned(), |state| {
+                                                if state.availability == Availability::Unavailable {
+                                                    "Offline".to_owned()
+                                                } else {
+                                                    reading_of(entity, state)
+                                                }
+                                            })
+                                    })
+                                };
+                                view! { <td>{value}</td> }
+                            }).collect_view();
+                            view! { <tr><th scope="row">{row}</th>{cells}</tr> }
+                        }).collect_view()}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+/// A cell whose entity hasn't said anything yet.
+const UNKNOWN_READING: &str = "—";
 
 /// What a device has that Irori has no entity kind for yet, in a sentence: "Also has a ceiling
 /// fan (fan) and 2 settings (number), which Irori doesn't support yet." Then, one by one, those
@@ -819,25 +958,10 @@ fn EntityRow(
         }
     };
     let shown_id = id.to_string();
-    // What it is, from its protocol: on hover over the name, and a button that shows it under
-    // the row, since a touch screen has no hover.
-    let about = entity.description.clone();
-    let telling = RwSignal::new(false);
-    let about_button = about.clone().map(|text| {
-        let label = format!("About {name}");
-        view! {
-            <button
-                type="button"
-                class="about"
-                title=text
-                aria-label=label
-                aria-expanded=move || telling.get().to_string()
-                on:click=move |_| telling.update(|on| *on = !*on)
-            >
-                "?"
-            </button>
-        }
-    });
+    let about_button = entity
+        .description
+        .clone()
+        .map(|text| about(format!("About {name}"), text));
 
     view! {
         <div class="entity-row">
@@ -850,12 +974,6 @@ fn EntityRow(
                 {move || offline.get().then(|| view! { <span class="badge">"offline"</span> })}
                 {control}
                 {move || failure().map(|why| view! { <p class="why">{why}</p> })}
-                {move || {
-                    telling
-                        .get()
-                        .then(|| about.clone().map(|text| view! { <p class="about-text">{text}</p> }))
-                        .flatten()
-                }}
             </div>
             {fixed.then(|| view! {
                 <div class="camera-card-view">
@@ -1770,6 +1888,7 @@ mod tests {
 
     fn entity() -> Entity {
         Entity {
+            table: None,
             description: None,
             id: "binary_sensor.radar_moving"
                 .parse()
@@ -1918,6 +2037,7 @@ mod tests {
     #[test]
     fn history_readings_use_the_rows_words() {
         let sensor = Entity {
+            table: None,
             description: None,
             id: "sensor.water_temp".parse().expect("a valid entity id"),
             protocol: "radar".parse().expect("a valid protocol id"),

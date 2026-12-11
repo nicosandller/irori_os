@@ -47,7 +47,7 @@ use crate::{Capabilities, Entity, EntityKind, EntityState, State, WaterHeaterMod
 /// 28. Adds `image`, `notify`, `remote`, `weather`, `calendar` and `todo`.
 /// 29. Lets a water heater name modes of its own beside Home Assistant's (`manual_heating`).
 ///     An older reader isn't sent a water heater that has one, nor its states.
-/// 30. Adds `description` on entities.
+/// 30. Adds `description` and `table` on entities.
 pub const ENTITY_FORMAT: u32 = 30;
 
 /// A water heater naming a mode of its own, which format 29 added.
@@ -227,6 +227,7 @@ pub fn entity_for(format: u32, entity: &Entity) -> Option<serde_json::Value> {
         && let Some(object) = value.as_object_mut()
     {
         object.remove("description");
+        object.remove("table");
     }
     if format < 27
         && entity.id.kind() == EntityKind::Camera
@@ -416,13 +417,16 @@ mod tests {
         let entity: Entity = serde_json::from_str(
             r#"{"id": "number.bath", "protocol": "echonet", "unique_id": "b",
                 "name": "Bath water temperature", "description": "Temperature the bath is kept at.",
+                "table": {"title": "Bath", "row": "Now", "column": "Temperature"},
                 "capabilities": {"kind": "number", "min": 35, "max": 48, "step": 1}}"#,
         )
         .expect("valid");
         let old = entity_for(29, &entity).expect("numbers are in format 29");
         assert!(old.get("description").is_none(), "{old}");
+        assert!(old.get("table").is_none(), "{old}");
         let now = entity_for(ENTITY_FORMAT, &entity).expect("current");
         assert_eq!(now["description"], "Temperature the bath is kept at.");
+        assert_eq!(now["table"]["row"], "Now");
 
         let empty = r#"{"id": "number.bath", "protocol": "echonet", "unique_id": "b",
             "name": "Bath", "description": "", "capabilities": {"kind": "number", "min": 35,

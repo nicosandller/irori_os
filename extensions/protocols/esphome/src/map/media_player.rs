@@ -34,6 +34,7 @@ pub fn describe(
     };
     let has = |bit: u32| flags & bit != 0;
     Ok(EntityDescription {
+        table: None,
         description: None,
         unique_id: entity_id(device, EntityKind::MediaPlayer, entity.key)?,
         name: Some(Name::try_from(entity.name.as_str())?),

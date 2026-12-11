@@ -1185,6 +1185,7 @@ fn describe(
         connections: Vec::new(),
     };
     let entity = EntityDescription {
+        table: None,
         description: None,
         unique_id: camera_entity(&found.id)?,
         name: None,
@@ -1209,6 +1210,7 @@ fn sensor_entity(id: &str, detects: Detects) -> Result<UniqueId, ProtocolError> 
 fn sensor(id: &str, detects: Detects) -> Result<EntityDescription, ProtocolError> {
     let device = UniqueId::try_from(id).map_err(|error| ProtocolError::new(error.to_string()))?;
     Ok(EntityDescription {
+        table: None,
         description: None,
         unique_id: sensor_entity(id, detects)?,
         name: Some(name_of(detects.name())),
@@ -1259,6 +1261,7 @@ fn extra(
         ),
     };
     Ok(EntityDescription {
+        table: None,
         description: None,
         unique_id: extra_entity(id, part)?,
         name: Some(name_of(part.name())),

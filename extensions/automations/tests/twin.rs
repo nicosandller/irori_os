@@ -33,6 +33,7 @@ type Shared = Arc<Mutex<Ha>>;
 
 fn light() -> (Entity, EntityState) {
     let entity = Entity {
+        table: None,
         description: None,
         id: EntityId::try_from(LIGHT).expect("an id"),
         protocol: "homeassistant".parse().expect("valid"),

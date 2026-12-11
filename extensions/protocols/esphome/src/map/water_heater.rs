@@ -52,6 +52,7 @@ pub fn describe(
         1.0
     };
     Ok(EntityDescription {
+        table: None,
         description: None,
         unique_id: entity_id(device, EntityKind::WaterHeater, entity.key)?,
         name: Some(Name::try_from(entity.name.as_str())?),

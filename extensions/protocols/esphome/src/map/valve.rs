@@ -16,6 +16,7 @@ pub fn describe(
     entity: &ListEntitiesValveResponse,
 ) -> Result<EntityDescription, ProtocolError> {
     Ok(EntityDescription {
+        table: None,
         description: None,
         unique_id: entity_id(device, EntityKind::Valve, entity.key)?,
         name: Some(Name::try_from(entity.name.as_str())?),

@@ -82,6 +82,7 @@ impl Protocol for Plugs {
             })
             .await?;
             ctx.describe_entity(EntityDescription {
+                table: None,
                 description: None,
                 unique_id: uid(plug),
                 name: None,
