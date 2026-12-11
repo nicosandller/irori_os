@@ -73,7 +73,8 @@ temperature (`0xC1`), the target is `0xB3`.
 
 Its settings and bath states, each a control when the heater lists the property in its Set map
 and a read-only entity when it doesn't. Options keep the names Home Assistant's ECHONET Lite
-integration gives them.
+integration gives them, except shift times, which read as times (Home Assistant's `at1300` is
+`13:00`, `cleared` is `No shift`).
 
 | Property | Entity | Control | Values |
 |---|---|---|---|
@@ -81,7 +82,7 @@ integration gives them.
 | `0xC0` | Daytime reheating | switch | `0x41` on, `0x42` off |
 | `0xC7` | Energy shift participation | switch | `0x01` on, `0x00` off |
 | `0xC9` | Energy shifts per day | number | 1 to 2 |
-| `0xCA` | Daytime heating shift time 1 | select | `cleared`, `at0900` … `at1700` |
+| `0xCA` | Daytime heating shift time 1 | select | `No shift`, `9:00` … `17:00` |
 | `0xD1` | Supplied water temperature | number | 0 to 100 °C |
 | `0xD3` | Bath water temperature | number | 0 to 100 °C |
 | `0xE3` | Automatic bath | switch | `0x41` on, `0x42` off |
@@ -96,7 +97,9 @@ On the SK376U, `0xB6`, `0xC0`, `0xC7`, `0xCA`, `0xD1`, `0xD3`, `0xE3` and `0xEE`
 A Mitsubishi heater's numbers take what its remote control offers, from Mitsubishi's EcoCute
 owner's manual (the 2022 S, P, W, B, C and N series, the SK376U among them): supplied water
 35 to 48 °C, 50 °C or 60 °C; bath water 35 to 48 °C; bath volume 100 to 400 L in steps of 20 L.
-The same manual explains why hot water remaining can be more than the tank holds: the heater
+A number that takes only some values in its range, such as supplied water here, is a select
+of those values (`35 °C` … `48 °C`, `50 °C`, `60 °C`); a value outside the list reads as
+unknown. The same manual explains why hot water remaining can be more than the tank holds: the heater
 counts hot water as the amount it makes once mixed with cold water at the tap.
 
 ### Solar power generation (`0x0279`)

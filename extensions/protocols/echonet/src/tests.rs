@@ -675,7 +675,10 @@ async fn a_heater_setting_is_set_on_its_own() {
     let water = key(&id, home::HEATER, "water_temperature");
     world.states(&[supplied.clone(), water.clone()]).await;
 
-    let set = Service::NumberSetValue(irori_types::NumberSetValue { value: 45.0 });
+    // On this model, supplied water is a list of temperatures.
+    let set = Service::SelectSelectOption(irori_types::SelectOption {
+        option: "45 °C".into(),
+    });
     let (answer, context) = world.ask(&supplied, set).await;
     assert_eq!(answer.await.expect("answered"), Ok(()));
     assert_eq!(
@@ -695,7 +698,10 @@ async fn a_heater_setting_is_set_on_its_own() {
             .iter()
             .any(|report| report.unique_id.as_str() == supplied
                 && report.caused_by.as_ref() == Some(&context)
-                && report.state == Some(State::Number(irori_types::NumberState { value: 45.0 }))),
+                && report.state
+                    == Some(State::Select(irori_types::SelectState {
+                        option: "45 °C".into()
+                    }))),
         "{reports:?}"
     );
 

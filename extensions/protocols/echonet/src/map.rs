@@ -108,6 +108,16 @@ fn setting_capabilities(setting: &Setting, settable: bool) -> Capabilities {
             state_class: None,
             options: choices.iter().map(|(_, name)| (*name).to_owned()).collect(),
         }),
+        // A number that takes only some values between its ends is a list of them.
+        (Control::Number { limits, unit, .. }, true) if !limits.only.is_empty() => {
+            Capabilities::Select(SelectCapabilities {
+                options: limits
+                    .only
+                    .iter()
+                    .map(|value| listed(f64::from(*value), unit))
+                    .collect(),
+            })
+        }
         (
             Control::Number {
                 limits,
@@ -122,13 +132,7 @@ fn setting_capabilities(setting: &Setting, settable: bool) -> Capabilities {
             step: limits.step,
             unit: unit.map(str::to_owned),
             device_class: class,
-            // A slider where every stop is one it takes and there are few enough to drag
-            // through; a box otherwise.
-            mode: if limits.only.is_empty() {
-                NumberMode::Auto
-            } else {
-                NumberMode::Box
-            },
+            mode: NumberMode::Auto,
         }),
         (Control::Number { unit, class, .. }, false) => Capabilities::Sensor(SensorCapabilities {
             value_type: SensorValueType::Number,
@@ -150,11 +154,30 @@ fn setting_state(setting: &Setting, settable: bool, edt: &[u8]) -> Option<State>
         (SettingValue::Choice(name), false) => State::Sensor(SensorState {
             value: SensorValue::Text(name.to_owned()),
         }),
-        (SettingValue::Number(value), true) => State::Number(NumberState { value }),
+        (SettingValue::Number(value), true) => match setting.control {
+            Control::Number { limits, unit, .. } if !limits.only.is_empty() => {
+                // A value its list doesn't have shows as unknown.
+                if !limits.takes(value) {
+                    return None;
+                }
+                State::Select(SelectState {
+                    option: listed(value, unit),
+                })
+            }
+            _ => State::Number(NumberState { value }),
+        },
         (SettingValue::Number(value), false) => State::Sensor(SensorState {
             value: SensorValue::Number(value),
         }),
     })
+}
+
+/// A listed number's option: the value and its unit, e.g. `42 °C`.
+fn listed(value: f64, unit: Option<&str>) -> String {
+    match unit {
+        Some(unit) => format!("{value} {unit}"),
+        None => value.to_string(),
+    }
 }
 
 /// What a number setting takes, in words.
@@ -210,18 +233,38 @@ fn set_setting(setting: &Setting, service: &Service) -> Result<Vec<u8>, String> 
             .find(|(_, name)| *name == data.option)
             .map(|(code, _)| vec![*code])
             .ok_or_else(|| format!("{} has no option {}.", setting.name, data.option)),
+        (
+            Control::Number {
+                limits,
+                bytes,
+                unit,
+                ..
+            },
+            Service::SelectSelectOption(data),
+        ) if !limits.only.is_empty() => limits
+            .only
+            .iter()
+            .map(|value| f64::from(*value))
+            .find(|value| listed(*value, unit) == data.option)
+            .map(|value| number_bytes(value, bytes))
+            .ok_or_else(|| format!("{} has no option {}.", setting.name, data.option)),
         (Control::Number { limits, bytes, .. }, Service::NumberSetValue(data)) => {
             let value = data.value.round();
             if !limits.takes(value) {
                 return Err(taken(setting, &limits));
             }
-            // In range, so the cast keeps the value.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let raw = value as u32;
-            Ok(raw.to_be_bytes()[4 - bytes..].to_vec())
+            Ok(number_bytes(value, bytes))
         }
         _ => Err(format!("{} does not support this command.", setting.name)),
     }
+}
+
+/// A number it takes, as `bytes` big-endian bytes.
+fn number_bytes(value: f64, bytes: usize) -> Vec<u8> {
+    // In its limits, so the cast keeps the value.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let raw = value as u32;
+    raw.to_be_bytes()[4 - bytes..].to_vec()
 }
 
 fn is_heater(object: &Object) -> bool {
@@ -831,7 +874,23 @@ mod tests {
             Some(Capabilities::Number(number)) => (number.min, number.max, number.step),
             other => panic!("{suffix}: {other:?}"),
         };
-        assert_eq!(range("-supplied_water_temperature"), (35.0, 60.0, 1.0));
+        // Supplied water takes only some temperatures in its range, so it is a list of them.
+        let supplied = described
+            .entities
+            .iter()
+            .find(|entity| {
+                entity
+                    .unique_id
+                    .as_str()
+                    .ends_with("-supplied_water_temperature")
+            })
+            .map(|entity| entity.capabilities.clone());
+        let Some(Capabilities::Select(SelectCapabilities { options })) = supplied else {
+            panic!("{supplied:?}");
+        };
+        assert_eq!(options.len(), 16);
+        assert_eq!(options.first().map(String::as_str), Some("35 °C"));
+        assert_eq!(options[13..], ["48 °C", "50 °C", "60 °C"]);
         assert_eq!(range("-bath_temperature"), (35.0, 48.0, 1.0));
         assert_eq!(range("-bath_volume"), (100.0, 400.0, 20.0));
         let modes = described
@@ -854,10 +913,19 @@ mod tests {
             )
         };
         let set = |code: u8, value: f64| set_on(&tank, code, value);
-        assert_eq!(set(0xD1, 50.0).expect("taken")[0].edt, vec![50]);
+        let pick = |option: &str| {
+            command(
+                &tank,
+                Some(0xD1),
+                &Service::SelectSelectOption(irori_types::SelectOption {
+                    option: option.into(),
+                }),
+            )
+        };
+        assert_eq!(pick("50 °C").expect("taken")[0].edt, vec![50]);
         assert_eq!(
-            set(0xD1, 49.0),
-            Err("Supplied water temperature takes 35 to 48, 50 or 60 °C.".into())
+            pick("49 °C"),
+            Err("Supplied water temperature has no option 49 °C.".into())
         );
         assert_eq!(
             set(0xD3, 34.0),
@@ -869,13 +937,32 @@ mod tests {
             Err("Bath water volume takes from 100 to 400 L in steps of 20.".into())
         );
 
-        // A reading outside what it takes is still shown as it is.
-        let values: BTreeMap<u8, Vec<u8>> = [(0xD3, vec![30])].into();
+        // A reading outside what it takes is still shown as it is, unless it is a list,
+        // which shows its own values and nothing else.
+        let values: BTreeMap<u8, Vec<u8>> = [(0xD3, vec![30]), (0xD1, vec![42])].into();
+        let read = states(NODE, &tank, &values).expect("states");
+        let state = |suffix: &str| {
+            read.iter()
+                .find(|(id, _)| id.as_str().ends_with(suffix))
+                .and_then(|(_, state)| state.clone())
+        };
+        assert_eq!(
+            state("-bath_temperature"),
+            Some(State::Number(NumberState { value: 30.0 }))
+        );
+        assert_eq!(
+            state("-supplied_water_temperature"),
+            Some(State::Select(SelectState {
+                option: "42 °C".into()
+            }))
+        );
+        let values: BTreeMap<u8, Vec<u8>> = [(0xD1, vec![49])].into();
         let read = states(NODE, &tank, &values).expect("states");
         assert!(
-            read.iter()
-                .any(|(id, state)| id.as_str().ends_with("-bath_temperature")
-                    && *state == Some(State::Number(NumberState { value: 30.0 }))),
+            read.iter().any(
+                |(id, state)| id.as_str().ends_with("-supplied_water_temperature")
+                    && state.is_none()
+            ),
             "{read:?}"
         );
 

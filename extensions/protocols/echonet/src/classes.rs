@@ -388,18 +388,18 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xCA,
         suffix: "shift_time_1",
         name: "Daytime heating shift time 1",
-        about: "When the first daytime heating shift starts. Used only when energy shift participation is on. cleared: no shift.",
+        about: "When the first daytime heating shift starts. Used only when energy shift participation is on.",
         control: Control::Choice(&[
-            (0x00, "cleared"),
-            (0x09, "at0900"),
-            (0x0A, "at1000"),
-            (0x0B, "at1100"),
-            (0x0C, "at1200"),
-            (0x0D, "at1300"),
-            (0x0E, "at1400"),
-            (0x0F, "at1500"),
-            (0x10, "at1600"),
-            (0x11, "at1700"),
+            (0x00, "No shift"),
+            (0x09, "9:00"),
+            (0x0A, "10:00"),
+            (0x0B, "11:00"),
+            (0x0C, "12:00"),
+            (0x0D, "13:00"),
+            (0x0E, "14:00"),
+            (0x0F, "15:00"),
+            (0x10, "16:00"),
+            (0x11, "17:00"),
         ]),
         category: Some(EntityCategory::Config),
         binary_class: None,
@@ -1092,5 +1092,15 @@ mod tests {
             suffixes.dedup();
             assert_eq!(suffixes.len(), all, "{}", class.name);
         }
+    }
+
+    #[test]
+    fn a_shift_time_reads_as_a_time() {
+        let shift = settings(WATER_HEATER, None, None)
+            .into_iter()
+            .find(|setting| setting.epc == 0xCA)
+            .expect("shift time");
+        assert_eq!(shift.read(&[0x0D]), Some(SettingValue::Choice("13:00")));
+        assert_eq!(shift.read(&[0x00]), Some(SettingValue::Choice("No shift")));
     }
 }
