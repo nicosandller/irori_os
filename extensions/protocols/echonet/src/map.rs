@@ -63,12 +63,14 @@ fn readings(object: &Object) -> impl Iterator<Item = &'static Reading> + '_ {
 }
 
 /// The settings an object has: its class's, those it lists in its Get map.
-fn settings(object: &Object) -> impl Iterator<Item = &'static Setting> + '_ {
-    classes::class(object.eoj.class)
-        .map(|class| class.settings)
-        .unwrap_or_default()
-        .iter()
-        .filter(|setting| object.get_map.contains(&setting.epc))
+fn settings(object: &Object) -> impl Iterator<Item = Setting> + '_ {
+    classes::settings(
+        object.eoj.class,
+        object.manufacturer,
+        object.product.as_deref(),
+    )
+    .into_iter()
+    .filter(|setting| object.get_map.contains(&setting.epc))
 }
 
 /// The id of a setting's entity.
@@ -80,12 +82,11 @@ pub fn setting_id(node: &str, object: &Object, setting: &Setting) -> Result<Uniq
 pub fn controls(node: &str, object: &Object) -> Result<Vec<(UniqueId, u8)>, String> {
     settings(object)
         .filter(|setting| object.set_map.contains(&setting.epc))
-        .map(|setting| Ok((setting_id(node, object, setting)?, setting.epc)))
+        .map(|setting| Ok((setting_id(node, object, &setting)?, setting.epc)))
         .collect()
 }
 
-fn setting_capabilities(object: &Object, setting: &Setting, settable: bool) -> Capabilities {
-    let limits = classes::limits(object.eoj.class, setting, object.manufacturer);
+fn setting_capabilities(setting: &Setting, settable: bool) -> Capabilities {
     match (setting.control, settable) {
         (Control::Toggle { .. }, true) => {
             Capabilities::Switch(SwitchCapabilities { device_class: None })
@@ -103,17 +104,22 @@ fn setting_capabilities(object: &Object, setting: &Setting, settable: bool) -> C
             state_class: None,
             options: choices.iter().map(|(_, name)| (*name).to_owned()).collect(),
         }),
-        (Control::Number { unit, class, .. }, true) => {
-            let limits = limits.expect("a number has limits");
-            Capabilities::Number(NumberCapabilities {
-                min: limits.min,
-                max: limits.max,
-                step: limits.step,
-                unit: unit.map(str::to_owned),
-                device_class: class,
-                mode: NumberMode::Box,
-            })
-        }
+        (
+            Control::Number {
+                limits,
+                unit,
+                class,
+                ..
+            },
+            true,
+        ) => Capabilities::Number(NumberCapabilities {
+            min: limits.min,
+            max: limits.max,
+            step: limits.step,
+            unit: unit.map(str::to_owned),
+            device_class: class,
+            mode: NumberMode::Box,
+        }),
         (Control::Number { unit, class, .. }, false) => Capabilities::Sensor(SensorCapabilities {
             value_type: SensorValueType::Number,
             device_class: class,
@@ -185,8 +191,7 @@ fn taken(setting: &Setting, limits: &classes::Limits) -> String {
 }
 
 /// The bytes that set `setting` as `service` asks, or why it can't be sent.
-fn set_setting(object: &Object, setting: &Setting, service: &Service) -> Result<Vec<u8>, String> {
-    let limits = classes::limits(object.eoj.class, setting, object.manufacturer);
+fn set_setting(setting: &Setting, service: &Service) -> Result<Vec<u8>, String> {
     match (setting.control, service) {
         (Control::Toggle { on, .. }, Service::SwitchTurnOn) => Ok(vec![on]),
         (Control::Toggle { off, .. }, Service::SwitchTurnOff) => Ok(vec![off]),
@@ -195,8 +200,7 @@ fn set_setting(object: &Object, setting: &Setting, service: &Service) -> Result<
             .find(|(_, name)| *name == data.option)
             .map(|(code, _)| vec![*code])
             .ok_or_else(|| format!("{} has no option {}.", setting.name, data.option)),
-        (Control::Number { bytes, .. }, Service::NumberSetValue(data)) => {
-            let limits = limits.expect("a number has limits");
+        (Control::Number { limits, bytes, .. }, Service::NumberSetValue(data)) => {
             let value = data.value.round();
             if !limits.takes(value) {
                 return Err(taken(setting, &limits));
@@ -349,15 +353,11 @@ pub fn describe(setup: &Setup) -> Result<Described, String> {
         }
         for setting in settings(object) {
             entities.push(EntityDescription {
-                unique_id: setting_id(&setup.id, object, setting)?,
+                unique_id: setting_id(&setup.id, object, &setting)?,
                 name: Some(name(setting.name)?),
                 device_unique_id: Some(device.clone()),
                 suggested_object_id: None,
-                capabilities: setting_capabilities(
-                    object,
-                    setting,
-                    object.set_map.contains(&setting.epc),
-                ),
+                capabilities: setting_capabilities(&setting, object.set_map.contains(&setting.epc)),
                 entity_category: setting.category,
             });
         }
@@ -436,8 +436,8 @@ pub fn states(
         let settable = object.set_map.contains(&setting.epc);
         let state = values
             .get(&setting.epc)
-            .and_then(|edt| setting_state(setting, settable, edt));
-        out.insert(setting_id(node, object, setting)?, state);
+            .and_then(|edt| setting_state(&setting, settable, edt));
+        out.insert(setting_id(node, object, &setting)?, state);
     }
     Ok(out)
 }
@@ -462,7 +462,7 @@ pub fn command(
         }
         return Ok(vec![Property {
             epc: code,
-            edt: set_setting(object, setting, service)?,
+            edt: set_setting(&setting, service)?,
         }]);
     }
     let power = |on: bool| -> Result<Property, String> {
@@ -776,16 +776,17 @@ mod tests {
 
     /// The SK376U's maps: a setting in the Set map is a control, one only in the Get map is a
     /// state, and only Set-map codes are ever sent.
-    /// A Mitsubishi heater's settings take what its remote control offers, not the specification's
-    /// whole range; another maker's take the specification's.
+    /// A model with a profile takes what its remote control offers, not the specification's
+    /// whole range; any other model takes the specification's.
     #[test]
-    fn a_mitsubishi_heater_takes_what_its_remote_offers() {
+    fn a_profiled_model_takes_what_its_remote_offers() {
         let mut tank = object(
             classes::WATER_HEATER,
-            &[0x80, 0xB0, 0xD1, 0xD3, 0xEE],
-            &[0xB0, 0xD1, 0xD3, 0xEE],
+            &[0x80, 0xB0, 0xB6, 0xD1, 0xD3, 0xEE],
+            &[0xB0, 0xB6, 0xD1, 0xD3, 0xEE],
         );
         tank.manufacturer = Some(0x06);
+        tank.product = Some("SK376U".into());
         let described = describe(&setup(vec![tank.clone()])).expect("valid");
         let range = |suffix: &str| match described
             .entities
@@ -799,6 +800,17 @@ mod tests {
         assert_eq!(range("-supplied_water_temperature"), (35.0, 60.0, 1.0));
         assert_eq!(range("-bath_temperature"), (35.0, 48.0, 1.0));
         assert_eq!(range("-bath_volume"), (100.0, 400.0, 20.0));
+        let modes = described
+            .entities
+            .iter()
+            .find(|entity| entity.unique_id.as_str().ends_with("-tank_mode"))
+            .map(|entity| entity.capabilities.clone());
+        assert_eq!(
+            modes,
+            Some(Capabilities::Select(SelectCapabilities {
+                options: vec!["standard".into(), "extra".into()]
+            }))
+        );
 
         let set_on = |tank: &Object, code: u8, value: f64| {
             command(
@@ -826,6 +838,13 @@ mod tests {
         let mut other = tank.clone();
         other.manufacturer = Some(0x0B);
         assert_eq!(set_on(&other, 0xD3, 20.0).expect("taken")[0].edt, vec![20]);
+        // Another model by the same maker has no profile.
+        let mut sibling = tank.clone();
+        sibling.product = Some("OTHER1".into());
+        assert_eq!(
+            set_on(&sibling, 0xD3, 20.0).expect("taken")[0].edt,
+            vec![20]
+        );
     }
 
     #[test]

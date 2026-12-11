@@ -87,10 +87,9 @@ pub enum Control {
     /// One byte from a fixed list, each code by the name Home Assistant's ECHONET Lite
     /// integration gives it, so a flow brought over keeps working.
     Choice(&'static [(u8, &'static str)]),
-    /// An unsigned whole number of `bytes` (1 or 2), big-endian, from `min` to `max`.
+    /// An unsigned whole number of `bytes` (1 or 2), big-endian, within `limits`.
     Number {
-        min: f64,
-        max: f64,
+        limits: Limits,
         bytes: usize,
         unit: Option<&'static str>,
         class: Option<SensorClass>,
@@ -126,9 +125,7 @@ impl Setting {
                     .map(|(_, name)| SettingValue::Choice(name)),
                 _ => None,
             },
-            Control::Number {
-                min, max, bytes, ..
-            } => {
+            Control::Number { limits, bytes, .. } => {
                 if edt.len() != bytes {
                     return None;
                 }
@@ -136,7 +133,7 @@ impl Setting {
                     .iter()
                     .fold(0u32, |sum, byte| (sum << 8) | u32::from(*byte));
                 let value = f64::from(raw);
-                (min..=max)
+                (limits.min..=limits.max)
                     .contains(&value)
                     .then_some(SettingValue::Number(value))
             }
@@ -162,45 +159,108 @@ impl Limits {
     }
 }
 
+impl Limits {
+    /// Every whole number from `min` to `max`.
+    pub const fn range(min: f64, max: f64) -> Self {
+        Self {
+            min,
+            max,
+            step: 1.0,
+            only: &[],
+        }
+    }
+}
+
+/// What one model takes differently from the specification.
+#[derive(Debug, Clone, Copy)]
+pub enum Override {
+    /// A number's values.
+    Limits(Limits),
+    /// A choice's options: those the model offers, by the same names.
+    Choices(&'static [(u8, &'static str)]),
+}
+
+/// One model's settings where they differ from the specification's.
+#[derive(Debug, Clone, Copy)]
+pub struct Profile {
+    pub maker: u32,
+    pub class: u16,
+    /// Product codes (`0x8C`) as the device reports them.
+    pub products: &'static [&'static str],
+    pub overrides: &'static [(u8, Override)],
+}
+
 const MITSUBISHI: u32 = 0x00_0006;
 
-/// What a number setting of a `maker`'s device takes when set. The specification allows more
-/// than many heaters take: Mitsubishi's EcoCute owner's manual (the 2022 S, P, W, B, C and N
-/// series, the SK376U among them) gives the ranges its remote controls offer.
-pub fn limits(class: u16, setting: &Setting, maker: Option<u32>) -> Option<Limits> {
-    let Control::Number { min, max, .. } = setting.control else {
-        return None;
-    };
-    let spec = Limits {
-        min,
-        max,
-        step: 1.0,
-        only: &[],
-    };
-    Some(match (maker, class, setting.epc) {
-        // 35 to 48 °C, 50 °C and 60 °C. Its remote also offers cold water only, whose code
-        // isn't known.
-        (Some(MITSUBISHI), WATER_HEATER, 0xD1) => Limits {
-            min: 35.0,
-            max: 60.0,
-            step: 1.0,
-            only: &[
-                35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 60,
-            ],
-        },
-        (Some(MITSUBISHI), WATER_HEATER, 0xD3) => Limits {
-            min: 35.0,
-            max: 48.0,
-            ..spec
-        },
-        (Some(MITSUBISHI), WATER_HEATER, 0xEE) => Limits {
-            min: 100.0,
-            max: 400.0,
-            step: 20.0,
-            only: &[],
-        },
-        _ => spec,
-    })
+/// Models whose settings take less than the specification allows.
+pub const PROFILES: &[Profile] = &[
+    // The Mitsubishi SK376U EcoCute, from Mitsubishi's owner's manual for it (`t965z319`): what
+    // its remote controls offer.
+    Profile {
+        maker: MITSUBISHI,
+        class: WATER_HEATER,
+        products: &["SK376U"],
+        overrides: &[
+            // Its heating amount: おまかせ (automatic) or 多め (more).
+            (
+                0xB6,
+                Override::Choices(&[(0x41, "standard"), (0x43, "extra")]),
+            ),
+            // 35 to 48 °C, 50 °C and 60 °C. Its remote also offers cold water only, whose code
+            // isn't known.
+            (
+                0xD1,
+                Override::Limits(Limits {
+                    min: 35.0,
+                    max: 60.0,
+                    step: 1.0,
+                    only: &[
+                        35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 60,
+                    ],
+                }),
+            ),
+            (0xD3, Override::Limits(Limits::range(35.0, 48.0))),
+            (
+                0xEE,
+                Override::Limits(Limits {
+                    min: 100.0,
+                    max: 400.0,
+                    step: 20.0,
+                    only: &[],
+                }),
+            ),
+        ],
+    },
+];
+
+/// A class's settings for one model: the specification's, with what its profile changes.
+pub fn settings(class: u16, maker: Option<u32>, product: Option<&str>) -> Vec<Setting> {
+    let profile = PROFILES.iter().find(|profile| {
+        Some(profile.maker) == maker
+            && profile.class == class
+            && product.is_some_and(|product| profile.products.contains(&product))
+    });
+    let base = self::class(class)
+        .map(|class| class.settings)
+        .unwrap_or_default();
+    base.iter()
+        .map(|setting| {
+            let mut setting = *setting;
+            let change = profile.and_then(|profile| {
+                profile
+                    .overrides
+                    .iter()
+                    .find(|(epc, _)| *epc == setting.epc)
+                    .map(|(_, change)| *change)
+            });
+            match (&mut setting.control, change) {
+                (Control::Number { limits, .. }, Some(Override::Limits(model))) => *limits = model,
+                (Control::Choice(choices), Some(Override::Choices(model))) => *choices = model,
+                _ => {}
+            }
+            setting
+        })
+        .collect()
 }
 
 /// A setting's value.
@@ -218,8 +278,7 @@ const ON_OFF: Control = Control::Toggle {
 
 const fn celsius_setting() -> Control {
     Control::Number {
-        min: 0.0,
-        max: 100.0,
+        limits: Limits::range(0.0, 100.0),
         bytes: 1,
         unit: Some("°C"),
         class: Some(SensorClass::Temperature),
@@ -262,8 +321,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         suffix: "energy_shifts",
         name: "Energy shifts per day",
         control: Control::Number {
-            min: 1.0,
-            max: 2.0,
+            limits: Limits::range(1.0, 2.0),
             bytes: 1,
             unit: None,
             class: None,
@@ -347,8 +405,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         suffix: "bath_volume",
         name: "Bath water volume",
         control: Control::Number {
-            min: 0.0,
-            max: 65533.0,
+            limits: Limits::range(0.0, 65533.0),
             bytes: 2,
             unit: Some("L"),
             class: Some(SensorClass::Volume),
