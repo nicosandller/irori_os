@@ -118,7 +118,13 @@ fn setting_capabilities(setting: &Setting, settable: bool) -> Capabilities {
             step: limits.step,
             unit: unit.map(str::to_owned),
             device_class: class,
-            mode: NumberMode::Box,
+            // A slider where every stop is one it takes and there are few enough to drag
+            // through; a box otherwise.
+            mode: if limits.only.is_empty() {
+                NumberMode::Auto
+            } else {
+                NumberMode::Box
+            },
         }),
         (Control::Number { unit, class, .. }, false) => Capabilities::Sensor(SensorCapabilities {
             value_type: SensorValueType::Number,
