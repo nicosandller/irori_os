@@ -77,6 +77,7 @@ fn lux(value: f64, seconds: i64) -> EntityState {
 
 fn entity(entity: &str, capabilities: Capabilities) -> Entity {
     Entity {
+        description: None,
         id: id(entity),
         protocol: "demo".parse().expect("valid"),
         unique_id: UniqueId::try_from(entity.replace('.', "-")).expect("valid"),

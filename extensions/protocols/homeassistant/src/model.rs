@@ -636,6 +636,7 @@ fn describe_entity(
         return None;
     }
     let description = EntityDescription {
+        description: None,
         unique_id,
         name: label,
         device_unique_id,
@@ -2015,6 +2016,7 @@ mod tests {
     fn bridged(entity_id: &str, caps: Capabilities) -> Bridged {
         Bridged {
             description: EntityDescription {
+                description: None,
                 unique_id: UniqueId::try_from("x").expect("id"),
                 name: name("X"),
                 device_unique_id: None,

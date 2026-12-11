@@ -947,6 +947,7 @@ impl Home {
             entity.name = name;
             entity.capabilities = description.capabilities;
             entity.entity_category = description.entity_category;
+            entity.description = description.description;
             entity.device_id = device_id;
             let mut events = if *entity == before {
                 vec![]
@@ -1054,6 +1055,7 @@ impl Home {
             area_id: None,
             capabilities: description.capabilities,
             entity_category: description.entity_category,
+            description: description.description,
         };
         let state = EntityState {
             entity_id: id.clone(),
@@ -1883,6 +1885,7 @@ mod tests {
         caps: Capabilities,
     ) -> EntityDescription {
         EntityDescription {
+            description: None,
             unique_id: uid(unique),
             name: entity_name.map(name),
             device_unique_id: device.map(uid),

@@ -107,6 +107,8 @@ pub struct Setting {
     /// The end of the entity's unique id.
     pub suffix: &'static str,
     pub name: &'static str,
+    /// What it is or does, shown beside its name.
+    pub about: &'static str,
     pub control: Control,
     pub category: Option<EntityCategory>,
     /// For a toggle shown read-only.
@@ -175,6 +177,20 @@ impl Limits {
             only: &[],
         }
     }
+}
+
+/// What a reading is, shown beside its name, where its name alone doesn't say.
+pub fn reading_about(class: u16, epc: u8) -> Option<&'static str> {
+    Some(match (class, epc) {
+        (WATER_HEATER, 0xE1) => {
+            "Estimated hot water left, counted as water mixed with cold water to a usable \
+             temperature at the tap, so it can be more than the tank capacity."
+        }
+        (WATER_HEATER, 0xE2) => "How much water the tank holds.",
+        (WATER_HEATER, 0xB2) => "Whether the heat pump is heating the tank now.",
+        (WATER_HEATER, 0xC3) => "Whether hot water is flowing to a tap, shower or the bath now.",
+        _ => return None,
+    })
 }
 
 /// What one model takes differently from the specification.
@@ -301,6 +317,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xB6,
         suffix: "tank_mode",
         name: "Tank operation mode",
+        about: "How much hot water the heater makes. standard: what recent use needs. extra: more, for days with high use. saving: less.",
         control: Control::Choice(&[(0x41, "standard"), (0x42, "saving"), (0x43, "extra")]),
         category: Some(EntityCategory::Config),
         binary_class: None,
@@ -309,6 +326,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xC0,
         suffix: "daytime_reheating",
         name: "Daytime reheating",
+        about: "Lets the heater heat water during the day when the tank runs low.",
         control: ON_OFF,
         category: Some(EntityCategory::Config),
         binary_class: None,
@@ -317,6 +335,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xC7,
         suffix: "energy_shift",
         name: "Energy shift participation",
+        about: "Lets a home energy management system move some of the night heating to the daytime, for example to use solar power.",
         control: Control::Toggle {
             on: 0x01,
             off: 0x00,
@@ -328,6 +347,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xC9,
         suffix: "energy_shifts",
         name: "Energy shifts per day",
+        about: "How many daytime heating shifts the heater accepts per day.",
         control: Control::Number {
             min: 1.0,
             max: 2.0,
@@ -343,6 +363,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xCA,
         suffix: "shift_time_1",
         name: "Daytime heating shift time 1",
+        about: "When the first daytime heating shift starts. Used only when energy shift participation is on. cleared: no shift.",
         control: Control::Choice(&[
             (0x00, "cleared"),
             (0x09, "at0900"),
@@ -362,6 +383,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xD1,
         suffix: "supplied_water_temperature",
         name: "Supplied water temperature",
+        about: "Temperature of the hot water sent to taps and showers.",
         control: celsius_setting(),
         category: None,
         binary_class: None,
@@ -370,6 +392,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xD3,
         suffix: "bath_temperature",
         name: "Bath water temperature",
+        about: "Temperature the bath is filled to and kept at.",
         control: celsius_setting(),
         category: None,
         binary_class: None,
@@ -378,6 +401,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xE3,
         suffix: "automatic_bath",
         name: "Automatic bath",
+        about: "Fills the bath to the set volume and temperature, then keeps it warm.",
         control: ON_OFF,
         category: None,
         binary_class: None,
@@ -386,6 +410,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xE5,
         suffix: "bath_hot_water_addition",
         name: "Bath hot water addition",
+        about: "Adds hot water to the bath.",
         control: ON_OFF,
         category: None,
         binary_class: None,
@@ -394,6 +419,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xE6,
         suffix: "bath_lukewarm_water",
         name: "Bath lukewarm water",
+        about: "Lowers the bath temperature by adding cold water.",
         control: ON_OFF,
         category: None,
         binary_class: None,
@@ -402,6 +428,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xEA,
         suffix: "bath_status",
         name: "Bath",
+        about: "What the bath is doing: filling with hot water, keeping it warm, or nothing.",
         control: Control::Choice(&[
             (0x41, "running_hot_water"),
             (0x42, "no_operation"),
@@ -414,6 +441,7 @@ const HEATER_SETTINGS: &[Setting] = &[
         epc: 0xEE,
         suffix: "bath_volume",
         name: "Bath water volume",
+        about: "How much water the bath is filled with.",
         control: Control::Number {
             min: 0.0,
             max: 65533.0,

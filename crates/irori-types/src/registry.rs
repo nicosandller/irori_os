@@ -141,6 +141,11 @@ pub struct Entity {
     /// Pages list these after the device's main entities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_category: Option<EntityCategory>,
+    /// What it is or does, in a sentence or two, for a page to show beside its name: what a
+    /// setting changes, or how a reading is counted. 1 to 300 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 300))]
+    pub description: Option<String>,
 }
 
 /// What an entity is to its device, when it isn't what the device is for: a light's power-on
@@ -171,6 +176,8 @@ struct RawEntity {
     capabilities: Capabilities,
     #[serde(default)]
     entity_category: Option<EntityCategory>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for Entity {
@@ -192,6 +199,7 @@ impl TryFrom<RawEntity> for Entity {
             area_id: raw.area_id,
             capabilities: raw.capabilities,
             entity_category: raw.entity_category,
+            description: raw.description,
         };
         entity.validate()?;
         Ok(entity)
@@ -209,7 +217,24 @@ impl Entity {
                 self.id
             )));
         }
+        check_description(self.id.as_ref(), self.description.as_deref())?;
         self.capabilities.validate()
+    }
+}
+
+/// An entity's description: 1 to 300 characters.
+pub(crate) fn check_description(
+    entity: &str,
+    description: Option<&str>,
+) -> Result<(), InvariantError> {
+    match description.map(|text| text.chars().count()) {
+        Some(0) => Err(InvariantError(format!(
+            "entity `{entity}` has an empty description"
+        ))),
+        Some(count) if count > 300 => Err(InvariantError(format!(
+            "entity `{entity}` has a description over 300 characters"
+        ))),
+        _ => Ok(()),
     }
 }
 

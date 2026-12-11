@@ -362,6 +362,11 @@ pub struct EntityDescription {
     /// Whether it's one of the device's settings or diagnostics rather than something it's for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_category: Option<EntityCategory>,
+    /// What it is or does, in a sentence or two, for a page to show beside its name: what a
+    /// setting changes, or how a reading is counted. 1 to 300 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 300))]
+    pub description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -377,6 +382,8 @@ struct RawEntityDescription {
     capabilities: Capabilities,
     #[serde(default)]
     entity_category: Option<EntityCategory>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for EntityDescription {
@@ -389,6 +396,7 @@ impl<'de> Deserialize<'de> for EntityDescription {
             suggested_object_id: raw.suggested_object_id,
             capabilities: raw.capabilities,
             entity_category: raw.entity_category,
+            description: raw.description,
         };
         entity.validate().map_err(serde::de::Error::custom)?;
         Ok(entity)
@@ -404,6 +412,7 @@ impl EntityDescription {
                 self.unique_id
             )));
         }
+        crate::registry::check_description(self.unique_id.as_str(), self.description.as_deref())?;
         self.capabilities
             .validate()
             .map_err(|e| InvariantError(format!("entity `{}`: {e}", self.unique_id)))

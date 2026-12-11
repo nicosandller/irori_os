@@ -185,6 +185,7 @@ mod tests {
                 );
                 keys.push(entity.key);
                 let described = EntityDescription {
+                    description: None,
                     unique_id: UniqueId::try_from(format!("AABBCCDDEEFF:{}", entity.key))
                         .expect("valid"),
                     name: entity.name.map(|name| Name::try_from(name).expect("valid")),

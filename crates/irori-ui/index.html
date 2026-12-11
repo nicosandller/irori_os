@@ -1542,6 +1542,15 @@
     /* A light's sliders take their own line: the chevron stays up by the switch. */
     .entity .light-controls { order: 2; }
     .entity .why { order: 3; }
+    /* What an entity is, from its protocol: a small round "?" beside its name, and the text
+       under the row while it's open. */
+    .name-line { display: inline-flex; align-items: center; gap: .3rem; min-width: 0; }
+    button.about { flex: none; width: 1.05rem; height: 1.05rem; padding: 0; border-radius: 50%;
+                   border: 1px solid var(--line); background: none; color: var(--muted);
+                   font: inherit; font-size: .7rem; line-height: 1; cursor: pointer; }
+    button.about:hover, button.about[aria-expanded="true"] { color: var(--fg); border-color: var(--muted); }
+    .entity .about-text { order: 3; flex-basis: 100%; margin: .2rem 0 0; color: var(--muted);
+                          font-size: .8rem; max-width: 40rem; }
 
     /* The drawer the history rolls down in. Rows of a grid from nothing to its content's
        height, so it opens to exactly what's inside, and closes as smoothly as it opens. */

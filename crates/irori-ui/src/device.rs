@@ -819,18 +819,43 @@ fn EntityRow(
         }
     };
     let shown_id = id.to_string();
+    // What it is, from its protocol: on hover over the name, and a button that shows it under
+    // the row, since a touch screen has no hover.
+    let about = entity.description.clone();
+    let telling = RwSignal::new(false);
+    let about_button = about.clone().map(|text| {
+        let label = format!("About {name}");
+        view! {
+            <button
+                type="button"
+                class="about"
+                title=text
+                aria-label=label
+                aria-expanded=move || telling.get().to_string()
+                on:click=move |_| telling.update(|on| *on = !*on)
+            >
+                "?"
+            </button>
+        }
+    });
 
     view! {
         <div class="entity-row">
             <div class="entity" class:offline=move || offline.get()>
                 {crate::icons::entity(&entity.capabilities)}
                 <span class="names">
-                    {names}
+                    <span class="name-line">{names}{about_button}</span>
                     <span class="id" title=shown_id.clone()>{shown_id.clone()}</span>
                 </span>
                 {move || offline.get().then(|| view! { <span class="badge">"offline"</span> })}
                 {control}
                 {move || failure().map(|why| view! { <p class="why">{why}</p> })}
+                {move || {
+                    telling
+                        .get()
+                        .then(|| about.clone().map(|text| view! { <p class="about-text">{text}</p> }))
+                        .flatten()
+                }}
             </div>
             {fixed.then(|| view! {
                 <div class="camera-card-view">
@@ -1745,6 +1770,7 @@ mod tests {
 
     fn entity() -> Entity {
         Entity {
+            description: None,
             id: "binary_sensor.radar_moving"
                 .parse()
                 .expect("a valid entity id"),
@@ -1892,6 +1918,7 @@ mod tests {
     #[test]
     fn history_readings_use_the_rows_words() {
         let sensor = Entity {
+            description: None,
             id: "sensor.water_temp".parse().expect("a valid entity id"),
             protocol: "radar".parse().expect("a valid protocol id"),
             unique_id: "00:11:22:33:44:55-temp".parse().expect("a valid unique id"),

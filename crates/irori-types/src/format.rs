@@ -47,7 +47,8 @@ use crate::{Capabilities, Entity, EntityKind, EntityState, State, WaterHeaterMod
 /// 28. Adds `image`, `notify`, `remote`, `weather`, `calendar` and `todo`.
 /// 29. Lets a water heater name modes of its own beside Home Assistant's (`manual_heating`).
 ///     An older reader isn't sent a water heater that has one, nor its states.
-pub const ENTITY_FORMAT: u32 = 29;
+/// 30. Adds `description` on entities.
+pub const ENTITY_FORMAT: u32 = 30;
 
 /// A water heater naming a mode of its own, which format 29 added.
 /// Whether a reader of `format` is never sent this entity, nor any of its states, whatever kind
@@ -221,6 +222,11 @@ pub fn entity_for(format: u32, entity: &Entity) -> Option<serde_json::Value> {
                 }
             }
         }
+    }
+    if format < 30
+        && let Some(object) = value.as_object_mut()
+    {
+        object.remove("description");
     }
     if format < 27
         && entity.id.kind() == EntityKind::Camera
@@ -402,6 +408,26 @@ mod tests {
         .expect("valid");
         assert_eq!(entity_for(16, &firmware), None);
         assert!(entity_for(17, &firmware).is_some());
+    }
+
+    /// A reader before format 30 gets an entity without its description, which it would fail on.
+    #[test]
+    fn a_description_reaches_only_a_new_reader() {
+        let entity: Entity = serde_json::from_str(
+            r#"{"id": "number.bath", "protocol": "echonet", "unique_id": "b",
+                "name": "Bath water temperature", "description": "Temperature the bath is kept at.",
+                "capabilities": {"kind": "number", "min": 35, "max": 48, "step": 1}}"#,
+        )
+        .expect("valid");
+        let old = entity_for(29, &entity).expect("numbers are in format 29");
+        assert!(old.get("description").is_none(), "{old}");
+        let now = entity_for(ENTITY_FORMAT, &entity).expect("current");
+        assert_eq!(now["description"], "Temperature the bath is kept at.");
+
+        let empty = r#"{"id": "number.bath", "protocol": "echonet", "unique_id": "b",
+            "name": "Bath", "description": "", "capabilities": {"kind": "number", "min": 35,
+            "max": 48, "step": 1}}"#;
+        assert!(serde_json::from_str::<Entity>(empty).is_err());
     }
 
     /// A format-26 reader (Automations before 1.6.0) still gets cameras, without what came

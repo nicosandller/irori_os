@@ -78,6 +78,10 @@ pub fn setting_id(node: &str, object: &Object, setting: &Setting) -> Result<Uniq
     id(format!("{}-{}", device_key(node, object), setting.suffix))
 }
 
+/// What the water heater entity is: its heating modes.
+const HEATER_ABOUT: &str = "When the heater heats its tank. auto: the heater decides, mostly at \
+    night. manual_heating: heat now. manual_no_heating: do not heat.";
+
 /// The settings that can be changed, by entity: those in the object's Set map.
 pub fn controls(node: &str, object: &Object) -> Result<Vec<(UniqueId, u8)>, String> {
     settings(object)
@@ -317,6 +321,7 @@ pub fn describe(setup: &Setup) -> Result<Described, String> {
         });
         if is_heater(object) {
             entities.push(EntityDescription {
+                description: Some(HEATER_ABOUT.to_owned()),
                 unique_id: heater_id(&setup.id, object)?,
                 // The device's main feature: it takes the device's name.
                 name: None,
@@ -328,6 +333,8 @@ pub fn describe(setup: &Setup) -> Result<Described, String> {
         }
         for reading in readings(object) {
             entities.push(EntityDescription {
+                description: classes::reading_about(object.eoj.class, reading.epc)
+                    .map(str::to_owned),
                 unique_id: id(format!("{key}-{}", reading.suffix))?,
                 name: Some(name(reading.name)?),
                 device_unique_id: Some(device.clone()),
@@ -359,6 +366,7 @@ pub fn describe(setup: &Setup) -> Result<Described, String> {
         }
         for setting in settings(object) {
             entities.push(EntityDescription {
+                description: Some(setting.about.to_owned()),
                 unique_id: setting_id(&setup.id, object, &setting)?,
                 name: Some(name(setting.name)?),
                 device_unique_id: Some(device.clone()),

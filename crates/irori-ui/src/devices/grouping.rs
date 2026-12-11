@@ -505,6 +505,7 @@ mod tests {
 
     fn entity(id: &str, device: Option<&str>, area: Option<&str>) -> Entity {
         Entity {
+            description: None,
             id: id.parse().expect("valid"),
             protocol: "zigbee".parse().expect("valid"),
             unique_id: id.replace('.', "-").parse().expect("valid"),

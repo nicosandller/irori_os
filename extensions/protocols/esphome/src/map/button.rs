@@ -14,6 +14,7 @@ pub fn describe(
     entity: &ListEntitiesButtonResponse,
 ) -> Result<EntityDescription, ProtocolError> {
     Ok(EntityDescription {
+        description: None,
         unique_id: entity_id(device, EntityKind::Button, entity.key)?,
         name: Some(Name::try_from(entity.name.as_str())?),
         device_unique_id: Some(device.clone()),

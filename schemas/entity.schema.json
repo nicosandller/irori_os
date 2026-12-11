@@ -18,6 +18,15 @@
     "capabilities": {
       "$ref": "#/$defs/Capabilities"
     },
+    "description": {
+      "description": "What it is or does, in a sentence or two, for a page to show beside its name: what a\nsetting changes, or how a reading is counted. 1 to 300 characters.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 300,
+      "minLength": 1
+    },
     "device_id": {
       "anyOf": [
         {
